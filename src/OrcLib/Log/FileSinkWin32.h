@@ -88,7 +88,7 @@ public:
             nullptr);
         if (!handle)
         {
-            std::wcerr << L"Failed SetFilePointerEx on " << path << L" " << handle.error() << std::endl;
+            std::wcerr << L"Failed CreateFile on " << path << L" " << handle.error() << std::endl;
             return handle.error();
         }
 
