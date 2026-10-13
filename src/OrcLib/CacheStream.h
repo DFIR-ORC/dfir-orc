@@ -47,6 +47,18 @@ public:
      __in ULONGLONG cbBytesToWrite,
      __out_opt PULONGLONG pcbBytesWritten);
 
+    STDMETHOD(CanReadAt)() override { return m_stream.CanReadAt(); };
+    STDMETHOD(CanWriteAt)() override { return S_FALSE; };
+
+protected:
+    // Positional reads go straight to the underlying stream; the read-ahead cache is neither consulted nor refilled.
+    STDMETHOD(ReadAt_)
+    (__in ULONG64 offset,
+     __out_bcount_part(cbBytes, *pcbBytesRead) PVOID pReadBuffer,
+     __in ULONGLONG cbBytes,
+     __out PULONGLONG pcbBytesRead) override;
+
+public:
     STDMETHOD(SetFilePointer)
     (__in LONGLONG DistanceToMove, __in DWORD dwMoveMethod, __out_opt PULONG64 pCurrPointer);
 

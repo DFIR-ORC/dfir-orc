@@ -127,6 +127,15 @@ HRESULT CacheStream::Write_(
     return E_NOTIMPL;
 }
 
+HRESULT CacheStream::ReadAt_(
+    __in ULONG64 offset,
+    __out_bcount_part(cbBytes, *pcbBytesRead) PVOID pReadBuffer,
+    __in ULONGLONG cbBytes,
+    __out PULONGLONG pcbBytesRead)
+{
+    return m_stream.ReadAt(offset, pReadBuffer, cbBytes, pcbBytesRead);
+}
+
 HRESULT
 CacheStream::SetFilePointer(__in LONGLONG DistanceToMove, __in DWORD dwMoveMethod, __out_opt PULONG64 pCurrPointer)
 {

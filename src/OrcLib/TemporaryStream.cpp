@@ -203,6 +203,55 @@ STDMETHODIMP TemporaryStream::Write_(
     return S_OK;
 }
 
+STDMETHODIMP TemporaryStream::CanReadAt()
+{
+    if (m_pMemStream)
+        return m_pMemStream->CanReadAt();
+    if (m_pFileStream)
+        return m_pFileStream->CanReadAt();
+    return S_FALSE;
+}
+
+STDMETHODIMP TemporaryStream::CanWriteAt()
+{
+    if (m_pMemStream)
+        return m_pMemStream->CanWriteAt();
+    if (m_pFileStream)
+        return m_pFileStream->CanWriteAt();
+    return S_FALSE;
+}
+
+STDMETHODIMP TemporaryStream::ReadAt_(
+    __in ULONG64 offset,
+    __out_bcount_part(cbBytes, *pcbBytesRead) PVOID pBuffer,
+    __in ULONGLONG cbBytes,
+    __out PULONGLONG pcbBytesRead)
+{
+    if (m_pMemStream)
+        return m_pMemStream->ReadAt(offset, pBuffer, cbBytes, pcbBytesRead);
+    if (m_pFileStream)
+        return m_pFileStream->ReadAt(offset, pBuffer, cbBytes, pcbBytesRead);
+
+    *pcbBytesRead = 0;
+    return HRESULT_FROM_WIN32(ERROR_INVALID_STATE);
+}
+
+STDMETHODIMP TemporaryStream::WriteAt_(
+    __in ULONG64 offset,
+    __in_bcount(cbBytes) const PVOID pBuffer,
+    __in ULONGLONG cbBytes,
+    __out PULONGLONG pcbBytesWritten)
+{
+    // A positional write never migrates the memory stage to a file: that is Write_'s job on the sequential path.
+    if (m_pMemStream)
+        return m_pMemStream->WriteAt(offset, pBuffer, cbBytes, pcbBytesWritten);
+    if (m_pFileStream)
+        return m_pFileStream->WriteAt(offset, pBuffer, cbBytes, pcbBytesWritten);
+
+    *pcbBytesWritten = 0;
+    return HRESULT_FROM_WIN32(ERROR_INVALID_STATE);
+}
+
 STDMETHODIMP
 TemporaryStream::SetFilePointer(__in LONGLONG DistanceToMove, __in DWORD dwMoveMethod, __out_opt PULONG64 pCurrPointer)
 {
