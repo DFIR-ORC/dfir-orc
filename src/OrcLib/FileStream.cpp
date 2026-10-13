@@ -211,7 +211,7 @@ HRESULT FileStream::OpenHandle(HANDLE hFile)
     return S_OK;
 }
 
-HRESULT FileStream::Duplicate(const FileStream& other)
+HRESULT FileStream::Duplicate(const FileStream& other, DWORD dwFlags)
 {
     if (m_hFile != INVALID_HANDLE_VALUE)
         Close();
@@ -224,13 +224,12 @@ HRESULT FileStream::Duplicate(const FileStream& other)
 
     const auto pk32 = ExtensionLibrary::GetLibrary<Kernel32Extension>();
 
-    HANDLE hFile = INVALID_HANDLE_VALUE;
-    if ((hFile = pk32->ReOpenFile(
-             other.m_hFile, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, FILE_FLAG_SEQUENTIAL_SCAN))
-        == INVALID_HANDLE_VALUE)
+    HANDLE hFile = pk32->ReOpenFile(other.m_hFile, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, dwFlags);
+    if (hFile == INVALID_HANDLE_VALUE)
     {
+        // Fallback: the duplicate shares the original's file object, position included.
         if (!DuplicateHandle(
-                GetCurrentProcess(), other.m_hFile, GetCurrentProcess(), &m_hFile, 0L, FALSE, DUPLICATE_SAME_ACCESS))
+                GetCurrentProcess(), other.m_hFile, GetCurrentProcess(), &hFile, 0L, FALSE, DUPLICATE_SAME_ACCESS))
         {
             return HRESULT_FROM_WIN32(GetLastError());
         }

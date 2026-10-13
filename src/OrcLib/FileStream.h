@@ -87,7 +87,10 @@ public:
     HRESULT CopyHandle(HANDLE hFile);
     HRESULT OpenHandle(HANDLE hFile);
 
-    HRESULT Duplicate(const FileStream& other);
+    // Opens a second handle on the same file. ReOpenFile gives the duplicate its own file object (own position); the
+    // DuplicateHandle fallback shares the original's. The duplicate is always GENERIC_READ. dwFlags is the
+    // cache-manager hint for the reopened handle.
+    HRESULT Duplicate(const FileStream& other, DWORD dwFlags = FILE_FLAG_SEQUENTIAL_SCAN);
 
     STDMETHOD(CreateNew)
     (__in_opt PCWSTR pwszExt,
