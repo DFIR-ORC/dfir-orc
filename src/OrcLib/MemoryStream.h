@@ -34,6 +34,21 @@ protected:
 
     HRESULT CommitBuffer(size_t dwPosition, size_t dwCommitSize);
 
+    // Grows the committed buffer so that it holds at least 'end' bytes (same growth policy as Write_).
+    HRESULT EnsureCapacity(size_t end);
+
+    STDMETHOD(ReadAt_)
+    (__in ULONG64 offset,
+     __out_bcount_part(cbBytes, *pcbBytesRead) PVOID pReadBuffer,
+     __in ULONGLONG cbBytes,
+     __out PULONGLONG pcbBytesRead) override;
+
+    STDMETHOD(WriteAt_)
+    (__in ULONG64 offset,
+     __in_bcount(cbBytesToWrite) const PVOID pWriteBuffer,
+     __in ULONGLONG cbBytesToWrite,
+     __out PULONGLONG pcbBytesWritten) override;
+
 public:
     MemoryStream();
     ~MemoryStream();
@@ -50,6 +65,8 @@ public:
     STDMETHOD(CanRead)() { return S_OK; };
     STDMETHOD(CanWrite)() { return m_bReadOnly ? S_FALSE : S_OK; };
     STDMETHOD(CanSeek)() { return S_OK; };
+    STDMETHOD(CanReadAt)() override;
+    STDMETHOD(CanWriteAt)() override;
 
     //
     // CByteStream implementation
