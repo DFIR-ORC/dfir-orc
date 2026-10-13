@@ -69,9 +69,7 @@ public:
             FILE_SHARE_READ | (bDeleteOnClose ? FILE_SHARE_DELETE : 0LU),
             NULL,
             OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL
-                | (bDeleteOnClose
-                   ? FILE_FLAG_DELETE_ON_CLOSE : 0LU),
+            FILE_ATTRIBUTE_NORMAL | (bDeleteOnClose ? FILE_FLAG_DELETE_ON_CLOSE : 0LU),
             NULL);
     }
     HRESULT WriteTo(__in PCWSTR pwzPath, bool bDeleteOnClose = false)
@@ -105,6 +103,23 @@ public:
     STDMETHOD(Write_)
     (__in_bcount(cbBytes) const PVOID pBuffer, __in ULONGLONG cbBytes, __out PULONGLONG pcbBytesWritten);
 
+    STDMETHOD(CanReadAt)() override;
+    STDMETHOD(CanWriteAt)() override;
+
+protected:
+    STDMETHOD(ReadAt_)
+    (__in ULONG64 offset,
+     __out_bcount_part(cbBytes, *pcbBytesRead) PVOID pBuffer,
+     __in ULONGLONG cbBytes,
+     __out PULONGLONG pcbBytesRead) override;
+
+    STDMETHOD(WriteAt_)
+    (__in ULONG64 offset,
+     __in_bcount(cbBytes) const PVOID pBuffer,
+     __in ULONGLONG cbBytes,
+     __out PULONGLONG pcbBytesWritten) override;
+
+public:
     STDMETHOD(SetFilePointer)
     (__in LONGLONG DistanceToMove, __in DWORD dwMoveMethod, __out_opt PULONG64 pCurrPointer);
 
