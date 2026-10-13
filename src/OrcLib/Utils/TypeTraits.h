@@ -256,6 +256,32 @@ template <typename T>
 constexpr bool is_iterable_v = is_iterable<T>::value;
 
 //
+// Is true if an lvalue of T has 'resize(size_t)'. The requires-expression is used when the compiler has concepts,
+// the C++17 detection trait otherwise (v141_xp is C++17; the fallback goes away with it).
+//
+#ifdef __cpp_concepts
+
+template <typename T>
+constexpr bool has_resize_v = requires(T& container) { container.resize(std::size_t {}); };
+
+#else
+
+template <typename T, typename = void>
+struct has_resize : std::false_type
+{
+};
+
+template <typename T>
+struct has_resize<T, std::void_t<decltype(std::declval<T&>().resize(std::size_t {}))>> : std::true_type
+{
+};
+
+template <typename T>
+constexpr bool has_resize_v = has_resize<T>::value;
+
+#endif
+
+//
 // Provide newline value for the given type
 //
 template <typename T>
