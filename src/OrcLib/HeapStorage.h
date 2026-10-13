@@ -9,6 +9,10 @@
 
 #include "OrcLib.h"
 
+#include "Log/Log.h"
+#include "Text/Fmt/std_error_code.h"
+#include "Utils/Result.h"
+
 #include <functional>
 
 #pragma managed(push, off)
@@ -72,11 +76,19 @@ public:
         if (!m_Initialized)
             throw "Storage is not initialized!!!";
 
-        if (cell)
+        if (cell == nullptr)
         {
-            m_NumberOfAllocatedCells--;
-            _ASSERT(HeapFree(m_heap, 0L, cell));
+            return;
         }
+
+        if (!HeapFree(m_heap, 0L, cell))
+        {
+            auto ec = LastWin32Error();
+            Log::Debug("Failed to free a heap storage cell [{}]", ec);
+            return;
+        }
+
+        m_NumberOfAllocatedCells--;
     }
 
     HRESULT EnumCells(std::function<void(void* lpData)> pCallback)
