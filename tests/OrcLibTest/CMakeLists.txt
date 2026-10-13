@@ -112,6 +112,9 @@ source_group(InOut\\ByteStream\\CryptoStream
 set(SRC_INOUT_BYTESTREAM "bufferstream.cpp")
 source_group(InOut\\ByteStream FILES ${SRC_INOUT_BYTESTREAM})
 
+set(SRC_TEXT "hex_test.cpp")
+source_group(Text FILES ${SRC_TEXT})
+
 set(SRC_INOUT_STRUCTUREDOUTPUT "structured_output_test.cpp")
 source_group(InOut\\StructuredOutput FILES ${SRC_INOUT_STRUCTUREDOUTPUT})
 
@@ -176,6 +179,7 @@ add_library(OrcLibTest
         ${SRC_DISK_FS_FAT}
         ${SRC_INOUT_BYTESTREAM}
         ${SRC_INOUT_BYTESTREAM_FSSTREAM}
+        ${SRC_TEXT}
         ${SRC_INOUT_BYTESTREAM_CRYPTOSTREAM}
         ${SRC_INOUT_STRUCTUREDOUTPUT}
         ${SRC_RUNNINGCODE}
