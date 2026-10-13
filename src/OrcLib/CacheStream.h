@@ -56,8 +56,6 @@ public:
     STDMETHOD(Clone)(ByteStream& clone);
     STDMETHOD(Close)();
 
-    HRESULT Duplicate(const CacheStream& other);
-
 private:
     ByteStream& m_stream;
     uint64_t m_offset;

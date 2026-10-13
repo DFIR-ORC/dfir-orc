@@ -45,17 +45,6 @@ HRESULT CacheStream::Close()
     return S_OK;
 }
 
-HRESULT CacheStream::Duplicate(const CacheStream& other)
-{
-    m_stream = other.m_stream;
-    m_offset = other.m_offset;
-    m_cacheOffset = other.m_cacheOffset;
-    m_cacheUse = other.m_cacheUse;
-    m_cacheSize = other.m_cacheSize;
-    m_cache = other.m_cache;
-    return S_OK;
-}
-
 HRESULT CacheStream::Open()
 {
     HRESULT hr = m_stream.IsOpen();
