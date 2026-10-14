@@ -137,8 +137,10 @@ void ParseImageFileHeader(
     imageFileHeader = imageNtHeader.FileHeader;
 }
 
+// 'offset' is where the optional header starts: right after the fixed part of IMAGE_NT_HEADERS.
 void ParseImageOptionalHeader(
     ByteStream& stream,
+    uint64_t offset,
     const IMAGE_FILE_HEADER& imageFileHeader,
     std::optional<PeParser::OptionalHeader>& imageOptionalHeader,
     std::error_code& ec)
@@ -173,7 +175,7 @@ void ParseImageOptionalHeader(
         case IMAGE_FILE_MACHINE_EBC:
         case IMAGE_FILE_MACHINE_ALPHA: {
             IMAGE_OPTIONAL_HEADER32 optionalHeader32 = {0};
-            ReadItem(stream, optionalHeader32, ec);
+            ReadItemAt(stream, offset, optionalHeader32, ec);
             if (ec)
             {
                 Log::Debug("Failed to read IMAGE_OPTIONAL_HEADER32 [{}]", ec);
@@ -194,7 +196,7 @@ void ParseImageOptionalHeader(
         case IMAGE_FILE_MACHINE_ARM64:
         case IMAGE_FILE_MACHINE_ALPHA64: {
             IMAGE_OPTIONAL_HEADER64 optionalHeader64 = {0};
-            ReadItem(stream, optionalHeader64, ec);
+            ReadItemAt(stream, offset, optionalHeader64, ec);
             if (ec)
             {
                 Log::Debug("Failed to read IMAGE_OPTIONAL_HEADER64 [{}]", ec);
@@ -222,7 +224,8 @@ bool IsRangeValid(uint64_t bufferSize, uint64_t offset, uint64_t size)
     return offset <= bufferSize && size <= bufferSize - offset;
 }
 
-// 'offset': the optional header offset plus SizeOfOptionalHeader
+// 'offset' is where the section table starts: the optional header's offset plus SizeOfOptionalHeader, which is
+// what IMAGE_FIRST_SECTION computes on a mapped image.
 void ParseImageSections(
     ByteStream& stream,
     uint64_t streamSize,
@@ -286,7 +289,7 @@ Result<ResourceDirectory> ParseResourceDirectory(ByteStream& stream, uint64_t of
         static_cast<size_t>(directory.NumberOfIdEntries) + static_cast<size_t>(directory.NumberOfNamedEntries);
 
     std::vector<IMAGE_RESOURCE_DIRECTORY_ENTRY> entries(numberOfEntries);
-    ReadChunk(stream, entries, ec);
+    ReadChunkAt(stream, offset + sizeof(IMAGE_RESOURCE_DIRECTORY), entries, ec);
     if (ec)
     {
         Log::Debug("Failed to read resource directory entries [{}]", ec);
@@ -578,8 +581,19 @@ PeParser::PeParser(ByteStream& stream, PeLayout layout, std::error_code& ec)
 
     if (m_imageFileHeader)
     {
-        // The optional header follows the NT header: it is read at the stream position left by ParseImageFileHeader
-        ::ParseImageOptionalHeader(m_stream, *m_imageFileHeader, m_imageOptionalHeader, ec);
+        // A negative e_lfanew should have failed the NT header read: kept as a fail-closed guard
+        if (m_imageDosHeader.e_lfanew < 0)
+        {
+            Log::Debug(
+                "Invalid e_lfanew (value: {}), optional header and sections not read", m_imageDosHeader.e_lfanew);
+            return;
+        }
+
+        // Every header is read at its own offset: the positional path of the ReadItemAt/ReadChunkAt helpers does
+        // not move the stream's sequential position, so nothing here may rely on where the previous read stopped.
+        const uint64_t optionalHeaderOffset =
+            static_cast<uint64_t>(m_imageDosHeader.e_lfanew) + sizeof(ImageNtHeaderFixedSize);
+        ::ParseImageOptionalHeader(m_stream, optionalHeaderOffset, *m_imageFileHeader, m_imageOptionalHeader, ec);
         if (ec)
         {
             ec.clear();
@@ -600,16 +614,8 @@ PeParser::PeParser(ByteStream& stream, PeLayout layout, std::error_code& ec)
             }
         }
 
-        // A negative e_lfanew should have failed the NT header read: kept as a fail-closed guard
-        if (m_imageDosHeader.e_lfanew < 0)
-        {
-            Log::Debug("Invalid e_lfanew (value: {}), sections not read", m_imageDosHeader.e_lfanew);
-            return;
-        }
-
         // At most 2^31 + 24 + 0xFFFF: no overflow in uint64_t
-        const uint64_t sectionsOffset = static_cast<uint64_t>(m_imageDosHeader.e_lfanew)
-            + sizeof(ImageNtHeaderFixedSize) + m_imageFileHeader->SizeOfOptionalHeader;
+        const uint64_t sectionsOffset = optionalHeaderOffset + m_imageFileHeader->SizeOfOptionalHeader;
         ::ParseImageSections(m_stream, m_streamSize, sectionsOffset, *m_imageFileHeader, m_imageSectionsHeaders, ec);
         if (ec)
         {
