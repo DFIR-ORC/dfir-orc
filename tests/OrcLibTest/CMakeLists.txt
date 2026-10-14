@@ -111,7 +111,10 @@ source_group(InOut\\ByteStream\\CryptoStream
         ${SRC_INOUT_BYTESTREAM_CRYPTOSTREAM}
 )
 
-set(SRC_INOUT_BYTESTREAM "bufferstream.cpp")
+set(SRC_INOUT_BYTESTREAM
+    "bufferstream.cpp"
+    "page_fault_mapping_test.cpp"
+)
 source_group(InOut\\ByteStream FILES ${SRC_INOUT_BYTESTREAM})
 
 set(SRC_TEXT "hex_test.cpp")

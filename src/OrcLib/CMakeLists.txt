@@ -661,6 +661,8 @@ set(SRC_STREAM
     "Stream/BasicStreamReader.h"
     "Stream/BufferStreamConcept.h"
     "Stream/ByteStreamConcept.h"
+    "Stream/PageFaultMapping.h"
+    "Stream/PageFaultMapping.cpp"
     "Stream/SeekDirection.h"
     "Stream/SpanStreamConcept.h"
     "Stream/Stream.h"

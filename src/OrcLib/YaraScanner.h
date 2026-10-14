@@ -140,6 +140,9 @@ public:
 
     HRESULT ScanBlocks(const std::shared_ptr<ByteStream>& stream, MatchingRuleCollection& matchingRules);
 
+    // True when Scan maps the stream and reads it as it goes: no need to load it in memory first
+    bool MapsStream() const { return m_config.ScanMethod() == YaraScanMethod::Blocks; }
+
     HRESULT Scan(const std::shared_ptr<ByteStream>& stream, MatchingRuleCollection& matchingRules);
     HRESULT Scan(
         const std::shared_ptr<ByteStream>& stream,

@@ -11,6 +11,8 @@
 #include "MemoryStream.h"
 #include "FileStream.h"
 #include "FileMappingStream.h"
+#include "Stream/PageFaultMapping.h"
+#include "Text/Fmt/std_error_code.h"
 
 #include "WideAnsi.h"
 #include "ParameterCheck.h"
@@ -34,13 +36,20 @@ struct YaraMemoryBlockContext
     YR_MEMORY_BLOCK_ITERATOR iterator;
     YR_MEMORY_BLOCK block;
     uint64_t streamSize;  // cache stream size
+    const uint8_t* mappedData = nullptr;  // the whole stream, read on access, when it could be mapped
 };
 
 const uint8_t* YaraFetchDataCallback(YR_MEMORY_BLOCK* block)
 {
     auto context = reinterpret_cast<YaraMemoryBlockContext*>(block->context);
 
-    // A stream larger than the buffer is fetched as several blocks, and a block can be fetched again: read at its offset
+    if (context->mappedData != nullptr)
+    {
+        return context->mappedData;
+    }
+
+    // A stream larger than the buffer is fetched as several blocks, and a block can be fetched again: read at its
+    // offset
     HRESULT hr = context->stream.SetFilePointer(context->block.base, FILE_BEGIN, nullptr);
     if (FAILED(hr))
     {
@@ -519,13 +528,32 @@ HRESULT Orc::YaraScanner::Scan(const CBinaryBuffer& buffer, ULONG bytesToScan, M
 
 HRESULT YaraScanner::ScanBlocks(const std::shared_ptr<ByteStream>& stream, MatchingRuleCollection& matchingRules)
 {
-    // The stream is loaded whole as one block (see 'iterator.first'), in a buffer sized here and not in YARA's
-    // callbacks: an allocation failure must not throw through YARA's C frames, and on 32 bits the stream size must
-    // not be truncated. A stream larger than the bound is scanned as several blocks, where modules like 'pe' may not
-    // see the whole file but every byte is scanned.
+    // The whole stream is one block (see 'iterator.first'): mapped, it is read as YARA accesses it with a bounded
+    // memory use. Without address space for the mapping (32 bits) it is loaded in the block buffer.
+    constexpr size_t kMappingWindowSize = 1024 * 1024;
+    constexpr size_t kMappingMemoryBudget = 64 * 1024 * 1024;
+
+    std::unique_ptr<PageFaultMapping> mapping;
+    if (stream->GetSize() != 0)
+    {
+        auto rv = PageFaultMapping::Create(stream, kMappingWindowSize, kMappingMemoryBudget);
+        if (rv)
+        {
+            mapping = std::move(*rv);
+        }
+        else
+        {
+            Log::Debug("Failed to map the stream to scan, loading it [{}]", rv.error());
+        }
+    }
+
+    // Without a mapping the stream is loaded as one block (see 'iterator.first'), in a buffer sized here and not in
+    // YARA's callbacks: an allocation failure must not throw through YARA's C frames, and on 32 bits the stream size
+    // must not be truncated. A stream larger than the bound is scanned as several blocks, where modules like 'pe' may
+    // not see the whole file but every byte is scanned.
     constexpr uint64_t kMaximumBlockSize = sizeof(size_t) == 8 ? 1024ULL * 1024 * 1024 : 256ULL * 1024 * 1024;
     const uint64_t streamSize = stream->GetSize();
-    if (streamSize != 0)
+    if (!mapping && streamSize != 0)
     {
         const size_t blockSize = static_cast<size_t>(std::min(streamSize, kMaximumBlockSize));
         if (blockSize < streamSize)
@@ -537,6 +565,7 @@ HRESULT YaraScanner::ScanBlocks(const std::shared_ptr<ByteStream>& stream, Match
     }
 
     ::YaraMemoryBlockContext context = {*stream, m_blockBuffer};
+    context.mappedData = mapping ? mapping->Data().data() : nullptr;
     context.block.context = &context;
     context.block.fetch_data =
         ::YaraFetchDataCallback;  // BEWARE: will be called for both 'iterator.first' and 'iterator.next'
@@ -577,8 +606,15 @@ HRESULT YaraScanner::ScanBlocks(const std::shared_ptr<ByteStream>& stream, Match
         // context->block.size = std::min(
         //    static_cast<uint64_t>(context->buffer.size()),
         //    std::min(static_cast<uint64_t>(1048576), context->streamSize));
-        context->block.size =
-            static_cast<size_t>(std::min(context->streamSize, static_cast<uint64_t>(context->buffer.size())));
+        if (context->mappedData != nullptr)
+        {
+            context->block.size = static_cast<size_t>(context->streamSize);
+        }
+        else
+        {
+            context->block.size =
+                static_cast<size_t>(std::min(context->streamSize, static_cast<uint64_t>(context->buffer.size())));
+        }
 
         context->block.base = 0;
         return &context->block;
@@ -628,6 +664,28 @@ HRESULT YaraScanner::ScanBlocks(const std::shared_ptr<ByteStream>& stream, Match
         scan_callback,
         &scan_details,
         static_cast<int>(std::chrono::seconds(m_config.timeOut()).count()));
+
+    if (mapping && mapping->DataEnd() < mapping->Data().size())
+    {
+        Log::Warn(
+            "Scanned zeroes past the end of the data (end: {:#x}, size: {})",
+            mapping->DataEnd(),
+            mapping->Data().size());
+    }
+
+    if (mapping && mapping->UnreadableBytes() != 0)
+    {
+        Log::Warn(
+            "Scanned zeroes in place of {} unreadable bytes [{}]",
+            mapping->UnreadableBytes(),
+            mapping->FirstReadError());
+    }
+
+    // A stream loaded whole leaves the buffer at its size: release a large one rather than keep it for the whole run
+    if (m_blockBuffer.capacity() > kMappingMemoryBudget)
+    {
+        MemoryBlockBuffer().swap(m_blockBuffer);
+    }
 
     switch (rv)
     {

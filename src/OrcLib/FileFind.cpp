@@ -3127,7 +3127,7 @@ FileFind::FileFindMatchAllYaraRules(const Orc::MFTRecord& record, size_t dataAtt
         return ec;
     }
 
-    auto stream = ::GetOptimalStream(dataStream, 1024 * 1024 * 32);
+    auto stream = m_YaraScan->MapsStream() ? dataStream : ::GetOptimalStream(dataStream, 1024 * 1024 * 32);
 
     auto [hrScan, matchingRules] = m_YaraScan->Scan(stream);
     if (FAILED(hrScan))
@@ -3225,8 +3225,9 @@ std::pair<Orc::FileFind::SearchTerm::Criteria, std::optional<MatchingRuleCollect
             return {SearchTerm::Criteria::NONE, std::nullopt};
         }
 
-        // Yara seeks a lot, mapping to memory makes execution x3 faster (Yara v4.2.0 and comparison done with NVMe)
-        auto stream = GetOptimalStream(pDataStream, 1024 * 1024 * 32);
+        // Yara seeks a lot, memory makes execution x3 faster (Yara v4.2.0 and comparison done with NVMe): the default
+        // method maps the stream itself, the others get it loaded
+        auto stream = m_YaraScan->MapsStream() ? pDataStream : GetOptimalStream(pDataStream, 1024 * 1024 * 32);
 
         auto [hr, matchingRules] = m_YaraScan->Scan(stream);
         if (FAILED(hr))
