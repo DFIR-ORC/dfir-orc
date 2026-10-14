@@ -429,6 +429,7 @@ HRESULT MFTOnline::EnumMFTRecord(MFTUtils::EnumMFTRecordCall pCallBack)
             }
             extent_position += ullBytesRead;
             position += ullBytesRead;
+            ullFRSLeftToRead -= std::min<ULONGLONG>(ullFRSLeftToRead, ullBytesRead / ulBytesPerFRS);
         }
     }
 
