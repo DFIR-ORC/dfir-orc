@@ -1506,6 +1506,17 @@ MFTWalker::AddRecord(MFTUtils::SafeMFTSegmentNumber& ullRecordIndex, CBinaryBuff
             SafeReference.SequenceNumber = pHeader->SequenceNumber;
         }
 
+        // A record is identified by its slot: a header naming another record is a stale copy (e.g. reused clusters)
+        // that must not take the place of the record it names
+        if (NtfsSegmentNumber(&SafeReference) != ullRecordIndex)
+        {
+            Log::Warn(
+                "Skipping MFT record whose header does not match its slot (slot: {:#x}, header: {:#x})",
+                ullRecordIndex,
+                NtfsSegmentNumber(&SafeReference));
+            return S_OK;
+        }
+
         MFTUtils::SafeMFTSegmentNumber SafeFRN = NtfsFullSegmentNumber(&SafeReference);
 
         const auto pIter = m_MFTMap.find(SafeFRN);
@@ -1561,16 +1572,6 @@ MFTWalker::AddRecord(MFTUtils::SafeMFTSegmentNumber& ullRecordIndex, CBinaryBuff
         }
 
         Log::Trace("AddRecordCallback: adding record '{:#x}'", NtfsFullSegmentNumber(&pRecord->m_FileReferenceNumber));
-
-        if (ullRecordIndex != pRecord->m_FileReferenceNumber.SegmentNumberLowPart)
-        {
-            Log::Debug(
-                "Segment number {} out of sequence {} (correction applied: {})",
-                ullRecordIndex,
-                pRecord->m_FileReferenceNumber.SegmentNumberLowPart,
-                ullRecordIndex - pRecord->m_FileReferenceNumber.SegmentNumberLowPart);
-            ullRecordIndex = pRecord->m_FileReferenceNumber.SegmentNumberLowPart;
-        }
 
         if (m_resurrectRecordMode == ResurrectRecordsMode::kYes
             || m_resurrectRecordMode == ResurrectRecordsMode::kResident
