@@ -588,7 +588,9 @@ def _write_manifest(rows: list[dict], out_dir: str, engine) -> None:
     import csv as _csv
     csv_path = os.path.join(scratch.directory("manifest_"), "manifest.csv")
     with open(csv_path, "w", newline="", encoding="utf-8") as f:
-        w = _csv.writer(f)
+        # Every field quoted: duckdb's sniffer only samples the first rows, and with minimal quoting a path
+        # with a comma deep in the file ('for_i,v_in_ipairs().plist') was split once quotes were sniffed absent
+        w = _csv.writer(f, quoting=_csv.QUOTE_ALL)
         w.writerow(["relpath", "size", "crc", "isCsv"])
         for r in rows:
             w.writerow([r["relpath"], r["size"], r["crc"], r["isCsv"]])
