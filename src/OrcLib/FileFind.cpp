@@ -1275,11 +1275,10 @@ wstring FileFind::SearchTerm::GetDescription() const
 
         if (bContainsIsHex)
         {
-            stream << L"Contains=0x" << hex;
-
+            // Two digits per byte: a byte under 0x10 printed alone made '50450000' read '504500'
+            stream << L"Contains=0x";
             for (DWORD i = 0; i < Contains.GetCount(); i++)
-                stream << Contains.Get<BYTE>(i);
-            stream << dec;
+                stream << fmt::format(L"{:02x}", Contains.Get<BYTE>(i));
         }
         else
         {
@@ -1297,10 +1296,9 @@ wstring FileFind::SearchTerm::GetDescription() const
     {
         if (!bFirst)
             stream << L", ";
-        stream << "Header=" << hex;
-
+        stream << "Header=";
         for (DWORD i = 0; i < Header.GetCount(); i++)
-            stream << Header.Get<BYTE>(i);
+            stream << fmt::format(L"{:02x}", Header.Get<BYTE>(i));
         bFirst = false;
     }
     if (Required & SearchTerm::Criteria::HEADER_REGEX)
