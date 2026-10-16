@@ -3311,8 +3311,10 @@ FileFind::RegExHeader(const std::shared_ptr<SearchTerm>& aTerm, const std::share
             return SearchTerm::Criteria::NONE;
         }
 
+        // A data shorter than the header leaves zeroes in the end of the buffer, not what the heap held
         CBinaryBuffer buffer;
         buffer.SetCount(aTerm->HeaderLen);
+        buffer.ZeroMe();
         ULONGLONG ullBytesRead = 0;
         ULONGLONG ullBytesToRead = aTerm->HeaderLen;
 
