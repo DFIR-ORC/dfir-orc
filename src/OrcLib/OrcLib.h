@@ -18,7 +18,11 @@
 
 // WinSock2 before Windows.h: the SDK Windows.h pulls in the WinSock 1 declarations otherwise, and the
 // two headers define the same structures. ATL's atldef.h used to do exactly this for the whole project.
-#include <WinSock2.h>
+// A consumer that already included a full (non-lean) <Windows.h> already has WinSock 1 (_WINSOCKAPI_ is
+// defined): WinSock2.h would then redefine every socket structure, so keep the WinSock 1 set in that case.
+#ifndef _WINSOCKAPI_
+#    include <WinSock2.h>
+#endif
 #include <Windows.h>
 
 #include <fmt/core.h>
