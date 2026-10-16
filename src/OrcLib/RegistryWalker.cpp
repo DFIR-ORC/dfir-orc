@@ -300,7 +300,13 @@ HRESULT RegistryHive::LoadHive(ByteStream& HiveStream)
 
         if (ulTmp == 0)
         {
-            Log::Error("Read error, aborting read operation");
+            // A hive shorter than its size must fail: returning the read's S_OK left the walk without a hive
+            if (SUCCEEDED(hr))
+            {
+                hr = HRESULT_FROM_WIN32(ERROR_HANDLE_EOF);
+            }
+
+            Log::Error("Read error, aborting read operation (read: {}/{}) [{}]", ulRead, ulSize, SystemError(hr));
             free(m_pHiveBuffer);
             m_pHiveBuffer = nullptr;
             m_ulHiveBufferSize = 0LL;
