@@ -17,6 +17,7 @@
 
 #include "Log/Log.h"
 #include "Utils/BufferView.h"
+#include "Utils/String.h"
 
 #include <cstddef>
 #include <new>
@@ -81,6 +82,21 @@ void ForEachStreamName(const Orc::BufferView& buffer, FnT&& onName)
 }
 
 }  // namespace
+
+std::wstring_view Orc::VolumeRelativeName(std::wstring_view fullName, std::wstring_view rootPath)
+{
+    if (!rootPath.empty() && rootPath.back() == L'\\')
+    {
+        rootPath.remove_suffix(1);
+    }
+
+    if (rootPath.empty() || !StartsWith(fullName, rootPath))
+    {
+        return fullName;
+    }
+
+    return fullName.substr(rootPath.size());
+}
 
 USNRecordFileInfo::USNRecordFileInfo(
     LPCWSTR szComputerName,
@@ -568,6 +584,31 @@ HRESULT USNRecordFileInfo::WriteParentFRN(ITableOutput& output)
         return E_POINTER;
 
     return output.WriteInteger(m_pUSNRecord->ParentFileReferenceNumber);
+}
+
+HRESULT USNRecordFileInfo::HandleIntentions(const Intentions& intention, ITableOutput& output)
+{
+    if (intention != Intentions::FILEINFO_FULLNAME && intention != Intentions::FILEINFO_PARENTNAME)
+    {
+        return NtfsFileInfo::HandleIntentions(intention, output);
+    }
+
+    // Guarded because a std::wstring_view built on a null pointer is undefined behavior, not an empty view
+    if (m_szFullName == nullptr || m_pVolReader == nullptr)
+    {
+        auto ec = std::make_error_code(std::errc::invalid_argument);
+        Log::Debug(L"Failed to write name: no full name or no volume [{}]", ec);
+        return E_POINTER;
+    }
+
+    const std::wstring_view name = VolumeRelativeName(m_szFullName, m_pVolReader->ShortVolumeName());
+    if (intention == Intentions::FILEINFO_FULLNAME)
+    {
+        return output.WriteString(name);
+    }
+
+    // ParentPath() drops the trailing '\' on its own, as FileInfo::WriteParentName does
+    return output.WriteString(ParentPath(name));
 }
 
 USNRecordFileInfo::~USNRecordFileInfo(void) {}

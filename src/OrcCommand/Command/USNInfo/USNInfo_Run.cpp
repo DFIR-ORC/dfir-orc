@@ -102,7 +102,7 @@ HRESULT Main::USNRecordInformation(
 
         if (!config.bCompactForm)
         {
-            output.WriteString(szFullName);
+            output.WriteString(VolumeRelativeName(szFullName, volreader->ShortVolumeName()));
         }
         else
         {
