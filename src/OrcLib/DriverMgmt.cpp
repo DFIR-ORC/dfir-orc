@@ -215,8 +215,6 @@ HRESULT Driver::Install(const std::wstring& strX86DriverRef, const std::wstring&
 
     auto pTerminationHandler = std::make_shared<DriverTermination>(shared_from_this());
 
-    std::wstring strDriverFileName;
-
     Log::Debug(L"ExtensionLibrary: Loading value '{}'", m_strDriverRef);
 
     std::wstring strNewLibRef;
@@ -249,6 +247,10 @@ HRESULT Driver::Install(const std::wstring& strX86DriverRef, const std::wstring&
                 return hr;
             }
         }
+        else
+        {
+            m_strDriverFileName = strNewLibRef;
+        }
     }
     else
     {
@@ -266,7 +268,7 @@ HRESULT Driver::Install(const std::wstring& strX86DriverRef, const std::wstring&
                         m_strServiceName,
                         RESSOURCE_READ_EXECUTE_BA,
                         m_manager->m_strTempDir,
-                        strDriverFileName)))
+                        m_strDriverFileName)))
             {
                 Log::Error(
                     L"Failed to extract driver resource '{}' into '{}' [{}]",
