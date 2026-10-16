@@ -577,16 +577,23 @@ HRESULT MftRecordAttribute::GetStreams(
         if (FAILED(hr = stream->Open()))
             return hr;
 
-        ULONGLONG ullBytesWritten = 0LL;
-        if (FAILED(
-                hr = stream->Write(
-                    ((PBYTE)m_pHeader) + m_pHeader->Form.Resident.ValueOffset,
-                    m_pHeader->Form.Resident.ValueLength,
-                    &ullBytesWritten)))
-            return hr;
-
-        if (ullBytesWritten != m_pHeader->Form.Resident.ValueLength)
+        const BufferView value = GetResidentValue(m_pHeader);
+        if (value.size() != m_pHeader->Form.Resident.ValueLength)
         {
+            Log::Debug("Invalid resident attribute: value out of its attribute");
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        }
+
+        ULONGLONG ullBytesWritten = 0LL;
+        if (FAILED(hr = stream->Write(const_cast<uint8_t*>(value.data()), value.size(), &ullBytesWritten)))
+        {
+            Log::Debug("Failed to copy the resident value [{}]", SystemError(hr));
+            return hr;
+        }
+
+        if (ullBytesWritten != value.size())
+        {
+            Log::Debug("Failed to copy the resident value (written: {})", ullBytesWritten);
             return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
         }
 
@@ -1056,22 +1063,28 @@ HRESULT WOFReparseAttribute::GetStreams(
             return hr;
         }
 
-        ULONGLONG ullBytesWritten = 0LL;
-        hr = bufferStream->Write(
-            ((PBYTE)wofAttribute->Header()) + wofAttribute->Header()->Form.Resident.ValueOffset,
-            wofAttribute->Header()->Form.Resident.ValueLength,
-            &ullBytesWritten);
-        if (FAILED(hr))
+        const BufferView value = GetResidentValue(wofAttribute->Header());
+        if (value.size() != wofAttribute->Header()->Form.Resident.ValueLength)
         {
-            return hr;
-        }
-
-        if (ullBytesWritten != wofAttribute->Header()->Form.Resident.ValueLength)
-        {
+            Log::Error("Invalid WOF record: 'WofCompressedData' value out of its attribute");
             return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
         }
 
-        wofCompressedSize = wofAttribute->Header()->Form.Resident.ValueLength;
+        ULONGLONG ullBytesWritten = 0LL;
+        hr = bufferStream->Write(const_cast<uint8_t*>(value.data()), value.size(), &ullBytesWritten);
+        if (FAILED(hr))
+        {
+            Log::Debug("Failed to copy the resident 'WofCompressedData' value [{}]", SystemError(hr));
+            return hr;
+        }
+
+        if (ullBytesWritten != value.size())
+        {
+            Log::Debug("Failed to copy the resident 'WofCompressedData' value (written: {})", ullBytesWritten);
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        }
+
+        wofCompressedSize = value.size();
         rawStream = bufferStream;
     }
     else
