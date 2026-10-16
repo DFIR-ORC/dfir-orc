@@ -535,6 +535,10 @@ HRESULT MftRecordAttribute::GetStreams(
                     Log::Error("Failed to open UncompressNTFSStream [{}]", SystemError(hr));
                     return hr;
                 }
+                else if (hr == S_FALSE && baseRecord == nullptr)
+                {
+                    Log::Debug("Issues when opening compressed file without base record");
+                }
                 else if (hr == S_FALSE)
                 {
                     auto pFN = baseRecord->GetDefaultFileName();
