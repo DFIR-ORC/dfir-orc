@@ -12,31 +12,36 @@ inline Result<size_t> Driver::DeviceIoControl(DWORD dwIoControlCode, const Span<
 {
     using namespace msl::utilities;
 
+    DWORD nOutBufferSize = 0LU;
+    if (!SafeCast(output.size() * sizeof(_Tout), nOutBufferSize))
+        return Win32Error(ERROR_ARITHMETIC_OVERFLOW);
+
     DWORD dwBytesReturned = 0LU;
     if (auto hr = DeviceIoControl(
             dwIoControlCode,
             static_cast<LPVOID>(input.data()),
             SafeInt<DWORD>(input.size() * sizeof(_Tin)),
             static_cast<LPVOID>(output.data()),
-            SafeInt<DWORD>(output.size() * sizeof(_Tout)),
+            nOutBufferSize,
             &dwBytesReturned,
             NULL);
         FAILED(hr))
         return SystemError(hr);
 
-    if (dwBytesReturned % sizeof(_Tout))
+    auto count = DeviceIoControlOutputCount(dwBytesReturned, nOutBufferSize, sizeof(_Tout));
+    if (!count)
     {
         Log::Error(
-            L"{}::DeviceIoControl({}) returned incomplete/invalid data ({} bytes returned when exepected element "
-            L"size is {}",
+            L"{}::DeviceIoControl({}) returned incomplete/invalid data ({} bytes returned for an output buffer of {} "
+            L"bytes when expected element size is {})",
             m_strServiceName,
             dwIoControlCode,
             dwBytesReturned,
+            nOutBufferSize,
             sizeof(_Tout));
-        return Win32Error(ERROR_INVALID_DATA);
     }
 
-    return dwBytesReturned / sizeof(_Tout);
+    return count;
 }
 
 template <typename _Tout, typename _Tin>
@@ -47,18 +52,17 @@ Driver::DeviceIoControl(DWORD dwIoControlCode, const Span<_Tin>& input, DWORD dw
 
     Buffer<_Tout> output;
     output.resize(dwExpectedOutputElements);
-    DWORD dwBytesReturned = SafeInt<DWORD>(output.size() * sizeof(_Tout));
+
+    DWORD nOutBufferSize = 0LU;
+    if (!SafeCast(output.size() * sizeof(_Tout), nOutBufferSize))
+        return Win32Error(ERROR_ARITHMETIC_OVERFLOW);
+
+    DWORD dwBytesReturned = 0LU;
 
     if (input.empty())
     {
         if (auto hr = DeviceIoControl(
-                dwIoControlCode,
-                NULL,
-                0LU,
-                static_cast<LPVOID>(output.data()),
-                SafeInt<DWORD>(output.size() * sizeof(_Tout)),
-                &dwBytesReturned,
-                NULL);
+                dwIoControlCode, NULL, 0LU, static_cast<LPVOID>(output.data()), nOutBufferSize, &dwBytesReturned, NULL);
             FAILED(hr))
             return SystemError(hr);
     }
@@ -69,25 +73,28 @@ Driver::DeviceIoControl(DWORD dwIoControlCode, const Span<_Tin>& input, DWORD dw
                 static_cast<LPVOID>(input.data()),
                 SafeInt<DWORD>(input.size() * sizeof(_Tin)),
                 static_cast<LPVOID>(output.data()),
-                SafeInt<DWORD>(output.size() * sizeof(_Tout)),
+                nOutBufferSize,
                 &dwBytesReturned,
                 NULL);
             FAILED(hr))
             return SystemError(hr);
     }
 
-    if (dwBytesReturned % sizeof(_Tout))
+    auto count = DeviceIoControlOutputCount(dwBytesReturned, nOutBufferSize, sizeof(_Tout));
+    if (!count)
     {
         Log::Error(
-            L"{}::DeviceIoControl({}) returned incomplete/invalid data ({} bytes returned when exepected element "
-            L"size is {}",
+            L"{}::DeviceIoControl({}) returned incomplete/invalid data ({} bytes returned for an output buffer of {} "
+            L"bytes when expected element size is {})",
             m_strServiceName,
             dwIoControlCode,
             dwBytesReturned,
+            nOutBufferSize,
             sizeof(_Tout));
-        return SystemError(HRESULT_FROM_WIN32(ERROR_INVALID_DATA));
+        return count.error();
     }
-    output.resize(dwBytesReturned / sizeof(_Tout));
+
+    output.resize(*count);
     return output;
 }
 
@@ -118,31 +125,31 @@ inline Result<Buffer<_Tout>> Driver::DeviceIoControl(DWORD dwIoControlCode, DWOR
     Buffer<_Tout> output;
     output.resize(dwExpectedOutputElements);
 
+    DWORD nOutBufferSize = 0LU;
+    if (!SafeCast(output.size() * sizeof(_Tout), nOutBufferSize))
+        return Win32Error(ERROR_ARITHMETIC_OVERFLOW);
+
     DWORD dwBytesReturned = 0LU;
     if (auto hr = DeviceIoControl(
-            dwIoControlCode,
-            NULL,
-            0LU,
-            static_cast<LPVOID>(output.data()),
-            SafeInt<DWORD>(output.capacity() * sizeof(_Tout)),
-            &dwBytesReturned,
-            NULL);
+            dwIoControlCode, NULL, 0LU, static_cast<LPVOID>(output.data()), nOutBufferSize, &dwBytesReturned, NULL);
         FAILED(hr))
         return SystemError(hr);
 
-    if (dwBytesReturned % sizeof(_Tout))
+    auto count = DeviceIoControlOutputCount(dwBytesReturned, nOutBufferSize, sizeof(_Tout));
+    if (!count)
     {
         Log::Error(
-            L"{}::DeviceIoControl({}) returned incomplete/invalid data ({} bytes returned when exepected element "
-            L"size is {}",
+            L"{}::DeviceIoControl({}) returned incomplete/invalid data ({} bytes returned for an output buffer of {} "
+            L"bytes when expected element size is {})",
             m_strServiceName,
             dwIoControlCode,
             dwBytesReturned,
+            nOutBufferSize,
             sizeof(_Tout));
-        return SystemError(HRESULT_FROM_WIN32(ERROR_INVALID_DATA));
+        return count.error();
     }
 
-    output.resize(dwBytesReturned / sizeof(_Tout));
+    output.resize(*count);
     return output;
 }
 

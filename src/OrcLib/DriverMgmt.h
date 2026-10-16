@@ -42,6 +42,29 @@ enum class DriverStartupMode
     System
 };
 
+/**
+ * @brief Converts the byte count a driver reports for an IOCTL into a whole number of output elements.
+ *
+ * A reply is trusted only when it fits in the output buffer the driver was handed and splits evenly into elements;
+ * anything else is refused so that a caller never resizes its buffer past memory the driver could have written.
+ *
+ * @param [in] bytes_returned Byte count reported by the driver.
+ * @param [in] output_buffer_bytes Size, in bytes, of the output buffer handed to the driver.
+ * @param [in] element_size Size, in bytes, of one output element.
+ * @return The element count, or `ERROR_INVALID_DATA` when `bytes_returned` exceeds `output_buffer_bytes`, is not a
+ *         multiple of `element_size`, or `element_size` is zero.
+ */
+inline Result<size_t>
+DeviceIoControlOutputCount(DWORD bytes_returned, DWORD output_buffer_bytes, size_t element_size) noexcept
+{
+    if (element_size == 0 || bytes_returned > output_buffer_bytes || bytes_returned % element_size != 0)
+    {
+        return Win32Error(ERROR_INVALID_DATA);
+    }
+
+    return static_cast<size_t>(bytes_returned) / element_size;
+}
+
 class DriverMgmt;
 
 class DriverTermination;
