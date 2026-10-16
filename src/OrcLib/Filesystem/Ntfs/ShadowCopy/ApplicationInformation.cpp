@@ -12,7 +12,7 @@
 namespace {
 
 template <typename LengthT, typename CharT = char>
-static std::basic_string_view<CharT> DecodeLengthValue(Orc::BufferView buffer, std::error_code& ec)
+static std::basic_string_view<CharT> DecodeLengthValue(Orc::BufferView& buffer, std::error_code& ec)
 {
     auto input = buffer;
 
@@ -156,7 +156,7 @@ void ApplicationInformation::VssLocalInfo::Parse(
         ec.clear();
     }
 
-    auto dynamicLayout = buffer.subspan(sizeof(Layout));
+    BufferView dynamicLayout = buffer.subspan(sizeof(Layout));
     info.m_machineString = DecodeLengthValue<uint16_t, wchar_t>(dynamicLayout, ec);
     if (ec)
     {
