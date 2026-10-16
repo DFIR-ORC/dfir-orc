@@ -182,3 +182,22 @@ set(OPTION "/INCREMENTAL:NO")
 add_link_options($<$<CONFIG:RELWITHDEBINFO>:${OPTION}>)
 
 endmacro()
+
+# rc.exe opens the files of the BINARY resources itself: no dependency scanner sees them, so an edited one would not
+# rebuild the .res. Adds them to the OBJECT_DEPENDS of 'rcFile', in the calling directory, since source properties
+# are directory scoped: call it in each directory with a target compiling 'rcFile'.
+function(orc_add_rc_binary_depends rcFile)
+    get_filename_component(rcDir "${rcFile}" DIRECTORY)
+    file(STRINGS "${rcFile}" lines REGEX "^[A-Za-z0-9_]+[ \t]+BINARY[ \t]+\"")
+
+    set(depends)
+    foreach(line IN LISTS lines)
+        string(REGEX REPLACE "^.*BINARY[ \t]+\"([^\"]+)\".*$" "\\1" path "${line}")
+        list(APPEND depends "${rcDir}/${path}")
+    endforeach()
+
+    set_property(SOURCE "${rcFile}" APPEND PROPERTY OBJECT_DEPENDS ${depends})
+
+    # The list is read at configure time: an edited .rc configures again
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${rcFile}")
+endfunction()

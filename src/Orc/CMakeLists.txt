@@ -38,6 +38,9 @@ add_executable(Orc
     ${SRC}
 )
 
+# OrcCommand.rc comes with OrcCommand and is compiled here too
+orc_add_rc_binary_depends("${ORC_ROOT}/src/OrcCommand/OrcCommand.rc")
+
 target_include_directories(Orc
     PRIVATE
         ${GENERATED_SRC_DIR}
