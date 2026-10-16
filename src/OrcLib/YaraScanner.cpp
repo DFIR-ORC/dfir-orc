@@ -752,7 +752,7 @@ HRESULT Orc::YaraScanner::ScanFileMapping(
     else
     {
         Log::Error(L"Failed to scan file content in file mapping", stream->GetSize(), ullBytesCopied);
-        return ERROR_INVALID_DATA;
+        return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
     }
     return S_OK;
 }
