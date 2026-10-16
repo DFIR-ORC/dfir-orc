@@ -279,13 +279,21 @@ void Print(
     uint64_t carvedFileCount = 0;
 
     std::vector<char> buffer;
-    buffer.resize(static_cast<size_t>(indexRootAttributes.SizePerIndex()));
+    const size_t blockSize = static_cast<size_t>(indexRootAttributes.SizePerIndex());
 
     auto stream = attributes.GetDataStream(volume);
+    if (stream == nullptr)
+    {
+        Log::Error("Failed to open $INDEX_ALLOCATION");
+        return;
+    }
 
     for (uint64_t read = 1; read > 0; ++blockId)
     {
-        HRESULT hr = stream->Read(buffer.data(), buffer.capacity(), &read);
+        // Each read gets a whole block: the previous one may have shrunk the buffer
+        buffer.resize(blockSize);
+
+        HRESULT hr = stream->Read(buffer.data(), buffer.size(), &read);
         if (FAILED(hr))
         {
             Log::Error("Failed to read $INDEX_ALLOCATION [{}]", SystemError(hr));
