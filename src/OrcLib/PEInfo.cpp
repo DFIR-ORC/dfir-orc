@@ -27,6 +27,36 @@
 
 using namespace Orc;
 
+namespace {
+
+// The crypto hashes 'algorithms' of 'stream' into 'details': an algorithm not computed (MK_E_UNAVAILABLE) is left empty
+HRESULT GetCryptoHashes(CryptoHashStream& stream, CryptoHashStream::Algorithm algorithms, DataDetails& details)
+{
+    const std::pair<CryptoHashStream::Algorithm, CBinaryBuffer*> outputs[] = {
+        {CryptoHashStream::Algorithm::MD5, &details.MD5()},
+        {CryptoHashStream::Algorithm::SHA1, &details.SHA1()},
+        {CryptoHashStream::Algorithm::SHA256, &details.SHA256()}};
+
+    for (const auto& [algorithm, output] : outputs)
+    {
+        if (!HasFlag(algorithms, algorithm))
+        {
+            continue;
+        }
+
+        const HRESULT hr = stream.GetHash(algorithm, *output);
+        if (FAILED(hr) && hr != MK_E_UNAVAILABLE)
+        {
+            Log::Debug(L"Failed to get hash {} [{}]", algorithm, SystemError(hr));
+            return hr;
+        }
+    }
+
+    return S_OK;
+}
+
+}  // namespace
+
 PEInfo::PEInfo(FileInfo& fileInfo)
     : m_FileInfo(fileInfo)
 {
@@ -386,52 +416,62 @@ HRESULT PEInfo::OpenAllHash(Intentions localIntentions)
     if (FAILED(hr = stream->CopyTo(*memstream, &ullWritten)))
         return hr;
 
+    // A hash stream refuses more than 4GB in one write, which was ignored: such a file got the hashes of no data. Its
+    // hashes are now left empty and the error is returned once the PE hashes, computed by chunks, are done.
+    HRESULT hashError = S_OK;
+
     // Crypto hash
     auto pData = memstream->GetBuffer();
+    if (algs != CryptoHashStream::Algorithm::Undefined)
     {
         auto hashstream = std::make_shared<CryptoHashStream>();
-        hashstream->OpenToWrite(algs, nullptr);
+        if (FAILED(hr = hashstream->OpenToWrite(algs, nullptr)))
+        {
+            Log::Debug(L"Failed to open hash stream for '{}' [{}]", m_FileInfo.m_szFullName, SystemError(hr));
+            return hr;
+        }
 
         ULONGLONG ullHashed = 0LL;
-        hashstream->Write(pData.GetData(), ullWritten, &ullHashed);
-
-        if (HasFlag(algs, CryptoHashStream::Algorithm::MD5))
+        hr = hashstream->Write(pData.GetData(), ullWritten, &ullHashed);
+        if (FAILED(hr) || ullHashed != ullWritten)
         {
-            hr = hashstream->GetHash(CryptoHashStream::Algorithm::MD5, m_FileInfo.GetDetails()->MD5());
-            if (FAILED(hr) && hr != MK_E_UNAVAILABLE)
-            {
-                return hr;
-            }
+            hashError = FAILED(hr) ? hr : HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+            Log::Debug(
+                L"Failed to hash '{}' (size: {}, hashed: {}) [{}]",
+                m_FileInfo.m_szFullName,
+                ullWritten,
+                ullHashed,
+                SystemError(hashError));
         }
-
-        if (HasFlag(algs, CryptoHashStream::Algorithm::SHA1))
+        else if (FAILED(hr = ::GetCryptoHashes(*hashstream, algs, *m_FileInfo.GetDetails())))
         {
-            hr = hashstream->GetHash(CryptoHashStream::Algorithm::SHA1, m_FileInfo.GetDetails()->SHA1());
-            if (FAILED(hr) && hr != MK_E_UNAVAILABLE)
-            {
-                return hr;
-            }
-        }
-
-        if (HasFlag(algs, CryptoHashStream::Algorithm::SHA256))
-        {
-            hashstream->GetHash(CryptoHashStream::Algorithm::SHA256, m_FileInfo.GetDetails()->SHA256());
-            if (FAILED(hr) && hr != MK_E_UNAVAILABLE)
-            {
-                return hr;
-            }
+            return hr;
         }
     }
 
     // Fuzzy hash
+    if (fuzzy_algs != FuzzyHashStream::Algorithm::Undefined)
     {
         auto hashstream = std::make_shared<FuzzyHashStream>();
-        hashstream->OpenToWrite(fuzzy_algs, nullptr);
+        if (FAILED(hr = hashstream->OpenToWrite(fuzzy_algs, nullptr)))
+        {
+            Log::Debug(L"Failed to open fuzzy hash stream for '{}' [{}]", m_FileInfo.m_szFullName, SystemError(hr));
+            return hr;
+        }
 
         ULONGLONG ullHashed = 0LL;
-        hashstream->Write(pData.GetData(), ullWritten, &ullHashed);
-
-        if (HasFlag(fuzzy_algs, FuzzyHashStream::Algorithm::SSDeep))
+        hr = hashstream->Write(pData.GetData(), ullWritten, &ullHashed);
+        if (FAILED(hr) || ullHashed != ullWritten)
+        {
+            hashError = FAILED(hr) ? hr : HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+            Log::Debug(
+                L"Failed to fuzzy hash '{}' (size: {}, hashed: {}) [{}]",
+                m_FileInfo.m_szFullName,
+                ullWritten,
+                ullHashed,
+                SystemError(hashError));
+        }
+        else if (HasFlag(fuzzy_algs, FuzzyHashStream::Algorithm::SSDeep))
         {
             hr = hashstream->GetHash(FuzzyHashStream::Algorithm::SSDeep, m_FileInfo.GetDetails()->SSDeep());
             if (FAILED(hr) && hr != MK_E_UNAVAILABLE)
@@ -459,7 +499,7 @@ HRESULT PEInfo::OpenAllHash(Intentions localIntentions)
             return ec.value();
         }
 
-        if (HasFlag(pe_algs, CryptoHashStream::Algorithm::MD5))
+        if (HasFlag(pe_algs, CryptoHashStream::Algorithm::MD5) && hashes.md5.has_value())
         {
             auto& bb = m_FileInfo.GetDetails()->PeMD5();
             bb.SetCount(hashes.md5->size());
@@ -481,7 +521,7 @@ HRESULT PEInfo::OpenAllHash(Intentions localIntentions)
         }
     }
 
-    return S_OK;
+    return hashError;
 }
 
 HRESULT PEInfo::OpenPeHash(Intentions localIntentions)
@@ -535,7 +575,7 @@ HRESULT PEInfo::OpenPeHash(Intentions localIntentions)
         return ec.value();
     }
 
-    if (HasFlag(algs, CryptoHashStream::Algorithm::MD5))
+    if (HasFlag(algs, CryptoHashStream::Algorithm::MD5) && hashes.md5.has_value())
     {
         auto& bb = m_FileInfo.GetDetails()->PeMD5();
         bb.SetCount(hashes.md5->size());
