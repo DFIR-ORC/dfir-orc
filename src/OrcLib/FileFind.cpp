@@ -35,6 +35,7 @@
 #include "SystemDetails.h"
 #include "Log/Log.h"
 #include "MemoryStream.h"
+#include "Utils/Guard.h"
 
 constexpr const unsigned int FILESPEC_FILENAME_INDEX = 1;
 constexpr const unsigned int FILESPEC_SPEC_INDEX = 3;
@@ -44,6 +45,19 @@ using namespace std;
 using namespace Orc;
 
 namespace {
+
+// The data stream of an attribute is shared by the matchers and by the sample streams: a matcher puts it back at its
+// start whatever the result, or a sample configured before it is copied from where the matcher stopped
+auto RewindOnExit(const std::shared_ptr<ByteStream>& stream)
+{
+    return Guard::CreateScopeGuard([stream]() {
+        const HRESULT hr = stream->SetFilePointer(0LL, FILE_BEGIN, nullptr);
+        if (FAILED(hr))
+        {
+            Log::Error("Failed to put a matched data stream back at its start [{}]", SystemError(hr));
+        }
+    });
+}
 
 std::wstring GetFileName(const Orc::MFTRecord& record, const Orc::DataAttribute& dataAttribute)
 {
@@ -3009,6 +3023,7 @@ FileFind::SearchTerm::Criteria FileFind::MatchContains(
         auto pDataStream = pDataAttr->GetDataStream(m_pVolReader);
         if (pDataStream == nullptr)
             return SearchTerm::Criteria::NONE;
+        const auto rewind = ::RewindOnExit(pDataStream);
 
         if (FAILED(hr = pDataStream->SetFilePointer(0LL, SEEK_SET, nullptr)))
         {
@@ -3102,6 +3117,7 @@ FileFind::FileFindMatchAllYaraRules(const Orc::MFTRecord& record, size_t dataAtt
     {
         return std::errc::io_error;
     }
+    const auto rewind = ::RewindOnExit(dataStream);
 
     HRESULT hr = dataStream->SetFilePointer(0LL, SEEK_SET, nullptr);
     if (FAILED(hr = dataStream->SetFilePointer(0LL, SEEK_SET, nullptr)))
@@ -3200,6 +3216,7 @@ std::pair<Orc::FileFind::SearchTerm::Criteria, std::optional<MatchingRuleCollect
         auto pDataStream = pDataAttr->GetDataStream(m_pVolReader);
         if (pDataStream == nullptr)
             return {SearchTerm::Criteria::NONE, std::nullopt};
+        const auto rewind = ::RewindOnExit(pDataStream);
 
         if (FAILED(hr = pDataStream->SetFilePointer(0LL, SEEK_SET, nullptr)))
         {
@@ -3261,6 +3278,7 @@ FileFind::SearchTerm::Criteria FileFind::MatchHeader(
         auto pDataStream = pDataAttr->GetDataStream(m_pVolReader);
         if (pDataStream == nullptr)
             return SearchTerm::Criteria::NONE;
+        const auto rewind = ::RewindOnExit(pDataStream);
 
         if (FAILED(hr = pDataStream->SetFilePointer(0LL, SEEK_SET, nullptr)))
         {
@@ -3302,6 +3320,7 @@ FileFind::RegExHeader(const std::shared_ptr<SearchTerm>& aTerm, const std::share
         auto pDataStream = pDataAttr->GetDataStream(m_pVolReader);
         if (pDataStream == nullptr)
             return SearchTerm::Criteria::NONE;
+        const auto rewind = ::RewindOnExit(pDataStream);
 
         if (FAILED(hr = pDataStream->SetFilePointer(0LL, SEEK_SET, nullptr)))
         {
@@ -3347,6 +3366,7 @@ FileFind::HexHeader(const std::shared_ptr<SearchTerm>& aTerm, const std::shared_
         auto pDataStream = pDataAttr->GetDataStream(m_pVolReader);
         if (pDataStream == nullptr)
             return SearchTerm::Criteria::NONE;
+        const auto rewind = ::RewindOnExit(pDataStream);
 
         if (FAILED(hr = pDataStream->SetFilePointer(0LL, SEEK_SET, nullptr)))
         {
