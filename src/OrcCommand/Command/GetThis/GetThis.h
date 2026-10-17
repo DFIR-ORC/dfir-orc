@@ -380,7 +380,7 @@ private:
 
     void UpdateSamplesLimits(SampleSpec& sampleSpec, const SampleRef& sample);
 
-    void FinalizeHashes(const Main::SampleRef& sample) const;
+    void FinalizeHashes(const Main::SampleRef& sample, bool collected) const;
 
     HRESULT FindMatchingSamples();
 
