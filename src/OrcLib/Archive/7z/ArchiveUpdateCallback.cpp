@@ -228,6 +228,18 @@ STDMETHODIMP ArchiveUpdateCallback::GetStream(UInt32 index, ISequentialInStream*
         return S_OK;
     }
 
+    // Every item is read from its start: two items can share one stream (GetThis: an alternate stream collected by
+    // two samples), and the second was read from where the first left it, its end, archived empty and hashed as no
+    // data. Rewinding a hash stream restarts its hash.
+    if (item->CanSeek() == S_OK)
+    {
+        const HRESULT hr = item->SetFilePointer(0LL, FILE_BEGIN, nullptr);
+        if (FAILED(hr))
+        {
+            Log::Error(L"Failed to rewind archive item '{}' [{}]", GetItem(index)->NameInArchive(), SystemError(hr));
+        }
+    }
+
     Guard::ComPtr<ISequentialInStream> stream(new InStreamAdapter(item, true));
     *pInStream = stream.Detach();
 
