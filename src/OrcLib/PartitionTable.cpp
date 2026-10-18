@@ -572,7 +572,8 @@ HRESULT PartitionTable::ParseExtendedPartition(
         // Not the last, continue parsing
         //
 
-        const ULONGLONG offset = p.Start + (pNextExtendedPartition->SectorAddress * p.SectorSize);
+        const ULONGLONG offset =
+            p.Start + (static_cast<ULONGLONG>(pNextExtendedPartition->SectorAddress) * p.SectorSize);
 
         // Both the offset and the record it names are read here, before 'buffer' is overwritten.
         if (FAILED(hr = SeekDiskExtend(diskExtend, offset)))
