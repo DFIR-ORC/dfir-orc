@@ -692,6 +692,7 @@ void UpdateOutcome(Command::Wolf::Outcome::Outcome& outcome, const GUID& id, HAN
     }
 
     wolfLauncher.SetVersion(kOrcFileVerString);
+    wolfLauncher.SetCommit(kOrcCommitString);
     wolfLauncher.SetCommandLineValue(GetCommandLineW());
 }
 // The name a run artifact is delivered under. The outcome is written while the console output and the log are
@@ -1460,6 +1461,7 @@ HRESULT Orc::Command::Wolf::Main::CreateAndUploadOutline()
             writer->WriteNamed(L"id", ToStringW(SystemDetails::GetOrcRunId()));
 
             writer->WriteNamed(L"version", kOrcFileVerStringW);
+            writer->WriteNamed(L"commit", kOrcCommitStringW);
 
             std::wstring start;
             SystemDetails::GetTimeStampISO8601(start);
