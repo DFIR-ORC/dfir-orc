@@ -21,6 +21,7 @@ written to at all.
 import csv
 import glob
 import os
+import tempfile
 
 from . import scratch
 
@@ -138,11 +139,12 @@ def unsealed_path(sealed: str, work_dir: str | None = None) -> str:
 
 def is_writable(directory: str) -> bool:
     """True when orca can create a file in 'directory', creating the directory if needed."""
-    probe = os.path.join(directory, ".orca-write-probe")
+    # A unique probe: hosts of a fleet ingested side by side probe the same directory, and with
+    # one fixed name a host removing its probe made the other's removal fail - read-only.
     try:
         os.makedirs(directory, exist_ok=True)
-        with open(probe, "w"):
-            pass
+        handle, probe = tempfile.mkstemp(prefix=".orca-write-probe-", dir=directory)
+        os.close(handle)
         os.remove(probe)
         return True
     except OSError:

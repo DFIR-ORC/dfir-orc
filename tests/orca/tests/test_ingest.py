@@ -434,6 +434,33 @@ class TestCopyIntoRun(unittest.TestCase):
                 self.assertEqual(f.read(), b"{}")
 
 
+class TestBackfillSidecars(unittest.TestCase):
+    def test_a_current_dataset_gets_the_files_it_lacks_as_products(self):
+        with tempfile.TemporaryDirectory() as d:
+            dataset = os.path.join(d, "ds")
+            os.makedirs(layout.orca_dir(dataset))
+            layout.write_products(dataset, [layout.ORCA_DIR])
+            paths = {}
+            for name in ("run_Outcome.json", "run_Outline.json", "run.log"):
+                paths[name] = os.path.join(d, name)
+                with open(paths[name], "w", encoding="utf-8") as f:
+                    f.write(name)
+            # The Outcome is already there; the log is what an older ingest left out.
+            with open(os.path.join(dataset, "run_Outcome.json"), "w", encoding="utf-8") as f:
+                f.write("kept")
+            collection = ingest.Collection(paths["run_Outcome.json"], [], "a.lab", "{A}", "",
+                                           (paths["run_Outline.json"],), (paths["run.log"],))
+
+            ingest.backfill_sidecars(collection, dataset)
+
+            self.assertEqual(sorted(layout.products(dataset)),
+                             sorted([layout.ORCA_DIR, "run_Outline.json", "run.log"]))
+            with open(os.path.join(dataset, "run_Outcome.json"), encoding="utf-8") as f:
+                self.assertEqual(f.read(), "kept")
+            ingest.backfill_sidecars(collection, dataset)
+            self.assertEqual(len(layout.products(dataset)), 3)
+
+
 class TestCaptureOutlines(unittest.TestCase):
     def test_copies_every_attempt_under_its_own_name(self):
         with tempfile.TemporaryDirectory() as d:

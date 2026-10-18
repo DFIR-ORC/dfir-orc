@@ -149,6 +149,37 @@ class TestBuildDatabase(unittest.TestCase):
         return fleetdb.build_database(engine.DuckDbEngine(DUCKDB), self.database, families,
                                       tables)
 
+    def test_a_rerun_over_the_same_inputs_reuses_the_database(self):
+        first = self.build()
+        built = os.path.getmtime(self.database)
+        again = self.build()
+        self.assertTrue(again.reused)
+        self.assertEqual((again.skipped, again.typed), (first.skipped, first.typed))
+        self.assertEqual(os.path.getmtime(self.database), built)
+
+    def test_a_newer_host_file_rebuilds_it(self):
+        self.build()
+        parquet = os.path.join(self.datasets[0], "NTFSInfo_00000000_Volume_C_.parquet")
+        stat = os.stat(parquet)
+        os.utime(parquet, ns=(stat.st_atime_ns, stat.st_mtime_ns + 10 ** 9))
+        self.assertFalse(self.build().reused)
+
+    def test_a_missing_stacked_file_or_refresh_rebuilds_it(self):
+        self.build()
+        os.remove(os.path.join(self.dir.name, fleetdb.STACK_DIR, "NTFSInfo.parquet"))
+        self.assertFalse(self.build().reused)
+        families = fleetdb.fleet_families(self.datasets)
+        tables = {"orca_hosts": (["OrcComputerName"], [["a.lab"], ["b.lab"]])}
+        self.assertFalse(fleetdb.build_database(engine.DuckDbEngine(DUCKDB), self.database,
+                                                families, tables, refresh=True).reused)
+
+    def test_other_host_rows_rebuild_it(self):
+        self.build()
+        families = fleetdb.fleet_families(self.datasets)
+        tables = {"orca_hosts": (["OrcComputerName"], [["a.lab"]])}
+        self.assertFalse(fleetdb.build_database(engine.DuckDbEngine(DUCKDB), self.database,
+                                                families, tables).reused)
+
     def test_a_family_view_reads_every_host_from_the_fleet_directory(self):
         self.assertEqual(self.build().skipped, [])
 

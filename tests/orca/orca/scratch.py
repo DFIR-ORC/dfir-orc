@@ -20,6 +20,7 @@ import atexit
 import os
 import shutil
 import tempfile
+import threading
 import time
 
 INDEX_MAGIC = "orca-scratch 1"
@@ -32,6 +33,10 @@ STALE_SECONDS = 24 * 60 * 60
 _base: str | None = None
 _root: str | None = None
 _index: str | None = None
+
+# Ingest jobs and the hosts of a parallel fleet take directories from several threads: the
+# root must be created once, and the index appended to one line at a time.
+_lock = threading.RLock()
 
 
 def use(directory: str | None) -> None:
@@ -165,34 +170,37 @@ def _record(name: str) -> None:
 def root() -> str:
     """The process's scratch root, created on first use and removed at exit."""
     global _root, _index
-    if _root is None:
-        base = os.path.join(_base or tempfile.gettempdir(), "orca")
-        _root = os.path.join(base, str(os.getpid()))
-        os.makedirs(_root, exist_ok=True)
-        _index = _start_index(_root)
-        sweep()
-        atexit.register(cleanup)
-    return _root
+    with _lock:
+        if _root is None:
+            base = os.path.join(_base or tempfile.gettempdir(), "orca")
+            _root = os.path.join(base, str(os.getpid()))
+            os.makedirs(_root, exist_ok=True)
+            _index = _start_index(_root)
+            sweep()
+            atexit.register(cleanup)
+        return _root
 
 
 def directory(prefix: str) -> str:
     """A fresh scratch directory inside the root."""
-    made = tempfile.mkdtemp(prefix=prefix, dir=root())
-    _record(os.path.basename(made))
+    with _lock:
+        made = tempfile.mkdtemp(prefix=prefix, dir=root())
+        _record(os.path.basename(made))
     return made
 
 
 def cleanup() -> None:
     """Remove what this run's index names, and the index. Safe to call more than once."""
     global _root, _index
-    if _root is not None:
-        found = read_index(_index) if _index else None
-        remove_indexed(*(found or (_root, [])))
-        _root = None
+    with _lock:
+        if _root is not None:
+            found = read_index(_index) if _index else None
+            remove_indexed(*(found or (_root, [])))
+            _root = None
 
-    if _index is not None:
-        try:
-            os.remove(_index)
-        except OSError:
-            pass
-        _index = None
+        if _index is not None:
+            try:
+                os.remove(_index)
+            except OSError:
+                pass
+            _index = None

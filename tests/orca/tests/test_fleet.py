@@ -130,7 +130,8 @@ class TestRunFleet(unittest.TestCase):
                     f.write(b"more")
                 fleet.run_fleet(d)
 
-            self.assertEqual(calls, ["a.lab", "b.lab", "b.lab"])
+            # Sorted: hosts run side by side and finish in either order.
+            self.assertEqual(sorted(calls), ["a.lab", "b.lab", "b.lab"])
 
 
 class TestCoverage(unittest.TestCase):
@@ -326,6 +327,56 @@ class TestCoverageLandsWithTheProducts(unittest.TestCase):
 
             self.assertTrue(os.path.isfile(os.path.join(out, fleet.FLEET_DIR, "hosts.csv")))
             self.assertFalse(os.path.exists(os.path.join(d, fleet.FLEET_DIR)))
+
+
+class TestParallelHosts(unittest.TestCase):
+    def ingest(self, d, hosts, jobs=None):
+        for stem, computer in (("ORC_A", "a.lab"), ("ORC_B", "b.lab"), ("ORC_C", "c.lab")):
+            write_collection(d, stem, computer, stem + "_General.7z")
+
+        def ensure(src, out, **kw):
+            if kw["collection"].computer_name == "b.lab":
+                raise RuntimeError("truncated archive")
+            print(f"ingested {kw['collection'].computer_name}")
+            return os.path.join(d, kw["collection"].computer_name)
+
+        out = io.StringIO()
+        with seven_zip(), mock.patch.object(fleet.cache, "ensure_dataset",
+                                            side_effect=ensure) as ens, \
+                mock.patch.object(fleet.os, "cpu_count", return_value=8), redirect_stdout(out):
+            collections, result, _keep = fleet.ingest_collections(d, hosts=hosts, jobs=jobs)
+        return collections, result, ens, out.getvalue()
+
+    def test_results_keep_the_order_of_the_collections(self):
+        with tempfile.TemporaryDirectory() as d:
+            collections, result, _ens, _out = self.ingest(d, hosts=3)
+            self.assertEqual([c.computer_name for c, _ in result.ingested], ["a.lab", "c.lab"])
+            self.assertEqual([(c.computer_name, why) for c, why in result.failed],
+                             [("b.lab", "truncated archive")])
+            self.assertEqual(len(collections), 3)
+
+    def test_every_host_shares_one_budget_of_workers(self):
+        with tempfile.TemporaryDirectory() as d:
+            _c, _r, ens, _out = self.ingest(d, hosts=2)
+            budgets = {id(call.kwargs["slots"]) for call in ens.call_args_list}
+            self.assertEqual(len(budgets), 1)
+            self.assertEqual(ens.call_args_list[0].kwargs["slots"].count, 8)
+            self.assertEqual({call.kwargs["jobs"] for call in ens.call_args_list}, {8})
+
+    def test_one_host_at_a_time_takes_every_worker(self):
+        with tempfile.TemporaryDirectory() as d:
+            _c, _r, ens, out = self.ingest(d, hosts=1, jobs=3)
+            self.assertEqual({(call.kwargs["jobs"], call.kwargs["slots"])
+                              for call in ens.call_args_list}, {(3, None)})
+            self.assertIn("host 2/3 (1 remaining): b.lab, ORC version unknown", out)
+
+    def test_a_host_s_lines_are_printed_together(self):
+        with tempfile.TemporaryDirectory() as d:
+            _c, _r, _ens, out = self.ingest(d, hosts=3)
+            lines = out.splitlines()
+            index = lines.index("host 1/3 (2 remaining): a.lab, ORC version unknown")
+            self.assertEqual(lines[index + 1], "ingested a.lab")
+            self.assertIn("hosts 3/3", out)
 
 
 if __name__ == "__main__":

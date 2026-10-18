@@ -3,21 +3,30 @@
 A directory of results from several machines is several runs, not one. 'ingest' reads one and
 refuses the rest; this reads all of them, each into its own dataset named after its own run.
 
-One collection at a time: each ingest already parallelises its own tables and sizes duckdb's
-memory for that, and running several collections at once would multiply a budget that is
-already correct. A fleet therefore costs the sum of its hosts, and a second run costs almost
-nothing - cache.ensure_dataset skips the hosts that are already current.
+Several collections at a time ('--hosts', DEFAULT_HOSTS): a host spends much of its ingest in
+single-threaded work - the CMS decryption, the journal replay, 7z listing its containers - that
+leaves the other cores idle, and a host with few tables never fills them. The CPUs are shared
+between the hosts running ('--jobs' each), and duckdb's memory budget is split across every
+worker of every host, so running hosts side by side does not multiply it. A second run costs
+almost nothing - cache.ensure_dataset skips the hosts that are already current.
 """
 import csv
 import os
+import sys
+from concurrent.futures import ThreadPoolExecutor
 from typing import NamedTuple
 
-from . import cache, fleetdb, ingest, layout, orcschema, sevenzip, sidecars
+from . import cache, fleetdb, ingest, layout, orcschema, orcversion, progress, scratch
+from . import sevenzip, sidecars
 from .engine import get_engine
 
 # The fleet's own bookkeeping (hosts.csv, coverage.csv): orca's '.orca' of the fleet directory
 # fleetdb writes, so the fleet's output stays fleet.duckdb, fleet\ and hosts\.
 FLEET_DIR = os.path.join(fleetdb.STACK_DIR, layout.ORCA_DIR)
+
+# A host per core but one, left for 7z, the CMS decryption and the rest of the machine. With
+# '--jobs' unset each host then gets one table worker (CPUs // hosts).
+DEFAULT_HOSTS = max(1, (os.cpu_count() or 2) - 1)
 
 
 def fleet_root(where: str) -> str:
@@ -37,7 +46,7 @@ def run_fleet(directory: str, out: str | None = None, *, password=None, private_
               cms_backend=None, engine_name="duckdb", jobs=None, refresh: bool = False,
               strict: bool = False, at_input: bool = False,
               schema: str = orcschema.AUTO_OPTION, csv: bool = False,
-              csv_trunc: bool = False, exclude_cols=None) -> int:
+              csv_trunc: bool = False, exclude_cols=None, hosts: int = DEFAULT_HOSTS) -> int:
     """Ingest every collection in 'directory'. Returns a process exit code.
 
     A host that cannot be ingested costs that host and nothing else: on a hundred machines the
@@ -50,7 +59,8 @@ def run_fleet(directory: str, out: str | None = None, *, password=None, private_
     collections, result, keep_dir = ingest_collections(
         directory, out, password=password, private_key=private_key, cms_backend=cms_backend,
         engine_name=engine_name, jobs=jobs, refresh=refresh, strict=strict, at_input=at_input,
-        csv=csv, csv_trunc=csv_trunc, exclude_cols=exclude_cols, group=layout.HOSTS_DIR)
+        csv=csv, csv_trunc=csv_trunc, exclude_cols=exclude_cols, group=layout.HOSTS_DIR,
+        hosts=hosts, elsewhere=True)
     if not collections:
         raise RuntimeError(f"no collection found in '{directory}': no Orc Outcome json "
                            "and no archive")
@@ -65,7 +75,7 @@ def run_fleet(directory: str, out: str | None = None, *, password=None, private_
         names = ", ".join(c.computer_name or "unnamed" for c, _ in result.failed)
         print(f"{len(result.failed)} failed: {names}")
 
-    if not write_database(keep_dir, collections, result, engine_name, typing):
+    if not write_database(keep_dir, collections, result, engine_name, typing, refresh):
         return 1
 
     return 1 if result.failed else 0
@@ -75,8 +85,8 @@ def ingest_collections(directory: str, out: str | None = None, *, password=None,
                        private_key=None, cms_backend=None, engine_name="duckdb", jobs=None,
                        refresh: bool = False, strict: bool = False, at_input: bool = False,
                        csv: bool = False, csv_trunc: bool = False, exclude_cols=None,
-                       elsewhere: bool = False,
-                       group: str | None = None) -> tuple[list, FleetResult, str]:
+                       elsewhere: bool = False, group: str | None = None,
+                       hosts: int = DEFAULT_HOSTS) -> tuple[list, FleetResult, str]:
     """A dataset for every collection in 'directory', ingested or reused: (collections, result,
     keep_dir). No collection is an empty list, not an error: the caller says what that means.
 
@@ -98,22 +108,87 @@ def ingest_collections(directory: str, out: str | None = None, *, password=None,
     for path in unattached:
         print(f"'{os.path.basename(path)}' belongs to no run: no Outcome or Outline names it")
 
-    result = FleetResult([], [])
-    for collection in collections:
-        who = collection.computer_name or "unnamed collection"
-        try:
-            dataset = cache.ensure_dataset(
-                directory, out, collection=collection, jobs=jobs, password=password,
-                private_key=private_key, cms_backend=cms_backend, engine_name=engine_name,
-                refresh=refresh, strict=strict, at_input=at_input, csv=csv,
-                csv_trunc=csv_trunc, exclude_cols=exclude_cols, elsewhere=elsewhere,
-                group=group)
-            result.ingested.append((collection, dataset))
-        except (RuntimeError, OSError) as error:
-            print(f"'{who}' failed: {error}")
-            result.failed.append((collection, str(error)))
+    # '--jobs' is the fleet's: the table workers every host shares (progress.Slots), so a lone
+    # host gets all of them and the last big host takes the ones the small hosts gave back.
+    # '--hosts' only bounds how many are in flight - decrypting, listing, converting - at once.
+    parallel = max(1, min(hosts or 1, len(collections)))
+    workers = jobs or os.cpu_count() or 4
+    slots = progress.Slots(workers) if parallel > 1 else None
+    options = dict(collection=None, jobs=workers, password=password, private_key=private_key,
+                   cms_backend=cms_backend, engine_name=engine_name, refresh=refresh,
+                   strict=strict, at_input=at_input, csv=csv, csv_trunc=csv_trunc,
+                   exclude_cols=exclude_cols, elsewhere=elsewhere, group=group,
+                   slots=slots)
+    if parallel > 1:
+        print(f"{len(collections)} collection(s): {parallel} host(s) at a time, "
+              f"{workers} table worker(s) shared between them")
+        outcomes = ingest_parallel(directory, out, collections, options, parallel)
+    else:
+        outcomes = [ingest_host(directory, out, collection, options, index, len(collections))
+                    for index, collection in enumerate(collections)]
 
+    # In the order of 'collections', whatever order the hosts finished in.
+    result = FleetResult([], [])
+    for collection, dataset, error in outcomes:
+        if error is None:
+            result.ingested.append((collection, dataset))
+        else:
+            result.failed.append((collection, error))
     return collections, result, keep_dir
+
+
+def ingest_host(directory: str, out: str | None, collection, options: dict, index: int,
+                total: int) -> tuple:
+    """(collection, dataset, None) or (collection, None, error) for one host of a fleet."""
+    who = collection.computer_name or "unnamed collection"
+    print(ingest.archive_counter("", "host", index, total, who) + ", "
+          + orcversion.describe(orcversion.from_collection(collection)))
+    try:
+        dataset = cache.ensure_dataset(directory, out, **{**options, "collection": collection})
+        return collection, dataset, None
+    except (RuntimeError, OSError) as error:
+        print(f"'{who}' failed: {error}")
+        return collection, None, str(error)
+
+
+def ingest_parallel(directory: str, out: str | None, collections: list, options: dict,
+                    parallel: int) -> list[tuple]:
+    """ingest_host for every collection, 'parallel' at a time.
+
+    Each host's own lines are held and printed in one block when it finishes (ThreadRoutedOutput);
+    what is printed live is the progress: the hosts done, and every host's table counter.
+    The table workers, and the memory budget split by them, are shared ('slots').
+    """
+    # Before the threads: the first scratch.use() of a run clears the scratch root, and two
+    # hosts doing it at once would each clear the other's.
+    scratch.use(out)
+    scratch.root()
+
+    hosts = progress.Progress("hosts", len(collections))
+    router = progress.ThreadRoutedOutput(sys.stdout)
+
+    def one(index: int, collection) -> tuple:
+        hosts.started()
+        print(f"  started host {index + 1}/{len(collections)}: "
+              f"{collection.computer_name or 'unnamed collection'}")
+        router.begin()
+        try:
+            found = ingest_host(directory, out, collection, options, index, len(collections))
+        finally:
+            held = router.end()
+            router.emit(held)
+        hosts.finished(collection.computer_name or "unnamed collection")
+        return found
+
+    saved = sys.stdout
+    sys.stdout = router
+    try:
+        with ThreadPoolExecutor(max_workers=parallel) as pool:
+            futures = [pool.submit(one, index, collection)
+                       for index, collection in enumerate(collections)]
+            return [future.result() for future in futures]
+    finally:
+        sys.stdout = saved
 
 
 HOST_COLUMNS = ["OrcComputerName", "OrcRunId", "dataset", "status", "error"]
@@ -238,7 +313,7 @@ def write_coverage(where: str, collections: list, result: FleetResult) -> None:
 
 
 def write_database(where: str, collections: list, result: FleetResult,
-                   engine_name: str = "duckdb", typing=None) -> bool:
+                   engine_name: str = "duckdb", typing=None, refresh: bool = False) -> bool:
     """Write the fleet database beside the datasets (see fleetdb). False when it could not be.
 
     The datasets do not depend on it, so a database that cannot be written is reported rather
@@ -253,13 +328,14 @@ def write_database(where: str, collections: list, result: FleetResult,
               "orca_coverage": (COVERAGE_COLUMNS, coverage_rows(result))}
     try:
         built = fleetdb.build_database(get_engine(engine_name), database, families, tables,
-                                       typing)
+                                       typing, refresh)
     except RuntimeError as error:
         print(f"could not write the fleet database '{database}': {error}")
         return False
 
     views = len(families) - sum(1 for view, _ in built.skipped if view in families)
-    print(f"fleet database: {database} ({views} view(s), {built.typed} typed, over "
+    state = "current, not rebuilt (--refresh to force)" if built.reused else "written"
+    print(f"fleet database {state}: {database} ({views} view(s), {built.typed} typed, over "
           f"{fleetdb.STACK_DIR}{os.sep}; open from its directory: duckdb {fleetdb.DATABASE_NAME}, "
           f"or elsewhere after SET file_search_path='{os.path.dirname(os.path.abspath(database))}')")
     print(f"  typed views: {typing.source}" if typing else

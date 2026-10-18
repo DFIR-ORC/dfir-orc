@@ -219,7 +219,7 @@ def ensure_dataset(source: str, work_dir: str | None = None, *, password=None, p
                refresh: bool = False, strict: bool = False, collection=None,
                jobs=None, at_input: bool = False, csv: bool = False,
                csv_trunc: bool = False, elsewhere: bool = False,
-               group: str | None = None) -> str:
+               group: str | None = None, slots=None) -> str:
     """Return a dataset for 'source', ingesting it when there is not a current one.
 
     A path that is already a dataset is used in place and never copied. 'collection' narrows a
@@ -250,12 +250,16 @@ def ensure_dataset(source: str, work_dir: str | None = None, *, password=None, p
         name=grouped(dataset_name(source, work_dir, collection, at_input), group, source))
 
     if not refresh and is_current(dataset, key):
+        if collection is not None:
+            ingest.backfill_sidecars(collection, dataset)
         ingest.csv_over(dataset, engine_name, jobs, csv, csv_trunc, exclude_cols)
         return dataset
 
     if elsewhere and not refresh and not work_dir:
         for other in other_places(source, collection, at_input, group):
             if is_current(other, key):
+                if collection is not None:
+                    ingest.backfill_sidecars(collection, other)
                 ingest.csv_over(other, engine_name, jobs, csv, csv_trunc, exclude_cols)
                 return other
 
@@ -269,5 +273,6 @@ def ensure_dataset(source: str, work_dir: str | None = None, *, password=None, p
                       collection=collection, jobs=jobs,
                       exclude_cols=exclude_cols, password=password, private_key=private_key,
                       cms_backend=cms_backend, engine_name=engine_name, keep_dir=keep_dir,
-                      work_dir=work_dir, refresh=refresh, strict=strict, cache_key=key)
+                      work_dir=work_dir, refresh=refresh, strict=strict, cache_key=key,
+                      slots=slots)
     return dataset

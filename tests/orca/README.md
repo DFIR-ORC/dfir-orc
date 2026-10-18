@@ -274,6 +274,25 @@ C:\temp\orca\                 the fleet's output: three entries, whatever its si
     ...
 ```
 
+Hosts are ingested side by side, one per core but one by default (`--hosts N`, 1 for one at a
+time). `--jobs` (default: CPUs) is the fleet's table workers, shared by every host in flight: a
+host's table takes a free worker whichever host it belongs to, so a lone host - or the last big
+one, once the small ones are done - converts on every core, and duckdb's memory budget is split by
+`--jobs`, the most duckdb that can run at once. Each host's lines are printed in one block when it finishes;
+what is printed live is the progress - `host 2/12 (10 remaining)`, the archives and tables of each
+host (`tables 12/78 (6 running, 60 queued), 6 duckdb.exe running`) - and the ORC build of each host,
+`ORC v10.4.0-30-g14e38b5bf-x64 (commit 14e38b5b...)`, from its Outline or Outcome. `ingest`,
+`extract`, `check`, `diff` and `report` print that build too. A `report` over several hosts starts
+with their failed commands grouped by tool, so what fails everywhere reads as one line.
+
+Running `fleet` again over the same directory redoes nothing that is current: a host whose
+dataset is current is not decrypted nor ingested again - nor is one `orca ingest` already made,
+here or beside the collection - its sealed Outcome, Outline and log are read from the plain
+copies in its dataset, and `fleet.duckdb` is left as it is when neither the hosts' tables nor the
+host list changed (`--refresh` rebuilds everything). Measured on two encrypted hosts: 16.8 s,
+then 0.1 s. On a read-only collection `--out-at-input` cannot keep anything beside it: orca says
+so and works in scratch, which is gone when it ends, so every run starts over - give `--out`.
+
 The datasets go under `hosts\` so the top level stays readable at sixty hosts. `orca ingest` of
 one collection, and `report` on one, still put its dataset at the top of the output; every
 command that looks for an existing dataset - `report` reusing one, a sealed sidecar's plain copy
@@ -291,7 +310,7 @@ queries - stacking, timelines, timestomping, hashes, WMI persistence - are in
 [fleet-database-examples.md](fleet-database-examples.md).
 
 ```
-fleet database: .\fleet.duckdb (26 view(s), 22 typed, over fleet\; open from its directory:
+fleet database written: .\fleet.duckdb (26 view(s), 22 typed, over fleet\; open from its directory:
   duckdb fleet.duckdb, or elsewhere after SET file_search_path='C:\temp\orca')
 ```
 

@@ -8,7 +8,7 @@ import os
 import shutil
 from typing import NamedTuple
 
-from . import layout, scratch, sevenzip
+from . import layout, orcversion, scratch, sevenzip
 from .ingest import (capture_outlines, capture_sidecar_logs, collection_dir, copy_into_run,
                      decrypt_archive, find_outcome_json, has_encryption_layer,
                      resolve_archives, unseal_sidecars)
@@ -234,6 +234,9 @@ def run_extract(source: str, out_dir: str, *, password=None, private_key=None,
     capture_outlines([collection], out_dir)
     capture_sidecar_logs([collection], out_dir)
     unseal_sidecars(source, seven, out_dir, private_key, cms_backend, refresh)
+    # The plain Outcome first; a sealed one is only readable once unsealed into the tree.
+    print(orcversion.describe(orcversion.from_files([outcome])
+                              or orcversion.from_directory(out_dir)))
 
     # 'work_dir' is a keep dir, as it is for an ingest: the decrypted archive lands in it under
     # a stable name and the next extract of the same collection reuses it rather than paying

@@ -4,8 +4,25 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
 
 from . import columns as _columns
+
+# duckdb.exe processes running right now, across every engine and thread of this orca: what a
+# progress line reports, since ingest jobs and the hosts of a fleet each run their own.
+_active_lock = threading.Lock()
+_active = 0
+
+
+def active_processes() -> int:
+    with _active_lock:
+        return _active
+
+
+def _track(delta: int) -> None:
+    global _active
+    with _active_lock:
+        _active += delta
 
 
 def find_duckdb() -> str | None:
@@ -243,10 +260,12 @@ class DuckDbEngine(Engine):
         # duckdb prints back, so an odd byte in an error message cannot hide the error.
         command = [self.exe, database] if database else [self.exe]
         spill = spill_directory(self.temp_directory)
+        _track(1)
         try:
             proc = subprocess.run(command, input=(self._settings(spill) + sql).encode("utf-8"),
                                   capture_output=True)
         finally:
+            _track(-1)
             shutil.rmtree(spill, ignore_errors=True)
         proc.stderr = proc.stderr.decode("utf-8", errors="replace")
         if proc.returncode != 0:

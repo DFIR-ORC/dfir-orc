@@ -272,6 +272,43 @@ class TestCollectionIsIngested(FleetCase):
         self.assertNotIn("fleet:", self.invoke([self.collection()]))
 
 
+def command(host, command, tool, code, command_set="General"):
+    return {"computer_name": host, "command_set": command_set, "command": command,
+            "tool": tool, "exit_code": str(code), "ok": "true" if code == 0 else "false"}
+
+
+class TestFailuresByTool(unittest.TestCase):
+    ROWS = [command("h1", "GetHives", "GetThis", 1),
+            command("h2", "GetHives", "GetThis", 1),
+            command("h3", "GetHives", "GetThis", 0),
+            command("h3", "Autoruns", None, 5, "Persistence"),
+            command("h1", "NTFSInfo", "NTFSInfo", 0)]
+
+    def test_failures_are_grouped_by_tool_then_command(self):
+        grouped = report.failures_by_tool(self.ROWS)
+        self.assertEqual(grouped, {"GetThis": {("General/GetHives", "0x00000001"): ["h1", "h2"]},
+                                   "Autoruns": {("Persistence/Autoruns", "0x00000005"): ["h3"]}})
+
+    def test_ignored_commands_are_left_out(self):
+        self.assertNotIn("Autoruns", report.failures_by_tool(self.ROWS, ["Persistence"]))
+
+    def test_the_most_widespread_tool_comes_first(self):
+        text = report.render_failures_by_tool(self.ROWS)
+        self.assertEqual(text.splitlines(), [
+            "failures by tool (3 failed command(s) on 3 host(s))",
+            "  GetThis: 2 host(s)",
+            "    General/GetHives exit 0x00000001 on 2: h1, h2",
+            "  Autoruns: 1 host(s)",
+            "    Persistence/Autoruns exit 0x00000005 on 1: h3"])
+
+    def test_a_long_host_list_is_counted(self):
+        rows = [command(f"h{i:02}", "GetHives", "GetThis", 1) for i in range(10)]
+        self.assertIn(", +2 more", report.render_failures_by_tool(rows))
+
+    def test_nothing_failed_says_nothing(self):
+        self.assertEqual(report.render_failures_by_tool([command("h1", "X", "X", 0)]), "")
+
+
 class TestNothingFound(FleetCase):
     def test_the_message_says_what_would_have_worked(self):
         with self.assertRaisesRegex(RuntimeError,

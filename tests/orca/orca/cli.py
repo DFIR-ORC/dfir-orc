@@ -196,8 +196,8 @@ def _build_parser() -> argparse.ArgumentParser:
         description="Ingest every collection in a directory, each into its own dataset named "
                     "after its own run. A directory holding several machines' results is "
                     "several runs, and 'orca ingest' reads one of them; this reads all of "
-                    "them. One host at a time, and a host that cannot be read costs that host "
-                    "alone. Re-running skips the hosts that are already current, so an "
+                    "them, a few hosts at a time (--hosts), and a host that cannot be read "
+                    "costs that host alone. Re-running skips the hosts that are already current, so an "
                     "interrupted fleet resumes where it stopped.")
     fl.add_argument("directory", help="a directory holding one or more collections")
     fl.add_argument("--out", default=None,
@@ -217,9 +217,12 @@ def _build_parser() -> argparse.ArgumentParser:
     fl.add_argument("--private-key", default=None, help="PEM key to decrypt a .p7b")
     fl.add_argument("--cms-backend", default=None, choices=list(cms.BACKENDS),
                     help="pin the .p7b decryption backend")
+    fl.add_argument("--hosts", type=int, default=fleet.DEFAULT_HOSTS,
+                    help=f"hosts ingested side by side (default: CPUs - 1, here "
+                         f"{fleet.DEFAULT_HOSTS}); 1 for one at a time")
     fl.add_argument("--jobs", type=int, default=None,
-                    help="parallel workers within one host (default: CPUs). Hosts are always "
-                         "ingested one at a time")
+                    help="table workers, shared by every host in flight (default: CPUs): "
+                         "a lone host gets them all")
     fl.add_argument("--refresh", action="store_true",
                     help="re-ingest every host even if its dataset is already current")
     fl.add_argument("--strict", action="store_true",
@@ -517,7 +520,7 @@ def main(argv=None) -> int:
                                refresh=args.refresh, strict=args.strict,
                                at_input=args.out_at_input, schema=args.schema,
                                csv=args.csv, csv_trunc=args.csv_trunc,
-                               exclude_cols=args.exclude_cols)
+                               exclude_cols=args.exclude_cols, hosts=args.hosts)
     elif args.command == "extract":
         extract.run_extract(args.collection, args.out, password=args.password,
                             private_key=args.private_key, cms_backend=args.cms_backend,

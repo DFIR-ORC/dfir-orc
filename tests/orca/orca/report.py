@@ -12,7 +12,7 @@ from dataclasses import asdict
 from typing import NamedTuple
 
 from . import cache, fleet as _fleet, fleetdb as _fleetdb, ignores, ingest, layout, logs as _logs
-from . import outcome as _outcome, scratch, sevenzip, sidecars as _sidecars
+from . import orcversion, outcome as _outcome, scratch, sevenzip, sidecars as _sidecars
 from .engine import get_engine, single_process_memory_limit, sql_path
 
 
@@ -422,9 +422,15 @@ def build_host_report(directory: str, engine=None, extra_dirs: list | None = Non
     files = empty_output_files(engine, layout.manifest_path(directory)) if engine else []
     log_view = build_log_view(directory, extra_dirs, stem, ignore, context,
                               archive_dirs(directory, op), archive_keys(directory, op))
+    # The run's own Outcome first: a directory shared by several hosts ('stem') holds every
+    # host's Outlines side by side, and the first one found there may be another machine's.
+    orc = orcversion.from_files([op])
+    if orc is None and stem is None:
+        orc = orcversion.from_directory(directory)
     return {
         "host": host_of(directory, extra_dirs, op),
         "directory": directory,
+        "orc": orc,
         "outcome": build_outcome_view(oc, ignore),
         "empty": build_empty_view(timing, files, timing_available, manifest_available, ignore),
         "stats": build_stats_view(timing, timing_available),
@@ -465,6 +471,8 @@ def summary_of(hr: dict) -> dict:
         "total_bytes": s["total_bytes"] if tables else None,
         "duration_seconds": o.get("duration_seconds") if avail else None,
         "memory_peak_bytes": o.get("memory_peak_bytes") if avail else None,
+        "orc_version": hr["orc"].version if hr.get("orc") else None,
+        "orc_commit": (hr["orc"].commit or None) if hr.get("orc") else None,
     }
 
 
@@ -688,7 +696,10 @@ def header_lines(hr: dict) -> list:
     """The host, where it came from, and the run's scalars."""
     host = hr["host"]
     path = short_path(hr["directory"], MAX_WIDTH - len(host) - 2)
-    return [f"{host}  {path}"]
+    lines = [f"{host}  {path}"]
+    if hr.get("orc") is not None:
+        lines.append(f"  {orcversion.describe(hr['orc'])}")
+    return lines
 
 
 def outcome_lines(hr: dict, explicit: bool) -> list:
@@ -943,6 +954,55 @@ def render_command_lines(rows: list[dict], failed_only: bool = False,
                        in zip(row, _COMMAND_ALIGNMENT, widths)).rstrip()
              for row in fields]
     return "\n".join(lines + ["", summary])
+
+
+# Hosts named on one line of the failures-by-tool block before the rest are only counted.
+MAX_HOSTS_NAMED = 8
+
+
+def failures_by_tool(rows: list[dict], ignore: list | None = None) -> dict:
+    """tool -> {(set/command, exit code): [hosts]} for the commands that failed, across hosts.
+
+    By tool because on a fleet a broken tool fails the same way on every machine, and per host
+    that is one line repeated a hundred times. A command running a packaged binary has no tool
+    (the Outcome leaves it null), so it is grouped under its own name.
+    """
+    patterns = ignore or []
+    grouped: dict = {}
+    for row in rows:
+        if not command_failed(row):
+            continue
+        if ignores.matches_any(ignores.command_names(row.get("command_set"), row.get("command")),
+                               patterns):
+            continue
+        tool = row.get("tool") or row.get("command") or "?"
+        what = f"{row.get('command_set') or ''}/{row.get('command') or ''}"
+        key = (what, _outcome.exit_hex(row.get("exit_code", "")))
+        grouped.setdefault(tool, {}).setdefault(key, []).append(row.get("computer_name") or "?")
+    return grouped
+
+
+def render_failures_by_tool(rows: list[dict], ignore: list | None = None) -> str:
+    """The failed commands of every host, one block per tool, most widespread first."""
+    grouped = failures_by_tool(rows, ignore)
+    if not grouped:
+        return ""
+
+    def hosts_of(commands: dict) -> set:
+        return {host for hosts in commands.values() for host in hosts}
+
+    every = set().union(*(hosts_of(commands) for commands in grouped.values()))
+    failures = sum(len(hosts) for commands in grouped.values() for hosts in commands.values())
+    lines = [f"failures by tool ({failures} failed command(s) on {len(every)} host(s))"]
+    for tool in sorted(grouped, key=lambda name: (-len(hosts_of(grouped[name])), name)):
+        commands = grouped[tool]
+        lines.append(f"  {tool}: {len(hosts_of(commands))} host(s)")
+        for (what, code), hosts in sorted(commands.items(), key=lambda item: -len(item[1])):
+            names = sorted(set(hosts))
+            shown = ", ".join(names[:MAX_HOSTS_NAMED])
+            more = f", +{len(names) - MAX_HOSTS_NAMED} more" if len(names) > MAX_HOSTS_NAMED else ""
+            lines.append(f"    {what} exit {code} on {len(names)}: {shown}{more}")
+    return "\n".join(lines)
 
 
 def _extra(sealed: dict, directory: str) -> list | None:
@@ -1437,7 +1497,11 @@ def run_report(paths, views=None, one_line=False, as_json=False, list_commands=F
         # The same rows 'orca report outcome' writes to parquet, so the text and the table can
         # never disagree - and no engine is needed to print them.
         paths = [run.outcome_path for run in runs if run.outcome_path]
-        print(render_command_lines(_outcome.command_rows_from(paths), failed_only, ignore))
+        command_rows = _outcome.command_rows_from(paths)
+        print(render_command_lines(command_rows, failed_only, ignore))
+        by_tool = render_failures_by_tool(command_rows, ignore) if len(paths) > 1 else ""
+        if by_tool:
+            print("\n" + by_tool)
         without = [run.directory for run in runs if not run.outcome_path]
         if without:
             # Named, not raised: one machine missing an Outcome must not cost you the other
@@ -1481,6 +1545,12 @@ def run_report(paths, views=None, one_line=False, as_json=False, list_commands=F
     # empty, and the default report leaves the empty ones out.
     explicit = bool(views)
     blocks = [render_fleet_block(fleets, reported, ignore)] if fleets else []
+    # Before the hosts: on a fleet what fails everywhere is the first thing to read, and the
+    # per-host blocks below repeat it a host at a time.
+    outcome_paths = [run.outcome_path for run in runs if run.outcome_path]
+    if len(outcome_paths) > 1 and (not views or "outcome" in expand_views(views)):
+        by_tool = render_failures_by_tool(_outcome.command_rows_from(outcome_paths), ignore)
+        blocks += [by_tool] if by_tool else []
     blocks += [render_human(r, views, explicit, context) for r in reports]
     if failed:
         blocks.append("\n".join(failure_lines(failed)))

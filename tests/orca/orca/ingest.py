@@ -7,7 +7,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import NamedTuple
 
-from . import cms, csvout, encoding, journal, layout, naming, scratch, sevenzip
+from . import cms, csvout, encoding, journal, layout, naming, orcversion, progress, scratch
+from . import sevenzip
 from .columns import DEFAULT_VOLATILE_COLUMNS, IDENTITY_COLUMNS
 from .engine import get_engine, worker_memory_limit
 from .timing import TimingRecord, write_timing_csv, summarize
@@ -48,8 +49,16 @@ def _manifest_row(relpath: str, entry) -> dict:
             "isCsv": "true" if is_csv else "false"}
 
 
+def archive_counter(who: str, what: str, index: int, total: int, name: str) -> str:
+    """'host: archive 2/5 (3 remaining): name' - where an ingest is among its archives."""
+    prefix = f"{who}: " if who else ""
+    remaining = total - index - 1
+    return f"{prefix}{what} {index + 1}/{total} ({remaining} remaining): {name}"
+
+
 def discover_jobs(top_archives: list[str], staging_dir: str, seven_zip: str,
-                  password_override: str | None) -> tuple[list[CsvJob], list[dict]]:
+                  password_override: str | None,
+                  who: str = "") -> tuple[list[CsvJob], list[dict]]:
     """Find every CSV across the archives: top-level entries plus those one level down
     inside each nested '.7z' container (the common ORC layout). Nested containers are
     extracted once into staging_dir; their password comes from --password or the sibling
@@ -60,7 +69,8 @@ def discover_jobs(top_archives: list[str], staging_dir: str, seven_zip: str,
     containers themselves are not recorded (their leaves are)."""
     logical: list[tuple] = []
     manifest: list[dict] = []
-    for top in top_archives:
+    for index, top in enumerate(top_archives):
+        print(archive_counter(who, "listing", index, len(top_archives), os.path.basename(top)))
         # One staging subdirectory per top archive. Two archives of one collection can hold
         # containers of the same name - an Outcome naming two archives, plus a stray archive
         # from an earlier run of the same host - and a flat staging directory let the second
@@ -333,6 +343,24 @@ def find_outlines(directories: list[str], run: str | None = None) -> list[str]:
     return found
 
 
+def backfill_sidecars(collection, dataset: str) -> None:
+    """Copy into a current dataset the collection's own files it lacks - the Outcome, the
+    Outlines, the log - and record them as products.
+
+    A dataset ingested while its log was attached to no run (an encrypted run's Outcome names it
+    sealed, see sidecars.named_sidecar) has none: without this every later run unsealed the log
+    again to find it, and the report of that dataset had no log to read. Cheap: a few KB, and
+    nothing at all once they are there.
+    """
+    wanted = [path for path in [collection.outcome_path, *collection.outlines,
+                                *collection.sidecars] if path]
+    missing = [path for path in wanted
+               if not os.path.exists(os.path.join(dataset, os.path.basename(path)))]
+    if not missing:
+        return
+    layout.add_products(dataset, copy_into_run(missing, dataset))
+
+
 def copy_into_run(paths: list[str], out_dir: str) -> list[str]:
     """Copy a collection's own files into the run under the names ORC gave them, and say which
     names were written so a later rebuild can remove exactly those."""
@@ -575,7 +603,8 @@ def run_ingest(archive: str, out_dir: str | None = None, *, jobs=None, make_csv=
                make_trunc=False, exclude_cols=None, password=None, private_key=None,
                cms_backend=None, engine_name="duckdb", work_dir=None, keep_dir=None,
                refresh=False, strict=False, collection=None,
-               collection_name=None, at_input=False, cache_key=None) -> list[TimingRecord]:
+               collection_name=None, at_input=False, cache_key=None,
+               slots=None) -> list[TimingRecord]:
     """Ingest a collection into a run directory, unless the one there is already current.
 
     'out_dir' and 'keep_dir' default to the current directory (see layout.resolve): the run,
@@ -605,7 +634,9 @@ def run_ingest(archive: str, out_dir: str | None = None, *, jobs=None, make_csv=
 
     # The worker count decides the engine's memory budget: every job runs its own duckdb, and
     # a table large enough to matter is large enough for six of them to exhaust the machine.
-    workers = jobs or os.cpu_count() or 4
+    # 'slots' is the workers a fleet shares between the hosts it ingests side by side
+    # (fleet.ingest_collections): this ingest may use all of them, and memory is split by them.
+    workers = slots.count if slots is not None else (jobs or os.cpu_count() or 4)
     engine = get_engine(engine_name, worker_memory_limit(workers))
     seven = sevenzip.find_7z()
     if not seven:
@@ -633,7 +664,12 @@ def run_ingest(archive: str, out_dir: str | None = None, *, jobs=None, make_csv=
                                         cms_backend, refresh,
                                         places=[out_dir] if out_dir else [])
             collection = collection_of(archive, resolved.paths, collection_name)
+            # Here, not for a collection the caller passed: a fleet names each host's build
+            # itself, and an ingest it reuses as current never reaches this line.
+            print(f"{collection.computer_name or 'unnamed collection'}: "
+                  f"{orcversion.describe(orcversion.from_collection(collection))}")
         run = collection.name or None
+        who = collection.computer_name or "unnamed collection"
 
         # A directory source is named after the run it holds. With several in it that has to
         # be this collection's run, not the directory's first sidecar (layout.run_name).
@@ -649,11 +685,12 @@ def run_ingest(archive: str, out_dir: str | None = None, *, jobs=None, make_csv=
         key = cache_key or cache.key_for(archive, options, archives=collection.archives)
         if not refresh and cache.is_current(out_dir, key):
             print(f"'{out_dir}' is current; not ingesting again (--refresh to force)")
+            backfill_sidecars(collection, out_dir)
             csv_over(out_dir, engine_name, jobs, make_csv, make_trunc, exclude_cols)
             return []
 
         archives, unread, undecrypted = plain_archives(collection.archives, out_dir,
-                                                       private_key, cms_backend, refresh)
+                                                       private_key, cms_backend, refresh, who)
 
         # Everything this ingest writes into the run, by name: a run shares its directory with
         # the collection's own files and with an expanded tree, so a rebuild has to know what
@@ -667,7 +704,7 @@ def run_ingest(archive: str, out_dir: str | None = None, *, jobs=None, make_csv=
         products += copy_into_run(list(collection.sidecars), out_dir)
         products += capture_logs(seven, archives, out_dir, password)
 
-        work_jobs, manifest_rows = discover_jobs(archives, staging, seven, password)
+        work_jobs, manifest_rows = discover_jobs(archives, staging, seven, password, who)
         products += [job.output_name + ".parquet" for job in work_jobs]
         _write_products(products, out_dir)
 
@@ -676,9 +713,11 @@ def run_ingest(archive: str, out_dir: str | None = None, *, jobs=None, make_csv=
 
         identity = identity_columns(collection)
         codepage = encoding.host_codepage([os.path.join(out_dir, name) for name in outlines])
+        tables = progress.Progress(f"{who}: tables", len(work_jobs))
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = [pool.submit(ingest_one, j, engine, out_dir, seven, j.password,
-                                   identity, codepage)
+            futures = [pool.submit(progress.run_counted, tables, j.output_name, ingest_one, j,
+                                   engine, out_dir, seven, j.password, identity, codepage,
+                                   slots=slots)
                        for j in work_jobs]
             records, skipped = collect_results(futures, work_jobs, strict)
     finally:
@@ -707,7 +746,7 @@ def run_ingest(archive: str, out_dir: str | None = None, *, jobs=None, make_csv=
 
 
 def plain_archives(tops: list, out_dir: str, private_key=None, cms_backend=None,
-                   refresh: bool = False) -> tuple[list, list, list]:
+                   refresh: bool = False, who: str = "") -> tuple[list, list, list]:
     """(openable archives, [(name, why)] left out, names that would not decrypt).
 
     The run is built from the archives that are there: one missing, or one that will not
@@ -716,8 +755,9 @@ def plain_archives(tops: list, out_dir: str, private_key=None, cms_backend=None,
     already beside the sealed one in the collection is used as it is.
     """
     archives, unread, undecrypted = [], [], []
-    for top in tops:
+    for index, top in enumerate(tops):
         name = os.path.basename(top)
+        print(archive_counter(who, "archive", index, len(tops), name))
         if not os.path.exists(top):
             print(f"'{name}' is named by the collection and is not there")
             unread.append((name, "archive missing"))
