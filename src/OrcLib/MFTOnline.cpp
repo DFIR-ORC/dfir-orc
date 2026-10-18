@@ -341,9 +341,16 @@ HRESULT MFTOnline::EnumMFTRecord(MFTUtils::EnumMFTRecordCall pCallBack)
 
     for (auto& NRAE : m_MFT0Info.ExtentsVector)
     {
-
         if (NRAE.bZero)
+        {
+            // A sparse range holds no record on disk but numbers them: the records after it keep their index
+            const ULONGLONG sparseRecords = NRAE.DataSize / ulBytesPerFRS;
+            Log::Debug(L"Skipping {} records of a sparse MFT range (first: {})", sparseRecords, ullCurrentFRNIndex);
+            ullCurrentFRNIndex += sparseRecords;
+            ullCurrentIndex += sparseRecords;
+            position += sparseRecords * ulBytesPerFRS;
             continue;
+        }
 
         ULONGLONG end = NRAE.DiskOffset + NRAE.DataSize;
         ULONGLONG extent_position = NRAE.DiskOffset;
@@ -482,7 +489,21 @@ HRESULT MFTOnline::FetchMFTRecord(std::vector<MFT_SEGMENT_REFERENCE>& frn, MFTUt
         ULONGLONG ullEnd = ullCurrentIndex + NRAE.DataSize;
 
         if (NRAE.bZero)
+        {
+            // A sparse range holds no record on disk: the ones asked in it are not found, the next extents keep their
+            // offset in the $MFT
+            while (frnIdx < frn.size() && NtfsSegmentNumber(&frn[frnIdx]) * ulBytesPerFRS < ullEnd)
+            {
+                Log::Debug(L"Record in a sparse MFT range, not found (frn: {:#x})", NtfsSegmentNumber(&frn[frnIdx]));
+                frnIdx++;
+            }
+
+            ullCurrentIndex = ullEnd;
+            if (frnIdx >= frn.size())
+                break;
+
             continue;
+        }
 
         ULARGE_INTEGER current;
         current.HighPart = frn[frnIdx].SegmentNumberHighPart;
