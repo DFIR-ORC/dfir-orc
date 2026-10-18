@@ -434,6 +434,9 @@ private:
     HRESULT CloseDirectoryOutput();
 };
 
+// Also used by GetSamples to reject an invalid format before generating the GetThis configuration
+Result<Main::Configuration::SampleNameFormat> ParseSampleNameFormat(const std::optional<std::wstring>& format);
+
 }  // namespace Command::GetThis
 
 }  // namespace Orc

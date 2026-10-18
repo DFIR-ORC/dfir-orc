@@ -132,6 +132,8 @@ HRESULT Main::GetConfigurationFromArgcArgv(int argc, const WCHAR* argv[])
                     ;
                 else if (ParameterOption(argv[i] + 1, L"MaxSampleCount", config.limits.dwMaxSampleCount))
                     ;
+                else if (ParameterOption(argv[i] + 1, L"SampleNameFormat", config.strSampleNameFormat))
+                    ;
                 else if (BooleanOption(argv[i] + 1, L"NoLimits", config.limits.bIgnoreLimits))
                     ;
                 else if (ParameterOption(argv[i] + 1, L"Compression", config.samplesOutput.Compression))
@@ -216,6 +218,11 @@ HRESULT Main::GetConfigurationFromConfig(const ConfigItem& configitem)
     if (configitem[GETSAMPLES_SAMPLES][CONFIG_MAXSAMPLECOUNT])
     {
         config.limits.dwMaxSampleCount = (DWORD32)configitem[GETSAMPLES_SAMPLES][CONFIG_MAXSAMPLECOUNT];
+    }
+
+    if (configitem[GETSAMPLES_SAMPLES][GETSAMPLES_SAMPLES_SAMPLE_NAME_FORMAT])
+    {
+        config.strSampleNameFormat = configitem[GETSAMPLES_SAMPLES][GETSAMPLES_SAMPLES_SAMPLE_NAME_FORMAT].c_str();
     }
 
     if (configitem[GETSAMPLES_NOLIMITS])
@@ -310,6 +317,16 @@ HRESULT Main::CheckConfiguration()
         Log::Critical(
             "No global (at samples level, MaxTotalBytes or MaxSampleCount) has been set: set limits in configuration "
             "or use /nolimits");
+        return E_INVALIDARG;
+    }
+
+    // Fail before scanning: an invalid format would only be rejected later by the GetThis child process
+    if (auto format = Command::GetThis::ParseSampleNameFormat(config.strSampleNameFormat); !format)
+    {
+        Log::Critical(
+            L"Unknown sample name format (actual: {}, expect: default|qualifier_then_frn) [{}]",
+            config.strSampleNameFormat,
+            format.error());
         return E_INVALIDARG;
     }
 

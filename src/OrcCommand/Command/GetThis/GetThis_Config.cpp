@@ -516,7 +516,7 @@ HRESULT Main::GetConfigurationFromArgcArgv(int argc, LPCWSTR argv[])
     return S_OK;
 }
 
-Result<SampleNameFormat> ParseSampleNameFormat(const std::optional<std::wstring>& format)
+Result<SampleNameFormat> Orc::Command::GetThis::ParseSampleNameFormat(const std::optional<std::wstring>& format)
 {
     if (!format.has_value())
     {

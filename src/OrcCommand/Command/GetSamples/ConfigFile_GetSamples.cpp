@@ -30,6 +30,10 @@ HRESULT samples(ConfigItem& parent, DWORD dwIndex)
         return hr;
     if (FAILED(hr = parent[dwIndex].AddAttribute(L"MaxSampleCount", CONFIG_MAXSAMPLECOUNT, ConfigItem::OPTION)))
         return hr;
+    if (FAILED(
+            hr = parent[dwIndex].AddAttribute(
+                L"SampleNameFormat", GETSAMPLES_SAMPLES_SAMPLE_NAME_FORMAT, ConfigItem::OPTION)))
+        return hr;
     return S_OK;
 }
 

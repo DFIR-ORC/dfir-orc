@@ -304,6 +304,12 @@ HRESULT Main::WriteGetThisConfig(
         getthisconfig[GETTHIS_SAMPLES].SubItems[CONFIG_MAXSAMPLECOUNT].Status = ConfigItem::PRESENT;
     }
 
+    if (config.strSampleNameFormat.has_value())
+    {
+        getthisconfig[GETTHIS_SAMPLES].SubItems[CONFIG_SAMPLE_NAME_FORMAT].strData = *config.strSampleNameFormat;
+        getthisconfig[GETTHIS_SAMPLES].SubItems[CONFIG_SAMPLE_NAME_FORMAT].Status = ConfigItem::PRESENT;
+    }
+
     if (!config.samplesOutput.Path.empty())
     {
         getthisconfig[GETTHIS_OUTPUT].strData = config.samplesOutput.Path;
