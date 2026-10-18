@@ -358,11 +358,11 @@ HRESULT UncompressNTFSStream::ReadRaw(CBinaryBuffer& buffer, size_t length)
             break;
         }
 
-        auto dataSize = (m_bAllocatedData ? m_DataSegments[m_CurrentSegmentIndex].ullAllocatedSize
-                                          : m_DataSegments[m_CurrentSegmentIndex].ullSize)
+        // A piece ends with its run: rounding it up read the clusters after the run, and shifted the next run, when
+        // the clusters are smaller than the rounding
+        const auto dataSize = (m_bAllocatedData ? m_DataSegments[m_CurrentSegmentIndex].ullAllocatedSize
+                                                : m_DataSegments[m_CurrentSegmentIndex].ullSize)
             - m_CurrentSegmentOffset;
-
-        dataSize = RoundUpPow2(dataSize, 4096);
 
         size_t remaining = length - totalRead;
         size_t processed;
