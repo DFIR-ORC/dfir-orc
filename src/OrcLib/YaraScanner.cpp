@@ -40,8 +40,17 @@ const uint8_t* YaraFetchDataCallback(YR_MEMORY_BLOCK* block)
 {
     auto context = reinterpret_cast<YaraMemoryBlockContext*>(block->context);
 
+    // A stream larger than the buffer is fetched as several blocks, and a block can be fetched again: read at its offset
+    HRESULT hr = context->stream.SetFilePointer(context->block.base, FILE_BEGIN, nullptr);
+    if (FAILED(hr))
+    {
+        Log::Error("Failed to seek within Yara's 'fetch_data' callback [{}]", SystemError(hr));
+        context->iterator.last_error = ERROR_CALLBACK_ERROR;
+        return nullptr;
+    }
+
     ULONGLONG bytesRead = 0;
-    HRESULT hr = context->stream.Read(context->buffer.data(), context->block.size, &bytesRead);
+    hr = context->stream.Read(context->buffer.data(), context->block.size, &bytesRead);
     if (FAILED(hr))
     {
         Log::Error("Failed to read within Yara's 'fetch_data' callback [{}]", SystemError(hr));
@@ -510,6 +519,23 @@ HRESULT Orc::YaraScanner::Scan(const CBinaryBuffer& buffer, ULONG bytesToScan, M
 
 HRESULT YaraScanner::ScanBlocks(const std::shared_ptr<ByteStream>& stream, MatchingRuleCollection& matchingRules)
 {
+    // The stream is loaded whole as one block (see 'iterator.first'), in a buffer sized here and not in YARA's
+    // callbacks: an allocation failure must not throw through YARA's C frames, and on 32 bits the stream size must
+    // not be truncated. A stream larger than the bound is scanned as several blocks, where modules like 'pe' may not
+    // see the whole file but every byte is scanned.
+    constexpr uint64_t kMaximumBlockSize = sizeof(size_t) == 8 ? 1024ULL * 1024 * 1024 : 256ULL * 1024 * 1024;
+    const uint64_t streamSize = stream->GetSize();
+    if (streamSize != 0)
+    {
+        const size_t blockSize = static_cast<size_t>(std::min(streamSize, kMaximumBlockSize));
+        if (blockSize < streamSize)
+        {
+            Log::Debug("Scanning the stream by blocks (size: {}, block size: {})", streamSize, blockSize);
+        }
+
+        m_blockBuffer.resize(blockSize);
+    }
+
     ::YaraMemoryBlockContext context = {*stream, m_blockBuffer};
     context.block.context = &context;
     context.block.fetch_data =
@@ -551,8 +577,8 @@ HRESULT YaraScanner::ScanBlocks(const std::shared_ptr<ByteStream>& stream, Match
         // context->block.size = std::min(
         //    static_cast<uint64_t>(context->buffer.size()),
         //    std::min(static_cast<uint64_t>(1048576), context->streamSize));
-        context->buffer.resize(context->streamSize);
-        context->block.size = context->buffer.size();
+        context->block.size =
+            static_cast<size_t>(std::min(context->streamSize, static_cast<uint64_t>(context->buffer.size())));
 
         context->block.base = 0;
         return &context->block;
@@ -563,6 +589,16 @@ HRESULT YaraScanner::ScanBlocks(const std::shared_ptr<ByteStream>& stream, Match
 
         if (context->iterator.last_error)
         {
+            return nullptr;
+        }
+
+        // A block read short of nothing (a stream holding less than its size) would be returned again forever
+        if (context->block.size == 0)
+        {
+            Log::Debug(
+                L"Stream to scan ended before its size (offset: {}, size: {})",
+                context->block.base,
+                context->streamSize);
             return nullptr;
         }
 
