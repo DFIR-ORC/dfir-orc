@@ -148,6 +148,18 @@ HRESULT NTFSStream::Read_(
                     ullToRead,
                     ullBytesRead)))
             return hr;
+
+        // A run past the end of the volume (a forged LCN, a truncated image) has no data: it reads as zeros, so the
+        // next runs are still read. Returning nothing ended the file there for the callers.
+        if (ullBytesRead == 0)
+        {
+            Log::Warn(
+                L"Run past the end of the volume read as zeros (offset: {:#x}, length: {})",
+                m_DataSegments[m_CurrentSegmentIndex].ullDiskBasedOffset + m_CurrentSegmentOffset,
+                ullToRead);
+            ZeroMemory(buffer.GetData(), static_cast<size_t>(ullToRead));
+            ullBytesRead = ullToRead;
+        }
     }
     m_CurrentSegmentOffset += ullBytesRead;
     m_CurrentPosition += ullBytesRead;

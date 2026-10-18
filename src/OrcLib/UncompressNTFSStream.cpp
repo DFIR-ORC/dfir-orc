@@ -407,6 +407,18 @@ HRESULT UncompressNTFSStream::ReadRaw(CBinaryBuffer& buffer, size_t length)
             }
         }
 
+        // A run past the end of the volume has no data: it reads as zeros, a read of nothing looped forever here
+        if (processed == 0)
+        {
+            Log::Warn(
+                L"Run past the end of the volume read as zeros (offset: {:#x}, length: {})",
+                m_DataSegments[m_CurrentSegmentIndex].ullDiskBasedOffset + m_CurrentSegmentOffset,
+                remaining);
+            auto output = BufferSpan(buffer.GetData() + totalRead, remaining);
+            std::fill(std::begin(output), std::end(output), 0);
+            processed = remaining;
+        }
+
         m_CurrentSegmentOffset += processed;
         m_CurrentPosition += processed;
         totalRead += std::min(remaining, processed);
