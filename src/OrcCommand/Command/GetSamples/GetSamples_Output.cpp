@@ -41,8 +41,7 @@ void Main::PrintUsage()
             "/Autoruns=<autoruns.xml>", "Create autoruns.xml or use it as input to avoid running autoruns"},
         Usage::Parameter {"/GetThisArgs=<...>", "Arguments to be forwarded to 'GetThis' (ex: '/nolimits')"},
         Usage::Parameter {"/NoSigCheck", "Check only sample signatures from autoruns output"},
-        Usage::Parameter {
-            "/SampleNameFormat=<default|qualifier_then_frn>", "Sample name format forwarded to 'GetThis'"}};
+        Usage::Parameter {"/SampleNameFormat=<Default|QualifierThenFrn>", "Sample name format forwarded to 'GetThis'"}};
     Usage::PrintParameters(usageNode, "PARAMETERS", kSpecificParameters);
 
     Usage::PrintLimitsParameters(usageNode);
