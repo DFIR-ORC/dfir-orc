@@ -146,7 +146,16 @@ HRESULT FatWalker::Init(const std::shared_ptr<Location>& loc, bool bResurrectRec
     {
         // get root directory clusters and read them
         FatTable::ClusterChain clusterChain;
-        fatTable.FillClusterChain(rootDirectoryCluster, clusterChain);
+        hr = fatTable.FillClusterChain(rootDirectoryCluster, clusterChain);
+        if (FAILED(hr))
+        {
+            // The clusters before the damage are still read: they hold the first entries of the root directory
+            Log::Warn(
+                L"Damaged root directory cluster chain on location {}, {} clusters read [{}]",
+                m_Location->GetLocation(),
+                clusterChain.size(),
+                SystemError(hr));
+        }
 
         // read root directory - it starts at cluster 2. there is actually no cluster 0 and no cluster 1
         if (S_OK != (hr = ReadClusterChain(clusterChain, m_RootDirectoryBuffer)))
@@ -617,9 +626,13 @@ HRESULT FatWalker::ParseFileEntry(
                 firstCluster = fatFile83->FirstClusterLow2Bytes;
             }
 
+            // A damaged chain keeps the entry listed, with the clusters read before the damage
             if (S_OK != fatTable.FillClusterChain(firstCluster, fileEntry.m_ClusterChain))
             {
-                return E_FAIL;
+                Log::Debug(
+                    L"Damaged cluster chain of a FAT entry, {} clusters kept (first cluster: {:#x})",
+                    fileEntry.m_ClusterChain.size(),
+                    firstCluster);
             }
 
             // size
