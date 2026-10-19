@@ -10,8 +10,14 @@
 #include "Stream/PageFaultMapping.h"
 #include "MemoryStream.h"
 
+#include "BinaryBuffer.h"
+#include "YaraScanner.h"
+
+#include <algorithm>
 #include <cstring>
+#include <fstream>
 #include <memory>
+#include <string>
 #include <vector>
 
 using namespace Microsoft::VisualStudio::CppUnitTestFramework;
@@ -25,6 +31,25 @@ size_t GetAllocationGranularity()
     SYSTEM_INFO info = {};
     GetSystemInfo(&info);
     return info.dwAllocationGranularity;
+}
+
+std::vector<uint8_t> ReadSystemFile(const std::wstring& name)
+{
+    wchar_t directory[MAX_PATH] = {};
+    Assert::IsTrue(GetSystemDirectoryW(directory, MAX_PATH) != 0);
+
+    std::ifstream file(std::wstring(directory) + L"\\" + name, std::ios::binary);
+    Assert::IsTrue(file.is_open(), L"Failed to open the system file");
+    return std::vector<uint8_t>(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+}
+
+MatchingRuleCollection ScanMemory(YaraScanner& scanner, const uint8_t* data, size_t size)
+{
+    CBinaryBuffer view(const_cast<uint8_t*>(data), size);  // does not own nor copy the memory
+    MatchingRuleCollection matchingRules;
+    Assert::IsTrue(SUCCEEDED(scanner.Scan(view, matchingRules)));
+    std::sort(std::begin(matchingRules), std::end(matchingRules));
+    return matchingRules;
 }
 
 std::vector<uint8_t> MakePattern(size_t size)
@@ -52,6 +77,25 @@ std::shared_ptr<MemoryStream> MakeStream(const std::vector<uint8_t>& data)
     OpenWith(*stream, data);
     return stream;
 }
+
+// Counts its reads
+class CountingStream : public MemoryStream
+{
+public:
+    STDMETHOD(Read_)
+    (__out_bcount_part(cbBytes, *pcbBytesRead) PVOID pReadBuffer,
+     __in ULONGLONG cbBytes,
+     __out_opt PULONGLONG pcbBytesRead) override
+    {
+        ++m_reads;
+        return MemoryStream::Read_(pReadBuffer, cbBytes, pcbBytesRead);
+    }
+
+    size_t Reads() const { return m_reads; }
+
+private:
+    size_t m_reads = 0;
+};
 
 // Declares more bytes than it holds, as a stream with a corrupt or forged size
 class LongerSizeStream : public MemoryStream
@@ -210,6 +254,50 @@ public:
         Assert::IsTrue((*mapping)->DataEnd() == data.size());
         Assert::IsTrue(stream->EndReads() == 1, L"Windows past the end of the data were read");
         Assert::IsTrue((*mapping)->UnreadableBytes() == 0, L"The end of the data counted as unreadable");
+    }
+
+    // The pe module reads the headers, sections, imports and exports here and there: with the smallest windows and a
+    // budget of two, it reads them through page faults and windows released and read again, as a large PE is scanned
+    TEST_METHOD(PeModuleOverSmallWindows)
+    {
+        YaraScanner scanner;
+        Assert::IsTrue(SUCCEEDED(scanner.Initialize()));
+        auto yaraConfig = std::make_unique<YaraConfig>();
+        Assert::IsTrue(SUCCEEDED(scanner.Configure(yaraConfig)));
+
+        const std::string rules = R"(
+            import "pe"
+            rule pe_dll { condition: pe.is_pe and pe.is_dll() }
+            rule pe_sections { condition: pe.number_of_sections > 3 }
+            rule pe_export { condition: pe.exports("CreateFileW") }
+            rule pe_dos_stub { strings: $a = "This program cannot be run in DOS mode" condition: $a }
+            rule pe_none { condition: pe.exports("OrcNoSuchExport") }
+        )";
+        CBinaryBuffer rulesBuffer;
+        rulesBuffer.SetData((LPBYTE)rules.c_str(), rules.size());
+        Assert::IsTrue(SUCCEEDED(scanner.AddRules(rulesBuffer)));
+
+        const size_t granularity = GetAllocationGranularity();
+        const auto data = ReadSystemFile(L"kernel32.dll");
+        Assert::IsTrue(data.size() > 4 * granularity, L"The PE spans too few windows");
+
+        auto stream = std::make_shared<CountingStream>();
+        OpenWith(*stream, data);
+        auto mapping = PageFaultMapping::Create(stream, granularity, 2 * granularity);
+        Assert::IsTrue(mapping.has_value(), L"Failed to map the PE");
+        const BufferView view = (*mapping)->Data();
+
+        const auto expected = ScanMemory(scanner, data.data(), data.size());
+        const auto actual = ScanMemory(scanner, view.data(), view.size());
+
+        const std::vector<std::string> pe = {"pe_dll", "pe_dos_stub", "pe_export", "pe_sections"};
+        Assert::IsTrue(expected == pe, L"Unexpected rules on the PE loaded whole");
+        Assert::IsTrue(actual == expected, L"The mapping does not match the rules of the PE loaded whole");
+        Assert::IsTrue((*mapping)->UnreadableBytes() == 0);
+
+        // More window reads than windows: released windows were read again
+        const size_t windows = (data.size() + granularity - 1) / granularity;
+        Assert::IsTrue(stream->Reads() > windows, L"No window released and read again");
     }
 
     // A window which fails to read is zeroes, and its bytes are counted once even when it is released and read again
