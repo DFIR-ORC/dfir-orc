@@ -13,6 +13,7 @@
 #include "FileMappingStream.h"
 #include "Stream/PageFaultMapping.h"
 #include "Text/Fmt/std_error_code.h"
+#include "Utils/BufferSpan.h"
 
 #include "WideAnsi.h"
 #include "ParameterCheck.h"
@@ -22,6 +23,10 @@
 #include "YaraScanner.h"
 #include "YaraStaticExtension.h"
 #include "yara.h"
+
+#include <algorithm>
+#include <limits>
+#include <optional>
 
 #include <boost/algorithm/string.hpp>
 
@@ -37,7 +42,43 @@ struct YaraMemoryBlockContext
     YR_MEMORY_BLOCK block;
     uint64_t streamSize;  // cache stream size
     const uint8_t* mappedData = nullptr;  // the whole stream, read on access, when it could be mapped
+    uint64_t dataEnd = std::numeric_limits<uint64_t>::max();  // where a block read found the end of the data
+    std::optional<uint64_t> loadedBase;  // offset of the block the buffer holds
 };
+
+// A read stops at the end of an NTFS run: read until 'output' is full or the stream ends
+Result<size_t> ReadFully(ByteStream& stream, uint64_t offset, BufferSpan output)
+{
+    HRESULT hr = stream.SetFilePointer(static_cast<LONGLONG>(offset), FILE_BEGIN, nullptr);
+    if (FAILED(hr))
+    {
+        auto ec = SystemError(hr);
+        Log::Debug("Failed to seek the stream to scan (offset: {:#x}) [{}]", offset, ec);
+        return ec;
+    }
+
+    size_t filled = 0;
+    while (filled < output.size())
+    {
+        ULONGLONG bytesRead = 0;
+        hr = stream.Read(output.data() + filled, output.size() - filled, &bytesRead);
+        if (FAILED(hr))
+        {
+            auto ec = SystemError(hr);
+            Log::Debug("Failed to read the stream to scan (offset: {:#x}) [{}]", offset + filled, ec);
+            return ec;
+        }
+
+        if (bytesRead == 0)
+        {
+            break;
+        }
+
+        filled += static_cast<size_t>(bytesRead);
+    }
+
+    return filled;
+}
 
 const uint8_t* YaraFetchDataCallback(YR_MEMORY_BLOCK* block)
 {
@@ -50,19 +91,19 @@ const uint8_t* YaraFetchDataCallback(YR_MEMORY_BLOCK* block)
 
     // A stream larger than the buffer is fetched as several blocks, and a block can be fetched again: read at its
     // offset
-    HRESULT hr = context->stream.SetFilePointer(context->block.base, FILE_BEGIN, nullptr);
-    if (FAILED(hr))
+    const BufferSpan output(context->buffer.data(), context->block.size);
+
+    // YARA fetches a block again for each condition and module reading it: the buffer still holds it
+    if (context->loadedBase == context->block.base)
     {
-        Log::Error("Failed to seek within Yara's 'fetch_data' callback [{}]", SystemError(hr));
-        context->iterator.last_error = ERROR_CALLBACK_ERROR;
-        return nullptr;
+        return output.data();
     }
 
-    ULONGLONG bytesRead = 0;
-    hr = context->stream.Read(context->buffer.data(), context->block.size, &bytesRead);
-    if (FAILED(hr))
+    context->loadedBase.reset();
+    const Result<size_t> filled = ::ReadFully(context->stream, context->block.base, output);
+    if (!filled)
     {
-        Log::Error("Failed to read within Yara's 'fetch_data' callback [{}]", SystemError(hr));
+        Log::Error("Failed to read within Yara's 'fetch_data' callback [{}]", filled.error());
 
         // Not sure setting this error is approriate, there is no documentation
         context->iterator.last_error = ERROR_CALLBACK_ERROR;
@@ -70,8 +111,22 @@ const uint8_t* YaraFetchDataCallback(YR_MEMORY_BLOCK* block)
         return nullptr;
     }
 
-    block->size = static_cast<size_t>(bytesRead);
-    return context->buffer.data();
+    // YARA checks an offset against the block size before it fetches the block (uint32(), modules): the block keeps
+    // its size, with zeroes past the end of the data, or YARA would read what the buffer held before
+    if (*filled < output.size())
+    {
+        const uint64_t dataEnd = context->block.base + *filled;
+        if (dataEnd < context->dataEnd)
+        {
+            Log::Debug(L"Stream to scan ended before its size (end: {:#x}, size: {})", dataEnd, context->streamSize);
+            context->dataEnd = dataEnd;
+        }
+
+        std::fill(output.begin() + *filled, output.end(), static_cast<uint8_t>(0));
+    }
+
+    context->loadedBase = context->block.base;
+    return output.data();
 };
 
 }  // namespace
@@ -628,13 +683,9 @@ HRESULT YaraScanner::ScanBlocks(const std::shared_ptr<ByteStream>& stream, Match
             return nullptr;
         }
 
-        // A block read short of nothing (a stream holding less than its size) would be returned again forever
-        if (context->block.size == 0)
+        // The blocks past the end of the data (a stream holding less than its size) would only be zeroes
+        if (context->block.base + context->block.size >= context->dataEnd)
         {
-            Log::Debug(
-                L"Stream to scan ended before its size (offset: {}, size: {})",
-                context->block.base,
-                context->streamSize);
             return nullptr;
         }
 
