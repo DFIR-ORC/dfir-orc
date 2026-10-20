@@ -18,6 +18,7 @@ option(ORC_DOWNLOADS_ONLY   "Do not build ORC but only download vcpkg third part
 option(ORC_DISABLE_PRECOMPILED_HEADERS "Disable precompiled headers" OFF)
 
 option(ORC_VERBOSE_DIAGNOSTICS "Log extra diagnostic detail, sensitive values included, in every configuration" OFF)
+option(ORC_SHIP_RELWITHDEBINFO "RelWithDebInfo is a shipping configuration: keep ORC_VERBOSE_DIAGNOSTICS out of it" OFF)
 
 option(ORC_BUILD_ORCLIB_ONLY "Build OrcLib only" OFF)
 option(ORC_BUILD_CAPSULE_ONLY "Build OrcCapsule only" OFF)

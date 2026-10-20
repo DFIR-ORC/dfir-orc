@@ -14,8 +14,9 @@
 // question about what a build logs has a single answer rather than one per call site.
 //
 // It is ON for the Debug and RelWithDebInfo configurations, which exist to be diagnosed, and OFF for
-// MinSizeRel and Release, which are what ships. -DORC_VERBOSE_DIAGNOSTICS=ON forces it on everywhere;
-// cmake/Orc.cmake sets the definition and warns when it does.
+// MinSizeRel and Release, which are what ships. -DORC_SHIP_RELWITHDEBINFO=ON turns it off for
+// RelWithDebInfo too, for a consumer that ships that configuration. -DORC_VERBOSE_DIAGNOSTICS=ON
+// forces it on everywhere; cmake/Orc.cmake sets the definition and warns when it does.
 //
 // READ THIS BEFORE USING IT. "More logging" and "logging things we withhold for confidentiality" are
 // not the same request, and this macro grants the second. Use it only where the extra detail really is

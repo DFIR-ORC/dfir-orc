@@ -47,7 +47,8 @@ endif()
 #
 # The generator expression is not decoration: these builds are multi-config, so Debug and MinSizeRel
 # come out of ONE configure and the choice cannot be made at configure time. Diagnosis configurations
-# get it; the ones that ship do not.
+# get it; the ones that ship do not. ORC_SHIP_RELWITHDEBINFO moves RelWithDebInfo to the shipping side
+# for a consumer that releases it.
 if(ORC_VERBOSE_DIAGNOSTICS)
     message(WARNING
         "ORC_VERBOSE_DIAGNOSTICS is ON for every configuration: logs may carry values normally "
@@ -57,7 +58,7 @@ if(ORC_VERBOSE_DIAGNOSTICS)
     )
 else()
     add_compile_definitions(
-        $<$<OR:$<CONFIG:Debug>,$<CONFIG:RelWithDebInfo>>:ORC_VERBOSE_DIAGNOSTICS>
+        $<$<OR:$<CONFIG:Debug>,$<AND:$<CONFIG:RelWithDebInfo>,$<NOT:$<BOOL:${ORC_SHIP_RELWITHDEBINFO}>>>>:ORC_VERBOSE_DIAGNOSTICS>
     )
 endif()
 
