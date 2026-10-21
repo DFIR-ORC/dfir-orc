@@ -26,6 +26,10 @@ namespace Log {
  * \brief Wrapper over spdlog that dispatches logging on spdlog::logger.
  *
  * It add some features like warn, error, critical log count. Sink registration.
+ *
+ * Thread-safety: the logging methods may run concurrently (each sink serialises itself; the counters are atomic).
+ * Set() and AddToDefaultFacilities() are configuration: call them before the logger is published with
+ * SetDefaultLogger(), or while no other thread logs through it.
  */
 
 class Logger
@@ -129,7 +133,7 @@ public:
     {
         ++m_logCounters[static_cast<std::underlying_type_t<Level>>(Level::Trace)];
 
-        auto& logger = Get(id);
+        auto logger = Get(id);
         if (logger)
         {
             logger->Trace(std::forward<fmt::format_string<Args...>>(fmt), std::forward<Args>(args)...);
@@ -140,7 +144,7 @@ public:
     {
         ++m_logCounters[static_cast<std::underlying_type_t<Level>>(Level::Trace)];
 
-        auto& logger = Get(id);
+        auto logger = Get(id);
         if (logger)
         {
             logger->Trace(std::forward<fmt::wformat_string<Args...>>(fmt), std::forward<Args>(args)...);
@@ -178,7 +182,7 @@ public:
     {
         ++m_logCounters[static_cast<std::underlying_type_t<Level>>(Level::Debug)];
 
-        auto& logger = Get(id);
+        auto logger = Get(id);
         if (logger)
         {
             logger->Debug(std::forward<fmt::format_string<Args...>>(fmt), std::forward<Args>(args)...);
@@ -189,7 +193,7 @@ public:
     {
         ++m_logCounters[static_cast<std::underlying_type_t<Level>>(Level::Debug)];
 
-        auto& logger = Get(id);
+        auto logger = Get(id);
         if (logger)
         {
             logger->Debug(std::forward<fmt::wformat_string<Args...>>(fmt), std::forward<Args>(args)...);
@@ -220,7 +224,7 @@ public:
     {
         ++m_logCounters[static_cast<std::underlying_type_t<Level>>(Level::Info)];
 
-        auto& logger = Get(id);
+        auto logger = Get(id);
         if (logger)
         {
             logger->Info(std::forward<fmt::format_string<Args...>>(fmt), std::forward<Args>(args)...);
@@ -231,7 +235,7 @@ public:
     {
         ++m_logCounters[static_cast<std::underlying_type_t<Level>>(Level::Info)];
 
-        auto& logger = Get(id);
+        auto logger = Get(id);
         if (logger)
         {
             logger->Info(std::forward<fmt::wformat_string<Args...>>(fmt), std::forward<Args>(args)...);
@@ -262,7 +266,7 @@ public:
     {
         ++m_logCounters[static_cast<std::underlying_type_t<Level>>(Level::Warning)];
 
-        auto& logger = Get(id);
+        auto logger = Get(id);
         if (logger)
         {
             logger->Warn(std::forward<fmt::format_string<Args...>>(fmt), std::forward<Args>(args)...);
@@ -273,7 +277,7 @@ public:
     {
         ++m_logCounters[static_cast<std::underlying_type_t<Level>>(Level::Warning)];
 
-        auto& logger = Get(id);
+        auto logger = Get(id);
         if (logger)
         {
             logger->Warn(std::forward<fmt::format_string<Args...>>(fmt), std::forward<Args>(args)...);
@@ -304,7 +308,7 @@ public:
     {
         ++m_logCounters[static_cast<std::underlying_type_t<Level>>(Level::Error)];
 
-        auto& logger = Get(id);
+        auto logger = Get(id);
         if (logger)
         {
             logger->Error(std::forward<fmt::format_string<Args...>>(fmt), std::forward<Args>(args)...);
@@ -315,7 +319,7 @@ public:
     {
         ++m_logCounters[static_cast<std::underlying_type_t<Level>>(Level::Error)];
 
-        auto& logger = Get(id);
+        auto logger = Get(id);
         if (logger)
         {
             logger->Error(std::forward<fmt::wformat_string<Args...>>(fmt), std::forward<Args>(args)...);
@@ -347,7 +351,7 @@ public:
     {
         ++m_logCounters[static_cast<std::underlying_type_t<Level>>(Level::Critical)];
 
-        auto& logger = Get(id);
+        auto logger = Get(id);
         if (logger)
         {
             logger->Critical(std::forward<fmt::format_string<Args...>>(fmt), std::forward<Args>(args)...);
@@ -358,7 +362,7 @@ public:
     {
         ++m_logCounters[static_cast<std::underlying_type_t<Level>>(Level::Critical)];
 
-        auto& logger = Get(id);
+        auto logger = Get(id);
         if (logger)
         {
             logger->Critical(std::forward<fmt::wformat_string<Args...>>(fmt), std::forward<Args>(args)...);
@@ -395,21 +399,20 @@ public:
         }
     }
 
-    const SpdlogLogger::Ptr& Get(Facility id) const
+    // Returns a copy: it stays valid whatever Set() does later (one reference-count increment).
+    SpdlogLogger::Ptr Get(Facility id) const
     {
         const auto facilityNumber = std::underlying_type_t<Facility>(id);
 
         assert(facilityNumber < m_loggers.size());
-        auto& logger = m_loggers[facilityNumber];
-
-        return logger;
+        return m_loggers[facilityNumber];
     }
 
     void Set(Facility id, SpdlogLogger::Ptr logger);
 
     void AddToDefaultFacilities(Facility id)
     {
-        auto& logger = Get(id);
+        auto logger = Get(id);
         assert(logger);
         if (logger)
         {

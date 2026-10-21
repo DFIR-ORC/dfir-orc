@@ -895,6 +895,7 @@ set(SRC_UTILITIES
     "OrcException.h"
     "Flags.cpp"
     "Flags.h"
+    "Utils/AtomicSharedPtr.h"
     "Utils/BigEndian.h"
     "Utils/BufferView.h"
     "Utils/BufferSpan.h"

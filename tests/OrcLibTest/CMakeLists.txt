@@ -52,6 +52,7 @@ set(SRC_DISK_FS_NTFS_USN
 source_group(Disk\\FS\\NTFS\\USN FILES ${SRC_DISK_FS_NTFS_USN})
 
 set(SRC_UTILITIES
+    "atomic_shared_ptr_test.cpp"
     "aws_sigv4_test.cpp"
     "rest_path_guard_test.cpp"
     "rest_logged_path_test.cpp"

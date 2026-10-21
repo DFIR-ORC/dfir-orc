@@ -23,7 +23,7 @@ public:
 
     inline HRESULT operator()()
     {
-        auto& logger = Orc::Log::DefaultLogger();
+        auto logger = Orc::Log::DefaultLogger();
         if (logger)
         {
             logger->Flush();

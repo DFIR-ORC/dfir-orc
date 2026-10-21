@@ -69,10 +69,12 @@ uint64_t Logger::criticalCount() const
 
 void Logger::Set(Facility id, SpdlogLogger::Ptr logger)
 {
+    // m_loggers is sized to kFacilityCount by the constructor and never resized; any other index is a caller error.
     const auto facilityNum = std::underlying_type_t<Facility>(id);
-    if (m_loggers.size() <= facilityNum)
+    assert(facilityNum < m_loggers.size());
+    if (facilityNum >= m_loggers.size())
     {
-        m_loggers.resize(facilityNum + 1);
+        return;
     }
 
     m_loggers[facilityNum] = std::move(logger);
