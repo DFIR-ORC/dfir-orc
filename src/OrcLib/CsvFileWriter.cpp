@@ -519,9 +519,13 @@ STDMETHODIMP Orc::TableOutput::CSV::Writer::WriteAttributes(DWORD dwFileAttribut
 
 HRESULT Orc::TableOutput::CSV::Writer::WriteFileTime(FILETIME fileTime)
 {
-    // Convert the Create time to System time.
-    SYSTEMTIME stUTC;
-    FileTimeToSystemTime(&fileTime, &stUTC);
+    // Convert the time to system time. A FILETIME outside the representable range (2^63 and above) does not
+    // convert: write an empty column rather than formatting an unset SYSTEMTIME.
+    SYSTEMTIME stUTC {};
+    if (!FileTimeToSystemTime(&fileTime, &stUTC))
+    {
+        return WriteNothing();
+    }
 
     if (auto hr = FormatColumn(
             fmt::arg(L"YYYY", stUTC.wYear),

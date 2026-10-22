@@ -394,9 +394,13 @@ HRESULT BoundColumn::WriteFileTime(FILETIME fileTime)
                 return hr;
             break;
         case ColumnType::UTF16Type: {
-            // Convert the Create time to System time.
-            SYSTEMTIME stUTC;
-            FileTimeToSystemTime(&fileTime, &stUTC);
+            // Convert the time to system time. A FILETIME outside the representable range (2^63 and above) does
+            // not convert: write an empty value rather than formatting an unset SYSTEMTIME.
+            SYSTEMTIME stUTC {};
+            if (!FileTimeToSystemTime(&fileTime, &stUTC))
+            {
+                return WriteString(std::wstring_view {L""});
+            }
 
             if (FAILED(
                     hr = PrintToBuffer(
@@ -412,9 +416,13 @@ HRESULT BoundColumn::WriteFileTime(FILETIME fileTime)
         }
         break;
         case ColumnType::UTF8Type: {
-            // Convert the Create time to System time.
-            SYSTEMTIME stUTC;
-            FileTimeToSystemTime(&fileTime, &stUTC);
+            // Convert the time to system time. A FILETIME outside the representable range (2^63 and above) does
+            // not convert: write an empty value rather than formatting an unset SYSTEMTIME.
+            SYSTEMTIME stUTC {};
+            if (!FileTimeToSystemTime(&fileTime, &stUTC))
+            {
+                return WriteString(std::string_view {""});
+            }
 
             if (FAILED(
                     hr = PrintToBuffer(
@@ -465,9 +473,13 @@ HRESULT BoundColumn::WriteFileTime(LONGLONG fileTime)
                 return hr;
             break;
         case ColumnType::UTF16Type: {
-            // Convert the Create time to System time.
-            SYSTEMTIME stUTC;
-            FileTimeToSystemTime(&ft, &stUTC);
+            // Convert the time to system time. A FILETIME outside the representable range (2^63 and above) does
+            // not convert: write an empty value rather than formatting an unset SYSTEMTIME.
+            SYSTEMTIME stUTC {};
+            if (!FileTimeToSystemTime(&ft, &stUTC))
+            {
+                return WriteString(std::wstring_view {L""});
+            }
 
             if (FAILED(
                     hr = PrintToBuffer(
@@ -483,9 +495,13 @@ HRESULT BoundColumn::WriteFileTime(LONGLONG fileTime)
         }
         break;
         case ColumnType::UTF8Type: {
-            // Convert the Create time to System time.
-            SYSTEMTIME stUTC;
-            FileTimeToSystemTime(&ft, &stUTC);
+            // Convert the time to system time. A FILETIME outside the representable range (2^63 and above) does
+            // not convert: write an empty value rather than formatting an unset SYSTEMTIME.
+            SYSTEMTIME stUTC {};
+            if (!FileTimeToSystemTime(&ft, &stUTC))
+            {
+                return WriteString(std::string_view {""});
+            }
 
             if (FAILED(
                     hr = PrintToBuffer(
