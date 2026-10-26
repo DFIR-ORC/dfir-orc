@@ -425,8 +425,11 @@ HRESULT MFTRecord::ParseAttribute(
             Log::Trace(L"Add $STANDARD_INFORMATION");
             if (m_pStandardInformation != NULL)
             {
-                Log::Error("Failed to parse $STANDARD_INFORMATION: more than one $StandardInformation attribute");
-                return E_FAIL;
+                // A record has one: keep the first rather than drop the record, so the file stays in the output
+                Log::Error(
+                    "Ignored a second $STANDARD_INFORMATION attribute, the first one is kept (frn: {:#x})",
+                    GetSafeMFTSegmentNumber());
+                return S_OK;  // pNewAttr stays null: the walk continues with the next attribute
             }
             if (pAttribute->FormCode != RESIDENT_FORM)
             {
