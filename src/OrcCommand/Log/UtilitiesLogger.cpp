@@ -68,7 +68,7 @@ CreateFacilities(SpdlogSink::Ptr consoleSink, SpdlogSink::Ptr fileSink)
         std::make_unique<spdlog::pattern_formatter>(
             std::string(Log::kDefaultLogPattern), spdlog::pattern_time_type::utc));
     file->EnableBacktrace(64);
-    console->SetBacktraceTrigger(Level::Error);
+    file->SetBacktraceTrigger(Level::Error);
 
     auto journal = UtilitiesLogger::CreateSpdlogLogger("journal");
     journal->SetFormatter(
