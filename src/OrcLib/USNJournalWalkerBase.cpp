@@ -18,6 +18,9 @@ using namespace Orc;
 
 namespace {
 
+// The most components an NTFS path of 32767 characters can hold: a deeper parent chain is a cycle
+constexpr size_t kMaxPathDepth = 32767 / 2;
+
 std::wstring_view ClampComponent(const WCHAR* fileName, WORD fileNameLength, DWORD maxComponentLength)
 {
     const size_t chars = fileNameLength / sizeof(WCHAR);
@@ -167,8 +170,16 @@ WCHAR* USNJournalWalkerBase::GetFullNameAndIfInLocation(USN_RECORD* pElt, DWORD*
         }
 
     dwlLastParentRefNumber = pElt->ParentFileReferenceNumber;
+    size_t depth = 0;
     while (pParentPair != m_USNMap.end())
     {
+        // A damaged or forged volume can chain parents in a loop: stop, the path gets the unknown parent placeholder
+        if (++depth > kMaxPathDepth)
+        {
+            Log::Debug(L"USN parent chain too deep, a cycle (frn: {:#x})", pElt->FileReferenceNumber);
+            break;
+        }
+
         {
             dwCount += sizeof(WCHAR);
             if (dwCount > m_cbFullNameBufferLen)

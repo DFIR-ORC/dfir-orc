@@ -33,6 +33,9 @@ using namespace Orc;
 
 namespace {
 
+// The most components an NTFS path of 32767 characters can hold: a deeper parent chain is a cycle
+constexpr size_t kMaxPathDepth = 32767 / 2;
+
 // Check if an unused record can be considered as "resident" which means that most of its data is stored in only one
 // record. An unused "resident" record should be still worth analysis.
 bool IsRecordInUseOrResident(const MFTRecord& record)
@@ -391,8 +394,18 @@ const WCHAR* MFTWalker::GetFullNameAndIfInLocation(
     auto pParentPair = m_DirectoryNames.find(NtfsFullSegmentNumber(&(pFileName->ParentDirectory)));
     auto pDirectParent = pParentPair;
 
+    size_t depth = 0;
     while (pParentPair != end(m_DirectoryNames))
     {
+        // A damaged or forged volume can chain parents in a loop: stop, the path gets the unknown parent placeholder
+        if (++depth > kMaxPathDepth)
+        {
+            Log::Debug(
+                L"Parent chain too deep, a cycle (name: '{}')",
+                std::wstring_view(pFileName->FileName, pFileName->FileNameLength));
+            break;
+        }
+
         PFILE_NAME pParentName = pParentPair->second.FileName();
 
         if (pParentName == NULL)
