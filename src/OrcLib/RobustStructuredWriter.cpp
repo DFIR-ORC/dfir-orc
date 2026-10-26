@@ -10,9 +10,23 @@
 #include "RobustStructuredWriter.h"
 
 #include "TableOutputWriter.h"
-#include "BinaryBuffer.h"
 #include "Unicode.h"
 #include "WideAnsi.h"
+
+namespace {
+
+// The array ends at its first NUL, if any, as a "%.*s" print of it would
+std::wstring_view CharArrayView(const WCHAR* szArray, DWORD dwCharCount)
+{
+    if (szArray == nullptr)
+    {
+        return {};
+    }
+
+    return std::wstring_view(szArray, wcsnlen(szArray, dwCharCount));
+}
+
+}  // namespace
 
 using namespace std;
 
@@ -230,18 +244,12 @@ HRESULT RobustStructuredWriter::WriteNamed(LPCWSTR szName, std::string_view str)
 HRESULT RobustStructuredWriter::Write(const WCHAR* szArray, DWORD dwCharCount)
 {
     HRESULT hr = E_FAIL;
-    CBinaryBuffer buffer;
-    buffer.SetCount(msl::utilities::SafeInt<DWORD>(dwCharCount) * sizeof(WCHAR));
-
-    if (FAILED(hr = StringCchPrintfW((LPWSTR)buffer.GetData(), dwCharCount, L"%.*s", dwCharCount, szArray)))
+    wstring strValue;
+    if (FAILED(hr = SanitizeString(xml_attr_value_table, CharArrayView(szArray, dwCharCount), strValue)))
     {
-        Log::Error("Failed to write WChar Array [{}]", SystemError(hr));
+        Log::Debug("Failed to sanitize WChar Array [{}]", SystemError(hr));
         return hr;
     }
-
-    wstring strValue;
-    if (FAILED(hr = SanitizeString(xml_attr_value_table, buffer.GetP<WCHAR>(), strValue)))
-        return hr;
 
     if (FAILED(hr = m_pWriter->Write(strValue.c_str())))
     {
@@ -258,18 +266,12 @@ HRESULT RobustStructuredWriter::WriteNamed(LPCWSTR szName, const WCHAR* szArray,
     if (FAILED(hr = ReplaceInvalidChars(xml_element_table, szName, strName)))
         return hr;
 
-    CBinaryBuffer buffer;
-    buffer.SetCount(msl::utilities::SafeInt<DWORD>(dwCharCount) * sizeof(WCHAR));
-
-    if (FAILED(hr = StringCchPrintfW((LPWSTR)buffer.GetData(), dwCharCount, L"%.*s", dwCharCount, szArray)))
+    wstring strValue;
+    if (FAILED(hr = SanitizeString(xml_attr_value_table, CharArrayView(szArray, dwCharCount), strValue)))
     {
-        Log::Error("Failed to write WChar Array [{}]", SystemError(hr));
+        Log::Debug("Failed to sanitize WChar Array [{}]", SystemError(hr));
         return hr;
     }
-
-    wstring strValue;
-    if (FAILED(hr = SanitizeString(xml_attr_value_table, buffer.GetP<WCHAR>(), strValue)))
-        return hr;
 
     if (FAILED(hr = m_pWriter->WriteNamed(strName.c_str(), strValue.c_str())))
     {
