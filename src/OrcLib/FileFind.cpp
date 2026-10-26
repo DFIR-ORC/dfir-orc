@@ -461,7 +461,7 @@ HRESULT FileFind::Match::Write(IStructuredOutput& pWriter, LPCWSTR szElement)
     {
         LARGE_INTEGER* pLI = (LARGE_INTEGER*)&FRN;
         pWriter.WriteNamed(L"frn", (ULONGLONG)pLI->QuadPart, true);
-        pWriter.WriteNamed(L"record_in_use", DeletedRecord ? "N" : "Y", true);
+        pWriter.WriteNamed(L"record_in_use", DeletedRecord ? L"N" : L"Y");
 
         pWriter.WriteNamed(L"volume_id", VolumeReader->VolumeSerialNumber(), true);
 
