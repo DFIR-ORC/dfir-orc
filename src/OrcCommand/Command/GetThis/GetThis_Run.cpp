@@ -887,7 +887,7 @@ std::unique_ptr<Main::SampleRef> Main::CreateSample(
     const auto lastFileName = ::GetLastFileName(match->MatchingNames);
     if (!lastFileName)
     {
-        Log::Error(L"Failed to retrieve sample file name for '{}'", sample->SampleName);
+        Log::Error(L"Failed to retrieve sample file name for '{}'", sample->SourcePath);
         return nullptr;
     }
 
@@ -1472,6 +1472,12 @@ void Main::OnMatchingSample(const std::shared_ptr<FileFind::Match>& aMatch, bool
         }
 
         auto sample = CreateSample(aMatch, i, sampleSpec, m_sampleNames);
+        if (sample == nullptr)
+        {
+            // CreateSample logged why
+            continue;
+        }
+
         UpdateSamplesLimits(sampleSpec, *sample);
 
         // TODO: memory optimization: check that sampleIds is reset when volume changes
