@@ -433,8 +433,10 @@ HRESULT MFTRecord::ParseAttribute(
             }
             if (pAttribute->FormCode != RESIDENT_FORM)
             {
-                Log::Error("Failed to parse $STANDARD_INFORMATION, attribute must be resident");
-                return E_FAIL;
+                // NTFS never writes it non resident ($AttrDef): skip it rather than drop the record and its names
+                Log::Error(
+                    "Ignored a non resident $STANDARD_INFORMATION attribute (frn: {:#x})", GetSafeMFTSegmentNumber());
+                return S_OK;  // pNewAttr stays null: the walk continues with the next attribute
             }
             const BufferView value = GetResidentValue(pAttribute);
             if (value.size() < kLegacyStandardInformationSize)
@@ -528,8 +530,9 @@ HRESULT MFTRecord::ParseAttribute(
         case $FILE_NAME: {
             if (pAttribute->FormCode != RESIDENT_FORM)
             {
-                Log::Error("Failed to parse $FILE_NAME, attribute must be resident");
-                return E_FAIL;
+                // NTFS never writes it non resident ($AttrDef): skip it rather than drop the record and its other names
+                Log::Error("Ignored a non resident $FILE_NAME attribute (frn: {:#x})", GetSafeMFTSegmentNumber());
+                return S_OK;  // pNewAttr stays null: the walk continues with the next attribute
             }
             const BufferView value = GetResidentValue(pAttribute);
             if (value.size() < FIELD_OFFSET(FILE_NAME, FileName))
