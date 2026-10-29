@@ -493,9 +493,8 @@ HRESULT USNRecordFileInfo::WriteLastModificationDate(ITableOutput& output)
 
 HRESULT USNRecordFileInfo::WriteRecordInUse(ITableOutput& output)
 {
-    DBG_UNREFERENCED_PARAMETER(output);
-
-    return E_NOTIMPL;
+    // A USN record does not tell whether its MFT record is still in use
+    return output.WriteNothing();
 }
 
 HRESULT USNRecordFileInfo::WriteLastAccessDate(ITableOutput& output)
