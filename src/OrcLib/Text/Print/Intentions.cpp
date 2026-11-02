@@ -6,8 +6,6 @@
 // Author(s): fabienfl (ANSSI)
 //
 
-#pragma once
-
 #include "Intentions.h"
 
 namespace Orc {

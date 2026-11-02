@@ -387,8 +387,8 @@ HRESULT PEInfo::OpenPEInformation()
     }
 
     // IDEA: could look firstly for lang #0 (neutral) or lang #1033 (en-US) instead of blindly taking the first
-    auto versionInfoChunk =
-        parser.GetResourceDataChunk(reinterpret_cast<WORD>(RT_VERSION), static_cast<WORD>(VS_VERSION_INFO));
+    auto versionInfoChunk = parser.GetResourceDataChunk(
+        static_cast<WORD>(reinterpret_cast<ULONG_PTR>(RT_VERSION)), static_cast<WORD>(VS_VERSION_INFO));
     if (versionInfoChunk)
     {
         m_FileInfo.GetDetails()->SetVersionInfoChunk(*versionInfoChunk);

@@ -6,8 +6,6 @@
 // Author(s): fabienfl (ANSSI)
 //
 
-#pragma once
-
 #include "LocationSet.h"
 
 #include <algorithm>

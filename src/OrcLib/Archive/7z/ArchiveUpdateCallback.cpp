@@ -123,7 +123,11 @@ std::unique_ptr<Item> ArchiveUpdateCallback::TakeItem(UInt32 index)
 }
 
 STDMETHODIMP
-ArchiveUpdateCallback::GetUpdateItemInfo(UInt32 index, Int32* pNewData, Int32* pNewProperties, UInt32* pIndexInArchive)
+ArchiveUpdateCallback::GetUpdateItemInfo(
+    UInt32 index,
+    Int32* pNewData,
+    Int32* pNewProperties,
+    UInt32* pIndexInArchive) throw()
 {
     if (IsNewItem(index))
     {
@@ -163,7 +167,7 @@ ArchiveUpdateCallback::GetUpdateItemInfo(UInt32 index, Int32* pNewData, Int32* p
     return S_OK;
 }
 
-STDMETHODIMP ArchiveUpdateCallback::GetProperty(UInt32 index, PROPID propID, PROPVARIANT* value)
+STDMETHODIMP ArchiveUpdateCallback::GetProperty(UInt32 index, PROPID propID, PROPVARIANT* value) throw()
 {
     const auto item = GetItem(index);
     if (item == nullptr)
@@ -213,7 +217,7 @@ STDMETHODIMP ArchiveUpdateCallback::GetProperty(UInt32 index, PROPID propID, PRO
     return S_OK;
 }
 
-STDMETHODIMP ArchiveUpdateCallback::GetStream(UInt32 index, ISequentialInStream** pInStream)
+STDMETHODIMP ArchiveUpdateCallback::GetStream(UInt32 index, ISequentialInStream** pInStream) throw()
 {
     if (pInStream == nullptr)
     {
@@ -246,7 +250,7 @@ STDMETHODIMP ArchiveUpdateCallback::GetStream(UInt32 index, ISequentialInStream*
     return S_OK;
 }
 
-STDMETHODIMP ArchiveUpdateCallback::SetOperationResult(Int32 operationResult)
+STDMETHODIMP ArchiveUpdateCallback::SetOperationResult(Int32 operationResult) throw()
 {
     //
     // NOTE: It seems there is no way to find the item matching the operationResult call... This could be known by
@@ -267,7 +271,7 @@ STDMETHODIMP ArchiveUpdateCallback::SetOperationResult(Int32 operationResult)
     return S_OK;
 }
 
-STDMETHODIMP ArchiveUpdateCallback::CryptoGetTextPassword2(Int32* pPasswordIsDefined, BSTR* pPassword)
+STDMETHODIMP ArchiveUpdateCallback::CryptoGetTextPassword2(Int32* pPasswordIsDefined, BSTR* pPassword) throw()
 {
     //
     // The allocation made by 'SysAllocString' will be free by the 7zip library (it will be wrapped into a CMyComBSTR).

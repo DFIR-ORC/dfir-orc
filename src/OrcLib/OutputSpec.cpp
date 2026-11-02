@@ -1327,7 +1327,7 @@ void OutputSpec::Upload::NormalizeRootPath(const std::wstring& root)
 }
 
 OutputSpec::UploadAuthScheme
-Orc::DefaultUploadAuthScheme(OutputSpec::UploadMethod method, bool hasUser, bool hasPassword)
+DefaultUploadAuthScheme(OutputSpec::UploadMethod method, bool hasUser, bool hasPassword)
 {
     // REST: the scheme is never guessed, Validate() refuses credentials left with this default
     if (method == OutputSpec::UploadMethod::REST)
@@ -1343,13 +1343,13 @@ Orc::DefaultUploadAuthScheme(OutputSpec::UploadMethod method, bool hasUser, bool
     return OutputSpec::UploadAuthScheme::Negotiate;
 }
 
-bool Orc::IsBitsSmbAsyncWithoutCredentials(const OutputSpec::Upload& upload)
+bool IsBitsSmbAsyncWithoutCredentials(const OutputSpec::Upload& upload)
 {
     return upload.Method == OutputSpec::UploadMethod::BITS && upload.bitsMode == OutputSpec::BITSMode::SMB
         && upload.Mode == OutputSpec::UploadMode::Asynchronous && upload.UserName.empty() && upload.Password.empty();
 }
 
-bool Orc::ApplyBitsSmbSyncMode(OutputSpec::Upload& upload)
+bool ApplyBitsSmbSyncMode(OutputSpec::Upload& upload)
 {
     if (!IsBitsSmbAsyncWithoutCredentials(upload))
     {
@@ -1361,12 +1361,12 @@ bool Orc::ApplyBitsSmbSyncMode(OutputSpec::Upload& upload)
     return true;
 }
 
-bool Orc::IsFileCopyAsync(const OutputSpec::Upload& upload)
+bool IsFileCopyAsync(const OutputSpec::Upload& upload)
 {
     return upload.Method == OutputSpec::UploadMethod::FileCopy && upload.Mode == OutputSpec::UploadMode::Asynchronous;
 }
 
-bool Orc::ApplyFileCopySyncMode(OutputSpec::Upload& upload)
+bool ApplyFileCopySyncMode(OutputSpec::Upload& upload)
 {
     if (!IsFileCopyAsync(upload))
     {
@@ -1378,7 +1378,7 @@ bool Orc::ApplyFileCopySyncMode(OutputSpec::Upload& upload)
     return true;
 }
 
-std::vector<std::wstring> Orc::SplitFilterPatterns(const std::wstring& value)
+std::vector<std::wstring> SplitFilterPatterns(const std::wstring& value)
 {
     std::vector<std::wstring> raw;
     boost::split(raw, value, boost::is_any_of(L",;"));
@@ -1682,7 +1682,7 @@ void OutputSpec::Upload::ParseProxyAndSecurity(const ConfigItem& item)
     }
 }
 
-ProxySettings Orc::ClassifyProxy(const OutputSpec::Upload& upload)
+ProxySettings ClassifyProxy(const OutputSpec::Upload& upload)
 {
     ProxySettings s;
     s.bypass = upload.rest.ProxyBypass;
@@ -1760,7 +1760,7 @@ ProxySettings Orc::ClassifyProxy(const OutputSpec::Upload& upload)
 // percent sign, not a reference to a variable with an empty name. Checking names cannot replace the shape test
 // either: a Windows variable name may start with a digit. Known miss: a hexadecimal name immediately followed
 // by two more hexadecimal digits ("%ADD%20") is taken for URI text.
-bool Orc::HasUnexpandedEnvReference(const std::wstring& value)
+bool HasUnexpandedEnvReference(const std::wstring& value)
 {
     size_t open = value.find(L'%');
     while (open != std::wstring::npos)
@@ -1783,7 +1783,7 @@ bool Orc::HasUnexpandedEnvReference(const std::wstring& value)
 }
 
 // PEM and base64 contain neither ',' nor ';', so they safely separate several certificates (key rotation).
-std::vector<std::wstring> Orc::SplitServerCertPins(const std::wstring& value)
+std::vector<std::wstring> SplitServerCertPins(const std::wstring& value)
 {
     std::vector<std::wstring> certs;
     boost::split(certs, value, boost::is_any_of(L",;"));
@@ -1805,7 +1805,7 @@ std::vector<std::wstring> Orc::SplitServerCertPins(const std::wstring& value)
 // WINHTTP_OPTION_SECURE_PROTOCOLS unset on every OTHER OS - back to the system policy, which may still
 // negotiate TLS 1.0/1.1 - with nothing in the log to say so. The baseline already in 'rest' is kept there, and
 // the exceptions the operator did write are applied. A value that parses to nothing changes nothing.
-void Orc::ApplyHttpsSecurity(const std::wstring& rawValue, OutputSpec::Upload::RestConfig& rest)
+void ApplyHttpsSecurity(const std::wstring& rawValue, OutputSpec::Upload::RestConfig& rest)
 {
     std::wstring value = rawValue;
     boost::trim(value);
@@ -1841,7 +1841,7 @@ void Orc::ApplyHttpsSecurity(const std::wstring& rawValue, OutputSpec::Upload::R
 
 // Map the config TLS version bits (OutputSpec::Upload::kTls*) onto the HTTP-layer bits. Done explicitly, bit by
 // bit, so the two layouts can diverge without silently misencoding the requested versions.
-uint8_t Orc::ToHttpTlsVersions(uint8_t versions)
+uint8_t ToHttpTlsVersions(uint8_t versions)
 {
     uint8_t out = 0;
     if (versions & OutputSpec::Upload::kTls1_0)
@@ -1874,7 +1874,7 @@ constexpr DWORD kFirstTls13ClientBuild = 20348;
 
 // A build that has TLS 1.3 gets TLS 1.3 alone, even with 'insecure': a fallback to TLS 1.2 there would quietly keep
 // TLS 1.2 in use on modern hosts long after it is deprecated. Older builds have TLS 1.2 as their highest version.
-uint8_t Orc::OsMaxTlsCandidates(std::optional<DWORD> osBuild, bool insecure)
+uint8_t OsMaxTlsCandidates(std::optional<DWORD> osBuild, bool insecure)
 {
     if (!osBuild.has_value())
     {
@@ -1894,7 +1894,7 @@ uint8_t Orc::OsMaxTlsCandidates(std::optional<DWORD> osBuild, bool insecure)
     return OutputSpec::Upload::kTls1_2;
 }
 
-HttpClientConfig Orc::BuildHttpClientConfig(const OutputSpec::Upload& upload)
+HttpClientConfig BuildHttpClientConfig(const OutputSpec::Upload& upload)
 {
     HttpClientConfig cfg;
     cfg.serverName = upload.ServerName;
@@ -2897,7 +2897,7 @@ OutputSpec::Disposition OutputSpec::ToDisposition(Orc::FileDisposition dispositi
         case FileDisposition::Truncate:
             return OutputSpec::Disposition::Truncate;
         default:
-            assert(nullptr);
+            assert(false);
             return OutputSpec::Disposition::Append;
     }
 }
@@ -2911,7 +2911,7 @@ OutputSpec::Encoding OutputSpec::ToEncoding(Text::Encoding encoding)
         case Text::Encoding::Utf16:
             return OutputSpec::Encoding::UTF16;
         default:
-            assert(nullptr);
+            assert(false);
             return OutputSpec::Encoding::kUnknown;
     }
 }
@@ -2927,7 +2927,7 @@ Orc::FileDisposition ToFileDisposition(OutputSpec::Disposition disposition)
         case OutputSpec::Disposition::Truncate:
             return FileDisposition::Truncate;
         default: {
-            assert(nullptr);
+            assert(false);
             return FileDisposition::Unknown;
         }
     }
@@ -2942,7 +2942,7 @@ Text::Encoding ToEncoding(OutputSpec::Encoding encoding)
         case OutputSpec::Encoding::UTF16:
             return Text::Encoding::Utf16;
         default: {
-            assert(nullptr);
+            assert(false);
             return Text::Encoding::Unknown;
         }
     }

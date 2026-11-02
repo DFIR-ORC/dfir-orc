@@ -165,7 +165,7 @@ size_t ReadChunk(ByteStream& stream, BasicBufferSpan<CharT> output, std::error_c
 template <typename ContainerT>
 size_t Read(ByteStream& stream, ContainerT& output, std::error_code& ec)
 {
-    BufferSpan span(reinterpret_cast<uint8_t*>(output.data()), output.size() * sizeof(ContainerT::value_type));
+    BufferSpan span(reinterpret_cast<uint8_t*>(output.data()), output.size() * sizeof(typename ContainerT::value_type));
 
     ULONGLONG processed = 0;
     HRESULT hr = stream.Read(span.data(), span.size(), &processed);
@@ -175,7 +175,7 @@ size_t Read(ByteStream& stream, ContainerT& output, std::error_code& ec)
         return 0;
     }
     assert(processed <= std::numeric_limits<size_t>::max() && "Stream read more bytes than the container can hold");
-    output.resize(static_cast<size_t>(processed) / sizeof(ContainerT::value_type));
+    output.resize(static_cast<size_t>(processed) / sizeof(typename ContainerT::value_type));
     return static_cast<size_t>(processed);
 }
 
@@ -187,7 +187,7 @@ size_t Read(ByteStream& stream, ContainerT& output, std::error_code& ec)
 template <typename ContainerT>
 size_t ReadChunk(ByteStream& stream, ContainerT& output, std::error_code& ec)
 {
-    BufferSpan span(reinterpret_cast<uint8_t*>(output.data()), output.size() * sizeof(ContainerT::value_type));
+    BufferSpan span(reinterpret_cast<uint8_t*>(output.data()), output.size() * sizeof(typename ContainerT::value_type));
     return ReadChunk(stream, span, ec);
 }
 
@@ -283,7 +283,7 @@ size_t ReadChunkAt(ByteStream& stream, uint64_t offset, size_t count, ContainerT
         return 0;
     }
 
-    BufferSpan span(reinterpret_cast<uint8_t*>(output.data()), output.size() * sizeof(ContainerT::value_type));
+    BufferSpan span(reinterpret_cast<uint8_t*>(output.data()), output.size() * sizeof(typename ContainerT::value_type));
     return ReadChunk(stream, span, ec);
 }
 

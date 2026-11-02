@@ -14,17 +14,17 @@
 
 using namespace Orc::Archive;
 
-STDMETHODIMP ArchiveOpenCallback::SetTotal(const UInt64*, const UInt64*)
+STDMETHODIMP ArchiveOpenCallback::SetTotal(const UInt64*, const UInt64*) throw()
 {
     return S_OK;
 }
 
-STDMETHODIMP ArchiveOpenCallback::SetCompleted(const UInt64*, const UInt64*)
+STDMETHODIMP ArchiveOpenCallback::SetCompleted(const UInt64*, const UInt64*) throw()
 {
     return S_OK;
 }
 
-STDMETHODIMP ArchiveOpenCallback::CryptoGetTextPassword(BSTR*)
+STDMETHODIMP ArchiveOpenCallback::CryptoGetTextPassword(BSTR*) throw()
 {
     return E_NOTIMPL;
 }

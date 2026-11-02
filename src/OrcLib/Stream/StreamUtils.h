@@ -155,7 +155,8 @@ size_t ReadChunk(InputStreamT& stream, gsl::span<CharT> output, std::error_code&
 template <typename InputStreamT, typename ContainerT>
 size_t Read(InputStreamT& stream, ContainerT& output, std::error_code& ec)
 {
-    gsl::span<uint8_t> span(reinterpret_cast<uint8_t*>(output.data()), output.size() * sizeof(ContainerT::value_type));
+    gsl::span<uint8_t> span(
+        reinterpret_cast<uint8_t*>(output.data()), output.size() * sizeof(typename ContainerT::value_type));
 
     size_t processed = stream.Read(span, ec);
     if (ec)
@@ -163,7 +164,7 @@ size_t Read(InputStreamT& stream, ContainerT& output, std::error_code& ec)
         return processed;
     }
 
-    output.resize(processed / sizeof(ContainerT::value_type));
+    output.resize(processed / sizeof(typename ContainerT::value_type));
     return processed;
 }
 
@@ -175,7 +176,8 @@ size_t Read(InputStreamT& stream, ContainerT& output, std::error_code& ec)
 template <typename InputStreamT, typename ContainerT>
 size_t ReadChunk(InputStreamT& stream, ContainerT& output, std::error_code& ec)
 {
-    gsl::span<uint8_t> span(reinterpret_cast<uint8_t*>(output.data()), output.size() * sizeof(ContainerT::value_type));
+    gsl::span<uint8_t> span(
+        reinterpret_cast<uint8_t*>(output.data()), output.size() * sizeof(typename ContainerT::value_type));
     return ReadChunk(stream, span, ec);
 }
 
@@ -240,7 +242,7 @@ size_t ReadChunkAt(InputStreamT& stream, uint64_t offset, ContainerT& output, st
         }
 
         gsl::span<uint8_t> span(
-            reinterpret_cast<uint8_t*>(output.data()), output.size() * sizeof(ContainerT::value_type));
+            reinterpret_cast<uint8_t*>(output.data()), output.size() * sizeof(typename ContainerT::value_type));
         return ReadChunk(stream, span, ec);
     }
 }

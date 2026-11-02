@@ -49,7 +49,7 @@ STDMETHODIMP InStreamAdapter::Read(void* data, UInt32 size, UInt32* processedSiz
     return hr;
 }
 
-STDMETHODIMP InStreamAdapter::Seek(Int64 offset, UInt32 seekOrigin, UInt64* newPosition)
+STDMETHODIMP InStreamAdapter::Seek(Int64 offset, UInt32 seekOrigin, UInt64* newPosition) throw()
 {
     LARGE_INTEGER move;
     ULARGE_INTEGER newPos;
@@ -65,7 +65,7 @@ STDMETHODIMP InStreamAdapter::Seek(Int64 offset, UInt32 seekOrigin, UInt64* newP
     return hr;
 }
 
-STDMETHODIMP InStreamAdapter::GetSize(UInt64* size)
+STDMETHODIMP InStreamAdapter::GetSize(UInt64* size) throw()
 {
     if (size == nullptr)
     {

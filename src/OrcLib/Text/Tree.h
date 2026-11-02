@@ -50,6 +50,13 @@ constexpr std::array kIndentLevelsW = {
 template <typename T>
 const std::basic_string_view<T>& GetIndent(uint16_t level);
 
+// Declared before any use so BasicTree's instantiations bind to them, not to the primary template.
+template <>
+const std::basic_string_view<char>& GetIndent(uint16_t level);
+
+template <>
+const std::basic_string_view<wchar_t>& GetIndent(uint16_t level);
+
 template <typename T>
 class BasicTree;
 
