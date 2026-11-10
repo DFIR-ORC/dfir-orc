@@ -12,6 +12,7 @@
 #include <string>
 #include <functional>
 #include <algorithm>
+#include <unordered_set>
 
 #include "ByteStream.h"
 
@@ -302,17 +303,25 @@ private:
 
     HRESULT
     ParseValues(RegistryKey* const pRegistryKey, std::function<void(const RegistryValue* const)> RegistryValueCallback);
-    HRESULT ParseNks(RegistryKey* const ParentKey, std::vector<RegistryKey*>& CurrentKeySet);
+    // 'visitedCells' holds the subkey lists and keys already reached during one walk: each is parsed once,
+    // so a cyclic or shared cell in a crafted hive can neither loop forever nor multiply the work
+    HRESULT ParseNks(
+        RegistryKey* const ParentKey,
+        std::vector<RegistryKey*>& CurrentKeySet,
+        std::unordered_set<const void*>& visitedCells);
     HRESULT ParseLfLh(
         LF_LH_Header* const plfLhHeader,
         std::vector<RegistryKey*>& CurrentKeySet,
         RegistryKey* const ParentKey,
-        DWORD* pSubKeyCount);
+        DWORD* pSubKeyCount,
+        std::unordered_set<const void*>& visitedCells);
     HRESULT ParseLiRi(
         LI_RI_Header* const plfLhHeader,
         std::vector<RegistryKey*>& CurrentKeySet,
         RegistryKey* const ParentKey,
-        DWORD* pSubKeyCount);
+        DWORD* pSubKeyCount,
+        std::unordered_set<const void*>& visitedCells,
+        DWORD depth);
 
     HRESULT ParseHiveHeader();
     HRESULT ParseHBinHeader();

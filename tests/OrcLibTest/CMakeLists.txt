@@ -61,6 +61,7 @@ set(SRC_UTILITIES
     "parameter_check.cpp"
     "profile_list.cpp"
     "registry.cpp"
+    "registry_walker_test.cpp"
     "temporary.cpp"
     "upload_validate_test.cpp"
     "upload_destinations_test.cpp"
