@@ -64,6 +64,7 @@ set(SRC_UTILITIES
     "registry_walker_test.cpp"
     "temporary.cpp"
     "upload_validate_test.cpp"
+    "bits_auth_scheme_test.cpp"
     "upload_destinations_test.cpp"
     "webdav_upload_test.cpp"
     "http_client_test.cpp"

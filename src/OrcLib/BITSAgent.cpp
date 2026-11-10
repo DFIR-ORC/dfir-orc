@@ -228,6 +228,7 @@ BITSAgent::UploadFile(
                     creds.Scheme = BG_AUTH_SCHEME::BG_AUTH_SCHEME_NTLM;
                     break;
                 case OutputSpec::UploadAuthScheme::Kerberos:
+                    // BG_AUTH_SCHEME has no Kerberos value: Negotiate, which may fall back to NTLM
                     creds.Scheme = BG_AUTH_SCHEME::BG_AUTH_SCHEME_NEGOTIATE;
                     break;
                 case OutputSpec::UploadAuthScheme::Negotiate:
@@ -503,6 +504,48 @@ HRESULT BITSAgent::UnInitialize()
 
 #pragma comment(lib, "winhttp.lib")
 
+Result<DWORD>
+Orc::SelectHttpAuthScheme(OutputSpec::UploadAuthScheme configured, bool hasCredentials, DWORD offeredSchemes)
+{
+    if (configured == OutputSpec::UploadAuthScheme::Anonymous || !hasCredentials)
+    {
+        Log::Debug("Server requires authentication but none is configured (offered schemes: {:#x})", offeredSchemes);
+        return std::errc::permission_denied;
+    }
+
+    // Kerberos is answered as Negotiate, as for the BITS job (see UploadFile): a Windows limitation, see the
+    // declaration. 'Kerberos' does not keep a server offering Negotiate from receiving an NTLM response.
+    DWORD scheme = 0;
+    switch (configured)
+    {
+        case OutputSpec::UploadAuthScheme::Basic:
+            scheme = WINHTTP_AUTH_SCHEME_BASIC;
+            break;
+        case OutputSpec::UploadAuthScheme::NTLM:
+            scheme = WINHTTP_AUTH_SCHEME_NTLM;
+            break;
+        case OutputSpec::UploadAuthScheme::Kerberos:
+        case OutputSpec::UploadAuthScheme::Negotiate:
+            scheme = WINHTTP_AUTH_SCHEME_NEGOTIATE;
+            break;
+        default:
+            Log::Debug(
+                "Configured authentication scheme {} cannot answer a WinHTTP challenge", static_cast<int>(configured));
+            return std::errc::not_supported;
+    }
+
+    if ((offeredSchemes & scheme) == 0)
+    {
+        Log::Debug(
+            "Server does not offer the configured authentication scheme (configured: {:#x}, offered: {:#x})",
+            scheme,
+            offeredSchemes);
+        return std::errc::permission_denied;
+    }
+
+    return scheme;
+}
+
 HRESULT BITSAgent::CheckFileUploadOverHttp(const std::wstring& strRemoteName, std::optional<uint64_t>& fileSize)
 {
     HRESULT hr = E_FAIL;
@@ -594,27 +637,27 @@ HRESULT BITSAgent::CheckFileUploadOverHttp(const std::wstring& strRemoteName, st
         if (!WinHttpQueryAuthSchemes(hRequest, &dwSupportedSchemes, &dwFirstScheme, &dwTarget))
         {
             hr = HRESULT_FROM_WIN32(GetLastError());
-            Log::Debug(L"Failed to query status code {}/{} [{}]", m_config.ServerName, strRemotePath, SystemError(hr));
-            return hr;
-        }
-
-        DWORD dwSelectedScheme = 0L;
-        if (dwSupportedSchemes & WINHTTP_AUTH_SCHEME_NEGOTIATE)
-            dwSelectedScheme = WINHTTP_AUTH_SCHEME_NEGOTIATE;
-        else if (dwSupportedSchemes & WINHTTP_AUTH_SCHEME_NTLM)
-            dwSelectedScheme = WINHTTP_AUTH_SCHEME_NTLM;
-        else
-        {
             Log::Debug(
-                L"No supported authentication scheme available {}/{} [{}]",
+                L"Failed to query authentication schemes of {}/{} [{}]",
                 m_config.ServerName,
                 strRemotePath,
                 SystemError(hr));
-            return E_FAIL;
+            return hr;
+        }
+
+        auto selectedScheme = SelectHttpAuthScheme(m_config.AuthScheme, !m_config.UserName.empty(), dwSupportedSchemes);
+        if (selectedScheme.has_error())
+        {
+            Log::Debug(
+                L"No authentication scheme to answer {}/{} with [{}]",
+                m_config.ServerName,
+                strRemotePath,
+                selectedScheme.error());
+            return ToHRESULT(selectedScheme.error());
         }
 
         if (!WinHttpSetCredentials(
-                hRequest, dwTarget, dwSelectedScheme, m_config.UserName.c_str(), m_config.Password.c_str(), NULL))
+                hRequest, dwTarget, selectedScheme.value(), m_config.UserName.c_str(), m_config.Password.c_str(), NULL))
         {
             hr = HRESULT_FROM_WIN32(GetLastError());
             Log::Debug(

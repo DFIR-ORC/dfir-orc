@@ -9,6 +9,7 @@
 #include "UploadAgent.h"
 
 #include "Utils/Guard/Com.h"
+#include "Utils/Result.h"
 
 #include <bits.h>
 
@@ -70,6 +71,17 @@ public:
 
     ~BITSAgent();
 };
+
+// The WINHTTP_AUTH_SCHEME_* to answer a 401 with: only the configured scheme, only when credentials are
+// configured and the server offers it. Picking from the server's offer let a rogue server choose the
+// exchange, NTLM included, whatever was configured.
+//
+// Not a Kerberos-only guarantee, a Windows limitation: the schemes of WinHTTP (WINHTTP_AUTH_SCHEME_*) and of
+// BITS (BG_AUTH_SCHEME) are Basic, Digest, NTLM, Negotiate and Passport, so Kerberos is only reachable through
+// Negotiate. There Windows picks the protocol itself, Kerberos when it obtains a ticket for the server and
+// NTLM otherwise, and neither API lets the caller forbid NTLM. A server offering Negotiate without a service
+// principal name known to the domain, as a rogue one, therefore still receives an NTLM response.
+Result<DWORD> SelectHttpAuthScheme(OutputSpec::UploadAuthScheme configured, bool hasCredentials, DWORD offeredSchemes);
 
 }  // namespace Orc
 
