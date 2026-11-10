@@ -140,6 +140,32 @@ public:
         Assert::IsFalse((*parentCmdLine).empty());
     }
 
+    // The name lands in archive names and upload paths: it must stay one file name component
+    TEST_METHOD(OrcComputerNameIsAFileNameComponent)
+    {
+        std::wstring original;
+        Assert::IsTrue(SUCCEEDED(SystemDetails::GetOrcComputerName(original)));
+        std::wstring computerName;
+        Assert::IsTrue(SUCCEEDED(SystemDetails::GetComputerName_(computerName)));
 
+        auto check = [](const std::wstring& input, const std::wstring& expected) {
+            Assert::IsTrue(SUCCEEDED(SystemDetails::SetOrcComputerName(input)));
+            std::wstring name;
+            Assert::IsTrue(SUCCEEDED(SystemDetails::GetOrcComputerName(name)));
+            Assert::AreEqual(expected, name);
+
+            WCHAR inherited[MAX_PATH] = {};
+            Assert::IsTrue(GetEnvironmentVariableW(L"DFIR-OrcComputer", inherited, MAX_PATH) > 0);
+            Assert::AreEqual(expected, std::wstring(inherited));
+        };
+
+        check(LR"(..\..\admin_share\evil)", L".._.._admin_share_evil");
+        check(L"a/b:c*d?e\"f<g>h|i", L"a_b_c_d_e_f_g_h_i");
+        check(L"my host", L"my_host");
+        check(L"..", computerName);
+        check(L"WORKSTATION-01", L"WORKSTATION-01");
+
+        SystemDetails::SetOrcComputerName(original);
+    }
 };
 }  // namespace Orc::Test
