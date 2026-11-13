@@ -342,7 +342,7 @@ HRESULT FileFind::Match::Write(ITableOutput& output)
     {
         for (auto name_it = begin(MatchingNames); name_it != end(MatchingNames); ++name_it)
         {
-            SystemDetails::WriteComputerName(output);
+            SystemDetails::WriteOrcComputerName(output);
 
             output.WriteInteger(VolumeReader->VolumeSerialNumber());
 
@@ -407,7 +407,7 @@ HRESULT FileFind::Match::Write(ITableOutput& output)
         {
             for (auto name_it = begin(MatchingNames); name_it != end(MatchingNames); ++name_it)
             {
-                SystemDetails::WriteComputerName(output);
+                SystemDetails::WriteOrcComputerName(output);
                 output.WriteInteger(VolumeReader->VolumeSerialNumber());
 
                 output.WriteString(name_it->FullPathName.c_str());
