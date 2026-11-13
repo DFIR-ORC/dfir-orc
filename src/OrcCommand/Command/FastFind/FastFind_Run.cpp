@@ -296,10 +296,13 @@ HRESULT Main::RunFileSystem()
     m_console.PrintNewLine();
     ::PrintStatistics(m_console.OutputTree(), config.FileSystem.Files.AllSearchTerms());
 
-    auto rv = ::WriteStatistics(config.FileSystem.Files.AllSearchTerms(), config.outStatistics.Path);
-    if (rv.has_error())
+    if (!config.outStatistics.Path.empty())
     {
-        Log::Error(L"Failed to write statistics file [{}]", rv);
+        auto rv = ::WriteStatistics(config.FileSystem.Files.AllSearchTerms(), config.outStatistics.Path);
+        if (rv.has_error())
+        {
+            Log::Error(L"Failed to write statistics file [{}]", rv);
+        }
     }
 
     return S_OK;

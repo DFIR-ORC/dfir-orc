@@ -8,6 +8,7 @@
 
 #include "stdafx.h"
 
+#include <optional>
 #include <string>
 
 #include <boost/algorithm/string.hpp>
@@ -39,19 +40,42 @@ using namespace Orc::Command::FastFind;
 
 namespace {
 
-void InitializeStatisticsOutput(Orc::Command::FastFind::Main::Configuration& config)
+// The directory of the first output given, structured then tables. None when no output is given: the current
+// directory may be the evidence volume, statistics.json is not written there unasked.
+std::optional<std::filesystem::path> FindStatisticsDirectory(std::initializer_list<const OutputSpec*> outputs)
 {
-    std::filesystem::path outputDirectory;
-    if (config.outStructured.IsFile())
+    for (const OutputSpec* output : outputs)
     {
-        outputDirectory = std::filesystem::path(config.outStructured.Path).parent_path();
-    }
-    else
-    {
-        outputDirectory = std::filesystem::path(config.outStructured.Path);
+        if (output->Type == OutputSpec::Kind::None || output->Path.empty())
+        {
+            continue;
+        }
+
+        if (output->IsDirectory())
+        {
+            return std::filesystem::path(output->Path);
+        }
+
+        if (output->IsFile())
+        {
+            return std::filesystem::path(output->Path).parent_path();
+        }
     }
 
-    config.outStatistics.Path = (outputDirectory / L"statistics.json").c_str();
+    return std::nullopt;
+}
+
+void InitializeStatisticsOutput(Orc::Command::FastFind::Main::Configuration& config)
+{
+    const auto outputDirectory =
+        FindStatisticsDirectory({&config.outStructured, &config.outFileSystem, &config.outRegsitry, &config.outObject});
+    if (!outputDirectory)
+    {
+        Log::Debug(L"No output is given: statistics.json is not written");
+        return;
+    }
+
+    config.outStatistics.Path = (*outputDirectory / L"statistics.json").c_str();
     config.outStatistics.Type = OutputSpec::Kind::File;
     config.outStatistics.OutputEncoding = OutputSpec::Encoding::UTF8;
 }
