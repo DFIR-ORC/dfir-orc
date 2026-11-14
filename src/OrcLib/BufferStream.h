@@ -127,7 +127,6 @@ inline STDMETHODIMP
 BufferStream<_DeclElts>::Write_(const PVOID pBuffer, ULONGLONG cbBytesToWrite, PULONGLONG pcbBytesWritten)
 {
     using namespace msl::utilities;
-    HRESULT hr = E_FAIL;
 
     if (pcbBytesWritten)
         *pcbBytesWritten = 0LLU;
@@ -181,7 +180,6 @@ template <size_t _DeclElts>
 inline STDMETHODIMP
 BufferStream<_DeclElts>::SetFilePointer(LONGLONG DistanceToMove, DWORD dwMoveMethod, PULONG64 pCurrPointer)
 {
-    HRESULT hr = E_FAIL;
     DWORD dwNewFilePointer = 0;
 
     if (DistanceToMove > MAXDWORD)
