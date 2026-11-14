@@ -325,6 +325,84 @@ void WarnOnPlaintextUpload(
     }
 }
 
+// Whether an <upload> reaches a Windows share: FileCopy, or BITS with a 'file://' server
+bool IsSmbUpload(const OutputSpec::Upload& upload)
+{
+    if (upload.Method == OutputSpec::UploadMethod::FileCopy)
+    {
+        return true;
+    }
+
+    return upload.Method == OutputSpec::UploadMethod::BITS && upload.bitsMode == OutputSpec::BITSMode::SMB;
+}
+
+// Warns, for each <upload> to a Windows share, about what a fake or intercepted server can obtain from it.
+//
+// Windows signs in to a share with Negotiate, which falls back to NTLM when no Kerberos ticket can be had: a server
+// named by its IP address, by an alias, or a rogue one. That server then receives an NTLM response it can crack
+// offline or relay to another server to act as that account. Only the Windows 11 24H2 / Windows Server 2025 share
+// API can refuse NTLM, and ORC uses it for authscheme="Kerberos" alone. The messages are read by operators who are
+// not always network specialists: each one starts with what the configuration does, then details the risk.
+//
+// Advisory only: these configurations work, and refusing them would break collectors already deployed.
+void WarnOnSmbUploadIdentity(const std::wstring& path, const std::vector<OutputSpec::Upload>& uploads)
+{
+    for (size_t i = 0; i < uploads.size(); ++i)
+    {
+        const OutputSpec::Upload& upload = uploads[i];
+        if (!IsSmbUpload(upload))
+        {
+            continue;
+        }
+
+        const std::wstring share = L"\\\\" + upload.ServerName + upload.RootPath;
+
+        if (upload.UserName.empty())
+        {
+            Log::Warn(
+                L"ToolEmbed: '{}': <upload> #{} copies to the share '{}' without a 'user' and 'password'. This works, "
+                L"but DFIR-ORC then signs in with the account it runs as: usually SYSTEM, which the share sees as "
+                L"this computer's domain account (anonymous outside a domain). Windows may send that sign-in with "
+                L"NTLM, and a fake or intercepted server receiving it can replay it to other servers of the domain "
+                L"to act as this computer. Prefer a dedicated account with only write access to the share, set "
+                L"with 'user', 'password' and authscheme=\"Kerberos\"",
+                path,
+                i + 1,
+                share);
+            continue;
+        }
+
+        if (upload.AuthScheme == OutputSpec::UploadAuthScheme::Kerberos)
+        {
+            Log::Warn(
+                L"ToolEmbed: '{}': <upload> #{} asks for Kerberos only on the share '{}'. DFIR-ORC enforces it on "
+                L"Windows 11 24H2 / Windows Server 2025 and later, which refuse a server that would get an NTLM "
+                L"sign-in. Older Windows cannot refuse NTLM on a share: there, a fake or intercepted server can get "
+                L"an NTLM response for '{}', crack it offline to recover the password, or replay it to act as that "
+                L"account. Give this account only write access to the share. Outside a "
+                L"domain, write it 'user@REALM'",
+                path,
+                i + 1,
+                share,
+                upload.UserName);
+            continue;
+        }
+
+        Log::Warn(
+            L"ToolEmbed: '{}': <upload> #{} signs in to the share '{}' as '{}' with NTLM allowed. This works, but "
+            L"Windows falls back to NTLM whenever Kerberos cannot be used, for instance with a server named by its "
+            L"IP address or with a fake or intercepted server. That server then gets an NTLM response for '{}': "
+            L"it can crack it offline to recover the password, or replay it to act as that account. Prefer "
+            L"authscheme=\"Kerberos\", which DFIR-ORC enforces on Windows 11 24H2 / Windows Server 2025 and later, "
+            L"and give this account only write access to the share",
+            path,
+            i + 1,
+            share,
+            upload.UserName,
+            upload.UserName);
+    }
+}
+
 // Validates the embedded WolfLauncher configuration. Refuses (Critical) a WOLFLAUNCHER_CONFIG resource
 // that does not parse against the schema, and any <upload> section that is insecure without the
 // required flag - so an invalid or dangerous binary cannot be produced - and warns on advisory issues
@@ -474,6 +552,7 @@ HRESULT ValidateEmbeddedUploadSecurity(const std::vector<EmbeddedResource::Embed
         // Clear-text exposure is about what leaves the host at all, so every entry of every destination
         // counts here.
         WarnOnPlaintextUpload(path, schema, uploads);
+        WarnOnSmbUploadIdentity(path, uploads);
     }
 
     if (refused)
