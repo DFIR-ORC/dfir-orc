@@ -14,11 +14,13 @@
 
 #include "OutputSpec.h"
 
+#include "Network/Smb/SmbConnection.h"
 #include "Robustness.h"
 
 #include <memory>
 #include <set>
 #include <string>
+#include <string_view>
 #include <agents.h>
 #include <concrt.h>
 
@@ -129,6 +131,14 @@ protected:
 
     virtual HRESULT UnInitialize() PURE;
 };
+
+// Adds the SMB connection of an upload to '\\server\root' with the configured credentials, and a failed connection
+// fails the agent, whatever the scheme. Uploading anyway would reach the share as this process (the computer account
+// for SYSTEM on a domain-joined host), whose Negotiate falls back to NTLM: a server refusing the configured account
+// would receive a response it can relay. 'authscheme="Kerberos"' also means Kerberos only: NTLM is blocked where
+// Windows can.
+HRESULT
+OpenUploadSmbConnection(const OutputSpec::Upload& config, std::wstring_view agentName, SmbConnection& connection);
 
 }  // namespace Orc
 

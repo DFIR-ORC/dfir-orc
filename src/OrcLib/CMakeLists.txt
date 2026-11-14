@@ -802,6 +802,14 @@ set(SRC_NETWORK_HTTP
 
 source_group(Network\\Http FILES ${SRC_NETWORK_HTTP})
 
+# SMB connections (net use) with explicit credentials, NTLM allowed or blocked
+set(SRC_NETWORK_SMB
+    "Network/Smb/SmbConnection.cpp"
+    "Network/Smb/SmbConnection.h"
+)
+
+source_group(Network\\Smb FILES ${SRC_NETWORK_SMB})
+
 set(SRC_LOG
     "Log/BackTraceSink.h"
     "Log/FileSink.h"
@@ -1069,6 +1077,7 @@ add_library(OrcLib
         ${SRC_TEXT_PRINT}
         ${SRC_INOUT_UPLOAD}
         ${SRC_NETWORK_HTTP}
+        ${SRC_NETWORK_SMB}
         ${SRC_LOG}
         ${SRC_OBJECT}
         ${SRC_REGISTRY}

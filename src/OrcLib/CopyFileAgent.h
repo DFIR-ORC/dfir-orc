@@ -16,7 +16,7 @@ namespace Orc {
 class CopyFileAgent : public UploadAgent
 {
 private:
-    bool bAddedConnection = false;
+    SmbConnection m_connection;
 
 public:
     CopyFileAgent(

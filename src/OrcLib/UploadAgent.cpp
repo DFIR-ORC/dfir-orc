@@ -13,6 +13,16 @@
 
 using namespace Orc;
 
+namespace {
+
+// 'authscheme="Kerberos"' means Kerberos only; the other schemes keep Negotiate and its fallback to NTLM
+SmbNtlmPolicy ToSmbNtlmPolicy(OutputSpec::UploadAuthScheme scheme)
+{
+    return scheme == OutputSpec::UploadAuthScheme::Kerberos ? SmbNtlmPolicy::Block : SmbNtlmPolicy::Allow;
+}
+
+}  // namespace
+
 void UploadAgent::run()
 {
     HRESULT hr = E_FAIL;
@@ -350,4 +360,26 @@ std::shared_ptr<UploadAgent> UploadAgent::CreateUploadAgent(
         return nullptr;
     }
     return retval;
+}
+
+HRESULT
+Orc::OpenUploadSmbConnection(const OutputSpec::Upload& config, std::wstring_view agentName, SmbConnection& connection)
+{
+    const std::wstring remote = L"\\\\" + config.ServerName + config.RootPath;
+    const SmbNtlmPolicy policy = ::ToSmbNtlmPolicy(config.AuthScheme);
+
+    const Result<void> opened = SmbConnection::Open(remote, config.UserName, config.Password, policy, connection);
+    if (!opened.has_error())
+    {
+        return S_OK;
+    }
+
+    // Fail closed: without this connection, the uploads would reach the share as this process (see the header)
+    Log::Error(
+        L"{} failed to add a connection to '{}' as '{}', nothing is uploaded [{}]",
+        agentName,
+        remote,
+        config.UserName,
+        opened.error());
+    return ToHRESULT(opened.error());
 }

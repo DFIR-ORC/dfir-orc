@@ -36,8 +36,7 @@ class BITSAgent : public UploadAgent
 
 private:
     Guard::ComPtr<IBackgroundCopyManager> m_pbcm;
-    bool m_bAddedConnection = false;  // When using BITS over SMB, we have to add the connection (net use) to allow test
-                                      // of existence to succeed
+    SmbConnection m_connection;  // Over SMB: the connection (net use) the existence check needs
 
     std::vector<BITSJob> m_jobs;
 

@@ -71,6 +71,7 @@ set(SRC_UTILITIES
     "rest_form_login_test.cpp"
     "cert_pin_test.cpp"
     "result.cpp"
+    "smb_connection_test.cpp"
     "string_test.cpp"
     "system_details.cpp"
     "wide_ansi.cpp"

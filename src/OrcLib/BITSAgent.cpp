@@ -123,52 +123,10 @@ HRESULT BITSAgent::Initialize()
         return hr;
     }
 
-    // TODO: Mutualize this code between the copyfileagent & bitsagent
+    // Over SMB, the connection ('net use') also lets the existence check reach the share with the credentials
     if (m_config.bitsMode == OutputSpec::BITSMode::SMB && !m_config.UserName.empty())
     {
-        NETRESOURCE nr;
-
-        nr.dwScope = 0L;
-        nr.dwType = RESOURCETYPE_DISK;
-        nr.dwDisplayType = 0L;
-        nr.dwUsage = 0L;
-
-        nr.lpLocalName = NULL;
-
-        nr.lpComment = NULL;
-        nr.lpProvider = NULL;
-
-        std::wstringstream stream;
-        WCHAR szUNC[ORC_MAX_PATH];
-        ZeroMemory(szUNC, ORC_MAX_PATH * sizeof(WCHAR));
-
-        stream << L"\\\\" << m_config.ServerName << m_config.RootPath;
-        stream.str()._Copy_s(szUNC, ORC_MAX_PATH, ORC_MAX_PATH);
-        nr.lpRemoteName = szUNC;
-
-        WCHAR szUser[ORC_MAX_PATH];
-        WCHAR szPass[ORC_MAX_PATH];
-        ZeroMemory(szUser, ORC_MAX_PATH * sizeof(WCHAR));
-        ZeroMemory(szPass, ORC_MAX_PATH * sizeof(WCHAR));
-        m_config.UserName._Copy_s(szUser, ORC_MAX_PATH, ORC_MAX_PATH);
-        szUser[m_config.UserName.size()] = L'\0';
-        m_config.Password._Copy_s(szPass, ORC_MAX_PATH, ORC_MAX_PATH);
-        szPass[m_config.Password.size()] = L'\0';
-
-        DWORD dwRet = 0;
-
-        if ((dwRet = WNetAddConnection2(&nr, szPass, szUser, CONNECT_TEMPORARY)) != NO_ERROR)
-        {
-            Log::Error(L"BITSAgent failed to add a connection to {} [{}]", szUNC, Win32Error(dwRet));
-        }
-        else
-        {
-            // TODO: remove this diag
-            Log::Info(L"Added a connection to {}", szUNC);
-            m_bAddedConnection = true;
-        }
-        SecureZeroMemory(szUser, m_config.UserName.size() * sizeof(WCHAR));
-        SecureZeroMemory(szPass, m_config.Password.size() * sizeof(WCHAR));
+        return OpenUploadSmbConnection(m_config, L"BITSAgent", m_connection);
     }
 
     return S_OK;
@@ -490,15 +448,7 @@ HRESULT BITSAgent::Cancel()
 
 HRESULT BITSAgent::UnInitialize()
 {
-    // TODO: Mutualize this code between the copyfileagent & bitsagent
-    if (m_bAddedConnection)
-    {
-        std::wstringstream stream;
-
-        stream << L"\\\\" << m_config.ServerName << m_config.RootPath << L"\\";
-
-        WNetCancelConnection2(stream.str().c_str(), 0L, TRUE);
-    }
+    m_connection.Close();
     return S_OK;
 }
 
