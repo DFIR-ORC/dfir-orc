@@ -3,8 +3,6 @@
 //
 // Copyright 2024 ANSSI. All Rights Reserved.
 //
-// Author(s): Copilot (refactor)
-//
 
 #include "WolfPriority.h"
 

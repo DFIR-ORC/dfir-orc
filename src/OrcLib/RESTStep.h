@@ -144,7 +144,7 @@ bool UsesFileBoundPlaceholder(const std::wstring& tmpl);
 //
 // This answers a different question from UsesFileBoundPlaceholder: a session="once" step runs once per
 // agent, before any file exists, so unlike the remote-check caller above, it has no filename either.
-// Reusing UsesFileBoundPlaceholder here would miss {upload.filename}, and Task 9's EstablishSession
+// Reusing UsesFileBoundPlaceholder here would miss {upload.filename}, and EstablishSession
 // calls SendRequest with an empty remoteFileName for a once-step, so that placeholder would silently
 // resolve to an empty string at runtime instead of being refused at embed time.
 bool UsesPerFilePlaceholder(const std::wstring& tmpl);

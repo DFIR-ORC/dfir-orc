@@ -810,7 +810,7 @@ public:
     // the bytes asked for and report that count, not run on to 32768.
     TEST_METHOD(ThePartialLastChunkProducesExactlyItsSize)
     {
-        // The fixture's last chunk: 200000 - 6 * 32768 = 3392 bytes, sliced from the blob committed in Task 2.
+        // The fixture's last chunk: 200000 - 6 * 32768 = 3392 bytes, sliced from the known-plaintext blob.
         const std::vector<uint8_t> chunk = LzxTestChunk(LzxReadKnownPlaintextBlob(), 7, 6);
         std::vector<uint8_t> output(3392, 0xCC);
 

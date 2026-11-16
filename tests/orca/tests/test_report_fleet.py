@@ -1,4 +1,4 @@
-"""orca report adapts to a fleet (docs/superpowers/specs/2026-10-07-orca-report-fleet-design.md)."""
+"""orca report adapts to a fleet."""
 import csv
 import io
 import json

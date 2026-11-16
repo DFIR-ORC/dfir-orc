@@ -2,8 +2,7 @@
 
 Bundled with orca (orca/schemas, copied from src/OrcCommand/Command), or read from the ORC binary
 '--schema <path>' names when a collection was made by a version whose tables the bundled copy does
-not know. Used by fleetdb for its typed views. See
-docs/superpowers/specs/2026-10-06-orca-fleet-database-design.md, section 9.
+not know. Used by fleetdb for its typed views.
 
 A binary is never run: it comes from a collection, and is evidence. Its resources are read with
 the Windows loader in data-file mode, which maps them and executes nothing.

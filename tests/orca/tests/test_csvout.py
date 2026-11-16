@@ -1,4 +1,4 @@
-"""CSV on demand over a dataset (docs/superpowers/specs/2026-10-07-orca-csv-on-demand-design.md)."""
+"""CSV on demand over a dataset."""
 import io
 import os
 import tempfile

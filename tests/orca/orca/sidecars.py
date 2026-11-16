@@ -1,6 +1,6 @@
 """A collection's own files - Outcome, Outlines, log, console output - and what belongs to what.
 
-Two rules (docs/superpowers/specs/2026-10-07-orca-dataset-layout-design.md, section 4.4):
+Two rules:
 
 - One rule for every sealed file: '<name>.7z.p7b' holds '<name>' (so does '<name>.json.p7b',
   how ORC seals an Outcome or Outline since 10.4.1), and when a plain '<name>' is

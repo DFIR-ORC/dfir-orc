@@ -14,8 +14,7 @@ the database to their absolute paths - dataset layout spec, item 7.)
 
 A view is per table *family*, not per table name: ORC names a per-volume output after the
 volume ('NTFSInfo_00000000_DiskInterface_0x4e106ff4106fe187_'), so no two hosts share one
-and a view per name would stack nothing. See docs/superpowers/specs/
-2026-10-06-orca-fleet-database-design.md.
+and a view per name would stack nothing.
 """
 import copy
 import hashlib
