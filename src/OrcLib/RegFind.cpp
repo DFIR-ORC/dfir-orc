@@ -33,11 +33,41 @@
 #include "Log/Log.h"
 #include "Text/HexDump.h"
 #include "Text/Hex.h"
+#include "Text/Iconv.h"
+#include "Utils/BigEndian.h"
+#include "Utils/BufferView.h"
 
 using namespace std;
 using namespace Orc;
 
 namespace {
+
+// The UTF-8 and the UTF-16 bytes of 'text', without a NUL
+HRESULT ToUtf8AndUtf16Bytes(const std::wstring& text, CBinaryBuffer& utf8, CBinaryBuffer& utf16)
+{
+    std::error_code ec;
+    const std::string utf8Text = ToUtf8(text, ec);
+    if (ec)
+    {
+        Log::Debug(L"Failed to convert '{}' to UTF-8 [{}]", text, ec);
+        return HRESULT_FROM_WIN32(ec.value());
+    }
+
+    if (const HRESULT hr = utf8.SetData(reinterpret_cast<LPCBYTE>(utf8Text.data()), utf8Text.size()); FAILED(hr))
+    {
+        Log::Debug(L"Failed to copy '{}' as UTF-8 [{}]", text, SystemError(hr));
+        return hr;
+    }
+
+    if (const HRESULT hr = utf16.SetData(reinterpret_cast<LPCBYTE>(text.c_str()), text.size() * sizeof(WCHAR));
+        FAILED(hr))
+    {
+        Log::Debug(L"Failed to copy '{}' as UTF-16 [{}]", text, SystemError(hr));
+        return hr;
+    }
+
+    return S_OK;
+}
 
 void LogError(const std::wstring& configItemName, const std::regex_error& e)
 {
@@ -333,12 +363,12 @@ std::shared_ptr<RegFind::SearchTerm> RegFind::GetSearchTermFromConfig(const Conf
 
     if (item[CONFIG_REGFIND_DATA])
     {
-        WideToAnsi(item[CONFIG_REGFIND_DATA].c_str(), retval->m_DataContent);
-        retval->m_DataContent.SetCount(item[CONFIG_REGFIND_DATA].size());
-
-        retval->m_WDataContent.SetData(
-            (LPBYTE)item[CONFIG_REGFIND_DATA].c_str(), item[CONFIG_REGFIND_DATA].size() * sizeof(WCHAR));
-        retval->m_WDataContent.SetCount(item[CONFIG_REGFIND_DATA].size() * sizeof(WCHAR));
+        const std::wstring& data = item[CONFIG_REGFIND_DATA];
+        if (FAILED(hr = ToUtf8AndUtf16Bytes(data, retval->m_DataContent, retval->m_WDataContent)))
+        {
+            Log::Error(L"Invalid data for content '{}' [{}]", data, SystemError(hr));
+            return nullptr;
+        }
 
         retval->m_criteriaRequired =
             static_cast<RegFind::SearchTerm::Criteria>(retval->m_criteriaRequired | RegFind::SearchTerm::DATA_CONTENT);
@@ -524,13 +554,12 @@ std::shared_ptr<RegFind::SearchTerm> RegFind::GetSearchTermFromConfig(const Conf
 
     if (item[CONFIG_REGFIND_DATA_CONTAINS])
     {
-        WideToAnsi(item[CONFIG_REGFIND_DATA_CONTAINS].c_str(), retval->m_DataContentContains);
-        retval->m_DataContentContains.SetCount(item[CONFIG_REGFIND_DATA_CONTAINS].size());
-
-        retval->m_WDataContentContains.SetCount(item[CONFIG_REGFIND_DATA_CONTAINS].size() * sizeof(WCHAR));
-        retval->m_WDataContentContains.SetData(
-            (const LPBYTE)(item[CONFIG_REGFIND_DATA_CONTAINS].c_str()),
-            item[CONFIG_REGFIND_DATA_CONTAINS].size() * sizeof(WCHAR));
+        const std::wstring& data = item[CONFIG_REGFIND_DATA_CONTAINS];
+        if (FAILED(hr = ToUtf8AndUtf16Bytes(data, retval->m_DataContentContains, retval->m_WDataContentContains)))
+        {
+            Log::Error(L"Invalid data for contains '{}' [{}]", data, SystemError(hr));
+            return nullptr;
+        }
 
         retval->m_criteriaRequired =
             static_cast<RegFind::SearchTerm::Criteria>(retval->m_criteriaRequired | RegFind::SearchTerm::DATA_CONTAINS);
@@ -908,8 +937,7 @@ std::string RegFind::SearchTerm::GetDescription() const
     {
         if (!bFirst)
             stream << ", ";
-        stream << "Data is 0x" << std::hex << std::setfill('0') << std::setw(m_DataContent.GetCount() * 2)
-               << _byteswap_ulong(*((DWORD*)m_DataContent.GetData())) << std::dec;
+        stream << "Data is 0x" << Text::ToHexString(m_DataContent);
         bFirst = false;
     }
 
@@ -1218,7 +1246,8 @@ RegFind::ExactDatas(const std::shared_ptr<SearchTerm>& aTerm, const RegistryValu
 
                 if (ulSize == 4)
                 {
-                    DWORD dwSearchData = _byteswap_ulong(*((DWORD*)aTerm->m_DataContent.GetData()));
+                    DWORD dwSearchData = BigEndianValue<DWORD>(
+                        BufferView(aTerm->m_DataContent.GetData(), aTerm->m_DataContent.GetCount()));
                     DWORD dwData = *((DWORD*)pDatas);
 
                     if (dwSearchData == dwData)
@@ -1237,7 +1266,8 @@ RegFind::ExactDatas(const std::shared_ptr<SearchTerm>& aTerm, const RegistryValu
 
                 if (ulSize == 8)
                 {
-                    DWORDLONG dwlSearchData = _byteswap_uint64(*((DWORDLONG*)aTerm->m_DataContent.GetData()));
+                    DWORDLONG dwlSearchData = BigEndianValue<DWORDLONG>(
+                        BufferView(aTerm->m_DataContent.GetData(), aTerm->m_DataContent.GetCount()));
                     DWORDLONG dwlData = *((DWORDLONG*)pDatas);
 
                     if (dwlSearchData == dwlData)

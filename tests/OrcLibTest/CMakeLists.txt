@@ -51,6 +51,7 @@ set(SRC_UTILITIES
     "aws_sigv4_test.cpp"
     "rest_path_guard_test.cpp"
     "rest_logged_path_test.cpp"
+    "big_endian_test.cpp"
     "binary_buffer_test.cpp"
     "convert.cpp"
     "crypt_string_test.cpp"
