@@ -986,8 +986,18 @@ void PeParser::GetHashedChunks(PeChunks& chunks, std::error_code& ec) const
         return;
     }
 
+    // A 32-bit build cannot hold the length of a last chunk over 4GB: truncating it would hash a part of the file and
+    // report a wrong Authenticode hash, so fail instead
+    const uint64_t lastChunkLength = m_streamSize - offsetChunk3 - secdir.Size;
+    if (lastChunkLength > std::numeric_limits<size_t>::max())
+    {
+        Log::Debug("Hashed chunk too large for this build (length: {})", lastChunkLength);
+        ec = std::make_error_code(std::errc::value_too_large);
+        return;
+    }
+
     chunks[3].offset = offsetChunk3;
-    chunks[3].length = m_streamSize - chunks[3].offset - secdir.Size;
+    chunks[3].length = static_cast<size_t>(lastChunkLength);
 }
 
 void PeParser::Hash(CryptoHashStreamAlgorithm algorithms, const PeChunks& chunks, PeHash& output, std::error_code& ec)

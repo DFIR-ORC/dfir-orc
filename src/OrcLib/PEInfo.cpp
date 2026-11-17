@@ -55,6 +55,152 @@ HRESULT GetCryptoHashes(CryptoHashStream& stream, CryptoHashStream::Algorithm al
     return S_OK;
 }
 
+// Up to this size the data is copied in memory once and both the file and the PE hashes read that copy. A larger file
+// is read twice from its data stream, by parts, so memory stays bounded (a MemoryStream also stops at 4GB).
+constexpr ULONGLONG kInMemoryHashLimit = 256 * 1024 * 1024;
+
+// A copy in memory of 'stream', or nullptr when it cannot be made: the caller then reads the stream itself
+std::shared_ptr<MemoryStream> CopyInMemory(ByteStream& stream, ULONGLONG size)
+{
+    auto memstream = std::make_shared<MemoryStream>();
+
+    HRESULT hr = memstream->OpenForReadWrite(static_cast<DWORD>(size));
+    if (FAILED(hr))
+    {
+        Log::Debug(L"Failed to allocate memory stream (size: {}) [{}]", size, SystemError(hr));
+        return nullptr;
+    }
+
+    ULONGLONG ullWritten = 0LL;
+    hr = stream.CopyTo(*memstream, &ullWritten);
+    if (FAILED(hr))
+    {
+        Log::Debug(L"Failed to copy data in memory (size: {}, copied: {}) [{}]", size, ullWritten, SystemError(hr));
+        return nullptr;
+    }
+
+    return memstream;
+}
+
+// The file hashes of 'source', which is read by parts: a hash stream refuses more than 4GB in one write
+HRESULT HashFileData(
+    ByteStream& source,
+    CryptoHashStream::Algorithm cryptoAlgs,
+    FuzzyHashStream::Algorithm fuzzyAlgs,
+    DataDetails& details)
+{
+    HRESULT hr = E_FAIL;
+
+    std::shared_ptr<ByteStream> hashingStream;
+    std::shared_ptr<CryptoHashStream> cryptoStream;
+    std::shared_ptr<FuzzyHashStream> fuzzyStream;
+
+    if (cryptoAlgs != CryptoHashStream::Algorithm::Undefined)
+    {
+        cryptoStream = std::make_shared<CryptoHashStream>();
+        if (FAILED(hr = cryptoStream->OpenToWrite(cryptoAlgs, nullptr)))
+        {
+            Log::Debug(L"Failed to open hash stream [{}]", SystemError(hr));
+            return hr;
+        }
+
+        hashingStream = cryptoStream;
+    }
+
+    if (fuzzyAlgs != FuzzyHashStream::Algorithm::Undefined)
+    {
+        fuzzyStream = std::make_shared<FuzzyHashStream>();
+        if (FAILED(hr = fuzzyStream->OpenToWrite(fuzzyAlgs, hashingStream)))
+        {
+            Log::Debug(L"Failed to open fuzzy hash stream [{}]", SystemError(hr));
+            return hr;
+        }
+
+        hashingStream = fuzzyStream;
+    }
+
+    if (hashingStream == nullptr)
+    {
+        return S_OK;
+    }
+
+    const ULONGLONG size = source.GetSize();
+    ULONGLONG ullHashed = 0LL;
+    hr = source.CopyTo(*hashingStream, &ullHashed);
+    if (FAILED(hr) || ullHashed != size)
+    {
+        hr = FAILED(hr) ? hr : HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        Log::Debug(L"Failed to hash data (size: {}, hashed: {}) [{}]", size, ullHashed, SystemError(hr));
+        return hr;
+    }
+
+    if (cryptoStream && FAILED(hr = ::GetCryptoHashes(*cryptoStream, cryptoAlgs, details)))
+    {
+        return hr;
+    }
+
+    if (fuzzyStream && HasFlag(fuzzyAlgs, FuzzyHashStream::Algorithm::SSDeep))
+    {
+        hr = fuzzyStream->GetHash(FuzzyHashStream::Algorithm::SSDeep, details.SSDeep());
+        if (FAILED(hr) && hr != MK_E_UNAVAILABLE)
+        {
+            Log::Debug(L"Failed to get ssdeep hash [{}]", SystemError(hr));
+            return hr;
+        }
+    }
+
+    return S_OK;
+}
+
+template <size_t N>
+void StoreHash(const std::optional<std::array<uint8_t, N>>& hash, CBinaryBuffer& output)
+{
+    if (!hash.has_value())
+    {
+        return;
+    }
+
+    output.SetCount(hash->size());
+    std::copy(std::cbegin(*hash), std::cend(*hash), std::begin(output));
+}
+
+// The Authenticode hashes 'algorithms' of the PE 'source', which is read by parts
+std::error_code HashPeData(ByteStream& source, CryptoHashStream::Algorithm algorithms, DataDetails& details)
+{
+    std::error_code ec;
+    PeParser pe(source, ec);
+    if (ec)
+    {
+        Log::Debug(L"Failed to parse PE [{}]", ec);
+        return ec;
+    }
+
+    PeParser::PeHash hashes;
+    pe.GetAuthenticodeHash(algorithms, hashes, ec);
+    if (ec)
+    {
+        Log::Debug(L"Failed to compute PE hashes [{}]", ec);
+        return ec;
+    }
+
+    if (HasFlag(algorithms, CryptoHashStream::Algorithm::MD5))
+    {
+        StoreHash(hashes.md5, details.PeMD5());
+    }
+
+    if (HasFlag(algorithms, CryptoHashStream::Algorithm::SHA1))
+    {
+        StoreHash(hashes.sha1, details.PeSHA1());
+    }
+
+    if (HasFlag(algorithms, CryptoHashStream::Algorithm::SHA256))
+    {
+        StoreHash(hashes.sha256, details.PeSHA256());
+    }
+
+    return {};
+}
+
 }  // namespace
 
 PEInfo::PEInfo(FileInfo& fileInfo)
@@ -357,8 +503,6 @@ HRESULT PEInfo::OpenSecurityDirectory()
 
 HRESULT PEInfo::OpenAllHash(Intentions localIntentions)
 {
-    HRESULT hr = E_FAIL;
-
     DWORD dwMajor = 0L, dwMinor = 0L;
     SystemDetails::GetOSVersion(dwMajor, dwMinor);
 
@@ -401,124 +545,35 @@ HRESULT PEInfo::OpenAllHash(Intentions localIntentions)
     if (stream == nullptr)
         return E_POINTER;
 
-    stream->SetFilePointer(0L, FILE_BEGIN, NULL);
-
-    // Load data in a memory stream
-
-    auto memstream = std::make_shared<MemoryStream>();
-    if (memstream == nullptr)
-        return E_OUTOFMEMORY;
-
-    if (FAILED(hr = memstream->OpenForReadWrite(stream->GetSize())))
-        return hr;
-
-    ULONGLONG ullWritten = 0LL;
-    if (FAILED(hr = stream->CopyTo(*memstream, &ullWritten)))
-        return hr;
-
-    // A hash stream refuses more than 4GB in one write, which was ignored: such a file got the hashes of no data. Its
-    // hashes are now left empty and the error is returned once the PE hashes, computed by chunks, are done.
-    HRESULT hashError = S_OK;
-
-    // Crypto hash
-    auto pData = memstream->GetBuffer();
-    if (algs != CryptoHashStream::Algorithm::Undefined)
+    const ULONGLONG size = stream->GetSize();
+    std::shared_ptr<MemoryStream> copy;
+    if (size <= kInMemoryHashLimit)
     {
-        auto hashstream = std::make_shared<CryptoHashStream>();
-        if (FAILED(hr = hashstream->OpenToWrite(algs, nullptr)))
-        {
-            Log::Debug(L"Failed to open hash stream for '{}' [{}]", m_FileInfo.m_szFullName, SystemError(hr));
-            return hr;
-        }
-
-        ULONGLONG ullHashed = 0LL;
-        hr = hashstream->Write(pData.GetData(), ullWritten, &ullHashed);
-        if (FAILED(hr) || ullHashed != ullWritten)
-        {
-            hashError = FAILED(hr) ? hr : HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
-            Log::Debug(
-                L"Failed to hash '{}' (size: {}, hashed: {}) [{}]",
-                m_FileInfo.m_szFullName,
-                ullWritten,
-                ullHashed,
-                SystemError(hashError));
-        }
-        else if (FAILED(hr = ::GetCryptoHashes(*hashstream, algs, *m_FileInfo.GetDetails())))
-        {
-            return hr;
-        }
+        copy = ::CopyInMemory(*stream, size);
     }
 
-    // Fuzzy hash
-    if (fuzzy_algs != FuzzyHashStream::Algorithm::Undefined)
+    // A file hash failure leaves those hashes empty, the PE hashes are still computed before it is returned
+    const HRESULT hashError = ::HashFileData(copy ? *copy : *stream, algs, fuzzy_algs, *details);
+    if (FAILED(hashError))
     {
-        auto hashstream = std::make_shared<FuzzyHashStream>();
-        if (FAILED(hr = hashstream->OpenToWrite(fuzzy_algs, nullptr)))
-        {
-            Log::Debug(L"Failed to open fuzzy hash stream for '{}' [{}]", m_FileInfo.m_szFullName, SystemError(hr));
-            return hr;
-        }
-
-        ULONGLONG ullHashed = 0LL;
-        hr = hashstream->Write(pData.GetData(), ullWritten, &ullHashed);
-        if (FAILED(hr) || ullHashed != ullWritten)
-        {
-            hashError = FAILED(hr) ? hr : HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
-            Log::Debug(
-                L"Failed to fuzzy hash '{}' (size: {}, hashed: {}) [{}]",
-                m_FileInfo.m_szFullName,
-                ullWritten,
-                ullHashed,
-                SystemError(hashError));
-        }
-        else if (HasFlag(fuzzy_algs, FuzzyHashStream::Algorithm::SSDeep))
-        {
-            hr = hashstream->GetHash(FuzzyHashStream::Algorithm::SSDeep, m_FileInfo.GetDetails()->SSDeep());
-            if (FAILED(hr) && hr != MK_E_UNAVAILABLE)
-            {
-                return hr;
-            }
-        }
+        Log::Error(L"Failed to compute hashes of '{}' [{}]", m_FileInfo.m_szFullName, SystemError(hashError));
     }
 
-    // Pe Hash
+    std::error_code ec;
+    if (copy)
     {
-        std::error_code ec;
-        PeParser pe(*memstream, ec);
-        if (ec)
-        {
-            Log::Debug(L"Failed to parse pe hash '{}' [{}]", m_FileInfo.m_szFullName, ec);
-            return ec.value();
-        }
+        ec = ::HashPeData(*copy, pe_algs, *details);
+    }
+    else
+    {
+        CacheStream cache(*stream, 1048576);
+        ec = ::HashPeData(cache, pe_algs, *details);
+    }
 
-        PeParser::PeHash hashes;
-        pe.GetAuthenticodeHash(pe_algs, hashes, ec);
-        if (ec)
-        {
-            Log::Error(L"Failed to compute pe hash '{}' [{}]", m_FileInfo.m_szFullName, ec);
-            return ec.value();
-        }
-
-        if (HasFlag(pe_algs, CryptoHashStream::Algorithm::MD5) && hashes.md5.has_value())
-        {
-            auto& bb = m_FileInfo.GetDetails()->PeMD5();
-            bb.SetCount(hashes.md5->size());
-            std::copy(std::cbegin(*hashes.md5), std::cend(*hashes.md5), std::begin(bb));
-        }
-
-        if (HasFlag(pe_algs, CryptoHashStream::Algorithm::SHA1) && hashes.sha1.has_value())
-        {
-            auto& bb = m_FileInfo.GetDetails()->PeSHA1();
-            bb.SetCount(hashes.sha1->size());
-            std::copy(std::cbegin(*hashes.sha1), std::cend(*hashes.sha1), std::begin(bb));
-        }
-
-        if (HasFlag(pe_algs, CryptoHashStream::Algorithm::SHA256) && hashes.sha256.has_value())
-        {
-            auto& bb = m_FileInfo.GetDetails()->PeSHA256();
-            bb.SetCount(hashes.sha256->size());
-            std::copy(std::cbegin(*hashes.sha256), std::cend(*hashes.sha256), std::begin(bb));
-        }
+    if (ec)
+    {
+        Log::Error(L"Failed to compute PE hashes of '{}' [{}]", m_FileInfo.m_szFullName, ec);
+        return ToHRESULT(ec);
     }
 
     return hashError;
@@ -558,42 +613,12 @@ HRESULT PEInfo::OpenPeHash(Intentions localIntentions)
     if (stream == nullptr)
         return E_POINTER;
 
-    std::error_code ec;
     CacheStream cache(*stream, 1048576);
-    PeParser pe(cache, ec);
+    const std::error_code ec = ::HashPeData(cache, algs, *m_FileInfo.GetDetails());
     if (ec)
     {
-        Log::Error(L"Failed to parse PE '{}' [{}]", m_FileInfo.m_szFullName, ec);
-        return ec.value();
-    }
-
-    PeParser::PeHash hashes;
-    pe.GetAuthenticodeHash(algs, hashes, ec);
-    if (ec)
-    {
-        Log::Error(L"Failed to compute PE hashes '{}' [{}]", m_FileInfo.m_szFullName, ec);
-        return ec.value();
-    }
-
-    if (HasFlag(algs, CryptoHashStream::Algorithm::MD5) && hashes.md5.has_value())
-    {
-        auto& bb = m_FileInfo.GetDetails()->PeMD5();
-        bb.SetCount(hashes.md5->size());
-        std::copy(std::cbegin(*hashes.md5), std::cend(*hashes.md5), std::begin(bb));
-    }
-
-    if (HasFlag(algs, CryptoHashStream::Algorithm::SHA1) && hashes.sha1.has_value())
-    {
-        auto& bb = m_FileInfo.GetDetails()->PeSHA1();
-        bb.SetCount(hashes.sha1->size());
-        std::copy(std::cbegin(*hashes.sha1), std::cend(*hashes.sha1), std::begin(bb));
-    }
-
-    if (HasFlag(algs, CryptoHashStream::Algorithm::SHA256) && hashes.sha256.has_value())
-    {
-        auto& bb = m_FileInfo.GetDetails()->PeSHA256();
-        bb.SetCount(hashes.sha256->size());
-        std::copy(std::cbegin(*hashes.sha256), std::cend(*hashes.sha256), std::begin(bb));
+        Log::Error(L"Failed to compute PE hashes of '{}' [{}]", m_FileInfo.m_szFullName, ec);
+        return ToHRESULT(ec);
     }
 
     return S_OK;
