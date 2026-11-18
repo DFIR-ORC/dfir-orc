@@ -86,6 +86,7 @@ set(SRC_DISK
     "reparse_point.cpp"
     "ntfs_security_descriptor_entry_test.cpp"
     "mft_record_attribute_bounds_test.cpp"
+    "lznt1_decompress_test.cpp"
     "lzx_decompressor_test.cpp"
     "enum_disk_identity_test.cpp"
     "wof.cpp"
