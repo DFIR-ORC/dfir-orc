@@ -386,15 +386,17 @@ HRESULT MFTUtils::MultiSectorFixup(PFILE_RECORD_SEGMENT_HEADER pFRS, const std::
         return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
     }
 
-    LONG lBytesPerSector = pVolReader->GetBytesPerSector();
+    // The update sequence protects every 512 bytes whatever the sector size (8 fixups for a 4 KB record on 4Kn)
+    const LONG lStride = SEQUENCE_NUMBER_STRIDE;
 
     //
     // get the first fixup entry
     //
-    dest = (BYTE*)pHeader + lBytesPerSector - 2;
-    numfix = (WORD)(pVolReader->GetBytesPerFRS() / lBytesPerSector);
+    dest = (BYTE*)pHeader + lStride - 2;
+    numfix = (WORD)(pVolReader->GetBytesPerFRS() / lStride);
 
-    if (pHeader->UpdateSequenceArrayOffset + numfix * 2 > 510)
+    // The array (signature word + one word per stride) must end before the first fixup slot
+    if (pHeader->UpdateSequenceArrayOffset + (numfix + 1) * 2 > lStride - 2)
     {
         Log::Error("Update sequence array is out of bounds");
         return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
@@ -415,7 +417,7 @@ HRESULT MFTUtils::MultiSectorFixup(PFILE_RECORD_SEGMENT_HEADER pFRS, const std::
             return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
         }
         *(WORD*)dest = fixuparray[i];
-        dest += lBytesPerSector;
+        dest += lStride;
     }
 
     return S_OK;
@@ -453,12 +455,8 @@ HRESULT MFTUtils::MultiSectorFixup(
         return HRESULT_FROM_NT(NTE_BAD_SIGNATURE);
     }
 
-    LONG lBytesPerSector = pVolReader->GetBytesPerSector();
-    if (lBytesPerSector <= 0)
-    {
-        Log::Debug("Invalid bytes per sector ({}) in $INDEX_ALLOCATION fixup", lBytesPerSector);
-        return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
-    }
+    // The update sequence protects every 512 bytes whatever the sector size
+    const LONG lStride = SEQUENCE_NUMBER_STRIDE;
 
     if (dwSizeOfIndex > dwBufferLength)
     {
@@ -469,10 +467,11 @@ HRESULT MFTUtils::MultiSectorFixup(
     //
     // get the first fixup entry
     //
-    dest = (BYTE*)pHeader + lBytesPerSector - 2;
-    numfix = (WORD)(dwSizeOfIndex / lBytesPerSector);
+    dest = (BYTE*)pHeader + lStride - 2;
+    numfix = (WORD)(dwSizeOfIndex / lStride);
 
-    if (pHeader->UpdateSequenceArrayOffset + numfix * 2 > lBytesPerSector - 2)
+    // The array (signature word + one word per stride) must end before the first fixup slot
+    if (pHeader->UpdateSequenceArrayOffset + (numfix + 1) * 2 > lStride - 2)
     {
         Log::Debug("$INDEX_ALLOCATION update sequence array is out of bounds");
         return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
@@ -493,7 +492,7 @@ HRESULT MFTUtils::MultiSectorFixup(
             return E_FAIL;
         }
         *(WORD*)dest = fixuparray[i];
-        dest += lBytesPerSector;
+        dest += lStride;
     }
 
     return S_OK;
