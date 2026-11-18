@@ -388,6 +388,30 @@ public:
             size_t(1), baseRecord.GetAttributeList().size(), L"the child's attribute was not registered");
         Assert::IsTrue(baseRecord.IsSymbolicLink(), L"and the flags still reach it");
     }
+
+    // A run list that cannot be decoded, here a run whose length field claims 9 bytes, must fail the open of the data:
+    // it used to give an empty stream with S_OK, a sample silently collected empty with no lost range.
+    TEST_METHOD(BadRunListFailsTheDataOpen)
+    {
+        std::vector<BYTE> data = MakeNonresident($DATA, L"", 0x50);
+        const size_t mappingPairsOffset =
+            reinterpret_cast<ATTRIBUTE_RECORD_HEADER*>(data.data())->Form.Nonresident.MappingPairsOffset;
+        data[mappingPairsOffset] = 0x19;
+        std::vector<BYTE> record = MakeRecord({data}, false);
+        MFTRecord mftRecord;
+
+        Assert::IsTrue(SUCCEEDED(Parse(mftRecord, record)));
+        Assert::AreEqual(size_t(1), mftRecord.GetDataAttributes().size());
+
+        const std::shared_ptr<VolumeReader> reader = std::make_shared<GeometryReader>();
+        std::shared_ptr<ByteStream> rawStream;
+        std::shared_ptr<ByteStream> dataStream;
+        Assert::IsTrue(
+            FAILED(mftRecord.GetDataAttributes()[0]->GetStreams(reader, rawStream, dataStream)),
+            L"a run list that cannot be decoded must fail the data open");
+        Assert::IsNull(dataStream.get());
+        Assert::IsNull(mftRecord.GetDataAttributes()[0]->GetDataStream(reader).get());
+    }
 };
 
 }  // namespace Orc::Test

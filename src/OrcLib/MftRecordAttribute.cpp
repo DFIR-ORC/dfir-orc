@@ -289,7 +289,13 @@ MftRecordAttribute::GetNonResidentInformation(const std::shared_ptr<VolumeReader
     while (pCurAttr != NULL)
     {
         if (FAILED(hr = MFTUtils::GetAttributeNRExtents(pCurAttr->m_pHeader, *m_pNonResidentInfo, pVolReader)))
+        {
+            Log::Debug(
+                "Failed to decode the run list (lowest vcn: {}) [{}]",
+                pCurAttr->m_pHeader->Form.Nonresident.LowestVcn,
+                SystemError(hr));
             return NULL;
+        }
 
         auto contAttr = pCurAttr->m_pContinuationAttribute.lock();
         std::swap(pCurAttr, contAttr);
