@@ -20,6 +20,90 @@ using namespace Orc;
 
 static const auto DEFAULT_FRS_PER_READ = 64;
 
+namespace {
+
+// Reads the record at 'offset' in the $MFT wherever its bytes are: with clusters smaller than a record, an extent can
+// end inside a record that goes on in the next one.
+HRESULT ReadRecordAcrossExtents(
+    VolumeReader& volume,
+    const MFTUtils::NonResidentAttributeExtentVector& extents,
+    ULONGLONG offset,
+    ULONG bytesPerFRS,
+    CBinaryBuffer& record)
+{
+    if (bytesPerFRS == 0 || offset > ULLONG_MAX - bytesPerFRS)
+    {
+        Log::Debug("Invalid MFT record range (offset: {:#x}, size: {})", offset, bytesPerFRS);
+        return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+    }
+
+    if (!record.SetCount(bytesPerFRS))
+    {
+        Log::Debug("Failed to allocate an MFT record of {} bytes", bytesPerFRS);
+        return E_OUTOFMEMORY;
+    }
+
+    CBinaryBuffer piece;
+    ULONGLONG filled = 0;
+    ULONGLONG extentStart = 0;
+    for (const auto& extent : extents)
+    {
+        if (filled == bytesPerFRS)
+        {
+            break;
+        }
+
+        if (extent.DataSize > ULLONG_MAX - extentStart)
+        {
+            Log::Debug("Invalid $MFT extent size: {:#x} (offset: {:#x})", extent.DataSize, extentStart);
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        }
+
+        const ULONGLONG extentEnd = extentStart + extent.DataSize;
+        const ULONGLONG wanted = offset + filled;
+        if (wanted < extentStart || wanted >= extentEnd)
+        {
+            extentStart = extentEnd;
+            continue;
+        }
+
+        if (extent.bZero)
+        {
+            Log::Debug("MFT record at {:#x} goes on in a sparse range", offset);
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        }
+
+        const ULONGLONG length = std::min<ULONGLONG>(bytesPerFRS - filled, extentEnd - wanted);
+        ULONGLONG bytesRead = 0;
+        HRESULT hr = volume.Read(extent.DiskOffset + (wanted - extentStart), piece, length, bytesRead);
+        if (FAILED(hr))
+        {
+            Log::Debug("Failed to read a part of the MFT record at {:#x} [{}]", offset, SystemError(hr));
+            return hr;
+        }
+
+        if (bytesRead != length || piece.GetCount() < length)
+        {
+            Log::Debug("Short read of a part of the MFT record at {:#x} ({} bytes of {})", offset, bytesRead, length);
+            return HRESULT_FROM_WIN32(ERROR_READ_FAULT);
+        }
+
+        CopyMemory(record.GetData() + filled, piece.GetData(), static_cast<size_t>(length));
+        filled += length;
+        extentStart = extentEnd;
+    }
+
+    if (filled != bytesPerFRS)
+    {
+        Log::Debug("MFT record at {:#x} goes past the end of the $MFT ({} bytes found)", offset, filled);
+        return HRESULT_FROM_WIN32(ERROR_HANDLE_EOF);
+    }
+
+    return S_OK;
+}
+
+}  // namespace
+
 MFTOnline::MFTOnline(std::shared_ptr<VolumeReader> volReader)
     : m_pVolReader(std::move(volReader))
 {
@@ -339,35 +423,45 @@ HRESULT MFTOnline::EnumMFTRecord(MFTUtils::EnumMFTRecordCall pCallBack)
 
     ULONGLONG position = 0LL;
 
+    // Offset in the $MFT of the current extent: a record index is its offset divided by the record size, an extent
+    // does not have to start or end on a record boundary
+    ULONGLONG extentStart = 0LL;
+
     for (auto& NRAE : m_MFT0Info.ExtentsVector)
     {
         if (NRAE.bZero)
         {
             // A sparse range holds no record on disk but numbers them: the records after it keep their index
-            const ULONGLONG sparseRecords = NRAE.DataSize / ulBytesPerFRS;
-            Log::Debug(L"Skipping {} records of a sparse MFT range (first: {})", sparseRecords, ullCurrentFRNIndex);
-            ullCurrentFRNIndex += sparseRecords;
-            ullCurrentIndex += sparseRecords;
-            position += sparseRecords * ulBytesPerFRS;
+            Log::Debug(
+                L"Skipping {} records of a sparse MFT range (first: {})",
+                NRAE.DataSize / ulBytesPerFRS,
+                extentStart / ulBytesPerFRS);
+            extentStart += NRAE.DataSize;
             continue;
         }
 
-        ULONGLONG end = NRAE.DiskOffset + NRAE.DataSize;
-        ULONGLONG extent_position = NRAE.DiskOffset;
+        // A record begun in the previous extent ends at the start of this one: it was read whole with it
+        const ULONGLONG remainder = extentStart % ulBytesPerFRS;
+        const ULONGLONG head = remainder == 0 ? 0 : ulBytesPerFRS - remainder;
+        if (head >= NRAE.DataSize)
+        {
+            extentStart += NRAE.DataSize;
+            continue;
+        }
 
-        ULONGLONG ullFRSCountInExtent = NRAE.DataSize / ulBytesPerFRS;
-        ULONGLONG ullFRSLeftToRead = ullFRSCountInExtent;
+        position = extentStart + head;
+        ullCurrentFRNIndex = position / ulBytesPerFRS;
+        ullCurrentIndex = ullCurrentFRNIndex;
+
+        ULONGLONG end = NRAE.DiskOffset + NRAE.DataSize;
+        ULONGLONG extent_position = NRAE.DiskOffset + head;
 
         while (extent_position < end)
         {
-            ULONGLONG ullFRSToRead = std::min<ULONGLONG>(ullFRSLeftToRead, DEFAULT_FRS_PER_READ);
-
+            ULONGLONG ullFRSToRead = std::min<ULONGLONG>((end - extent_position) / ulBytesPerFRS, DEFAULT_FRS_PER_READ);
             if (ullFRSToRead == 0)
             {
-                Log::Warn(
-                    L"Extent at position {} holds no complete record (size {}), ignoring truncated trailing extent",
-                    NRAE.DiskOffset,
-                    NRAE.DataSize);
+                // The last record of the extent goes on in the next one
                 break;
             }
 
@@ -436,8 +530,34 @@ HRESULT MFTOnline::EnumMFTRecord(MFTUtils::EnumMFTRecordCall pCallBack)
             }
             extent_position += ullBytesRead;
             position += ullBytesRead;
-            ullFRSLeftToRead -= std::min<ULONGLONG>(ullFRSLeftToRead, ullBytesRead / ulBytesPerFRS);
         }
+
+        if (extent_position < end && end - extent_position < ulBytesPerFRS)
+        {
+            // A record straddling this extent and the next one, read from both
+            MFTUtils::SafeMFTSegmentNumber recordIndex = position / ulBytesPerFRS;
+            CBinaryBuffer record;
+            hr = ::ReadRecordAcrossExtents(*m_pVolReader, m_MFT0Info.ExtentsVector, position, ulBytesPerFRS, record);
+            if (FAILED(hr))
+            {
+                Log::Error(
+                    L"Failed to read an MFT record straddling two extents, skipped (frn: {:#x}) [{}]",
+                    recordIndex,
+                    SystemError(hr));
+            }
+            else if (FAILED(hr = pCallBack(recordIndex, record)))
+            {
+                if (hr == E_OUTOFMEMORY || hr == HRESULT_FROM_WIN32(ERROR_NO_MORE_FILES))
+                {
+                    Log::Debug("Add Record Callback stops the enumeration [{}]", SystemError(hr));
+                    return hr;
+                }
+
+                Log::Warn("Add Record Callback failed [{}]", SystemError(hr));
+            }
+        }
+
+        extentStart += NRAE.DataSize;
     }
 
     return S_OK;
@@ -514,15 +634,36 @@ HRESULT MFTOnline::FetchMFTRecord(std::vector<MFT_SEGMENT_REFERENCE>& frn, MFTUt
             // this segment contains the first FRN
             ULONGLONG ullVolumeOffset = NRAE.DiskOffset + ((current.QuadPart * ulBytesPerFRS) - ullCurrentIndex);
 
-            ULONGLONG ullBytesRead = 0LL;
-            if (FAILED(hr = m_pFetchReader->Read(ullVolumeOffset, localReadBuffer, ulBytesPerFRS, ullBytesRead)))
+            if (current.QuadPart * ulBytesPerFRS + ulBytesPerFRS > ullEnd)
             {
-                Log::Error(
-                    L"Failed to read {} bytes from at position {} [{}]",
-                    ullVolumeOffset,
+                // The record goes on in the next extent: read from both
+                hr = ::ReadRecordAcrossExtents(
+                    *m_pFetchReader,
+                    m_MFT0Info.ExtentsVector,
+                    current.QuadPart * ulBytesPerFRS,
                     ulBytesPerFRS,
-                    SystemError(hr));
-                break;
+                    localReadBuffer);
+                if (FAILED(hr))
+                {
+                    Log::Error(
+                        L"Failed to read an MFT record straddling two extents (frn: {:#x}) [{}]",
+                        current.QuadPart,
+                        SystemError(hr));
+                    break;
+                }
+            }
+            else
+            {
+                ULONGLONG ullBytesRead = 0LL;
+                if (FAILED(hr = m_pFetchReader->Read(ullVolumeOffset, localReadBuffer, ulBytesPerFRS, ullBytesRead)))
+                {
+                    Log::Error(
+                        L"Failed to read {} bytes from at position {} [{}]",
+                        ullVolumeOffset,
+                        ulBytesPerFRS,
+                        SystemError(hr));
+                    break;
+                }
             }
 
             PFILE_RECORD_SEGMENT_HEADER pHeader = (PFILE_RECORD_SEGMENT_HEADER)localReadBuffer.GetData();

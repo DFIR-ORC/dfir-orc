@@ -17,6 +17,10 @@ namespace Orc {
 
 class MFTRecord;
 
+namespace Test {
+class MFTOnlineTestAccess;
+}
+
 class MFTOnline : public IMFT
 {
 public:
@@ -36,6 +40,9 @@ public:
     const MFTUtils::NonResidentDataAttrInfo& GetMftInfo() const { return m_MFT0Info; }
 
 private:
+    // Serves a synthetic $MFT to the unit tests: sets the extents and the fetch reader Initialize() would read
+    friend class Test::MFTOnlineTestAccess;
+
     std::shared_ptr<VolumeReader> m_pVolReader;
     std::shared_ptr<VolumeReader> m_pFetchReader;
 

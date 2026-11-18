@@ -32,6 +32,7 @@ set(SRC_DISK_VOLUME
 source_group(Disk\\Volume FILES ${SRC_DISK_VOLUME})
 
 set(SRC_DISK_FS_NTFS_MFT
+    "mft_online_test.cpp"
     "mft_reccord_test.cpp"
     "mft_record_parse_test.cpp"
     "mft_utils_fixup_test.cpp"
