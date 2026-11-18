@@ -176,6 +176,17 @@ void SnapshotsIndex::Parse(StreamReader& stream, SnapshotsIndex& snapshotsIndex,
         return;
     }
 
+    // The catalog offsets are those of the storage volume: read on this one they would give wrong shadow copies
+    if (!header.IsLocalStorage())
+    {
+        Log::Error(
+            "Shadow copies stored on another volume are not read (volume: {}, storage: {})",
+            header.VolumeGuid(),
+            header.StorageGuid());
+        ec = std::make_error_code(std::errc::not_supported);
+        return;
+    }
+
     Catalog catalog;
     Catalog::Parse(stream, header.FirstCatalogOffset(), catalog, ec);
     if (ec)

@@ -75,8 +75,12 @@ CatalogEntry::DiffAreaInfo::Layout MakeDiffAreaInfo(const GUID& guid, int64_t ap
     return layout;
 }
 
-// A volume holding two snapshots: the first one of the catalog has a zeroed ApplicationInformation block
-std::vector<uint8_t> MakeVolumeWithOneBadApplicationInformation()
+const GUID kVolumeGuid = {0x44444444, 0x4444, 0x4444, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44};
+const GUID kOtherVolumeGuid = {0x55555555, 0x5555, 0x5555, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55};
+
+// A volume holding two snapshots: the first one of the catalog has a zeroed ApplicationInformation block. Its shadow
+// copy storage is on the volume with guid 'storageGuid'.
+std::vector<uint8_t> MakeVolumeWithOneBadApplicationInformation(const GUID& storageGuid = kVolumeGuid)
 {
     const size_t catalogOffset = 1 * Catalog::kBlockSize;
     const size_t goodApplicationInfoOffset = 2 * Catalog::kBlockSize;
@@ -86,6 +90,8 @@ std::vector<uint8_t> MakeVolumeWithOneBadApplicationInformation()
     SnapshotsIndexHeader::Layout header = {};
     header.node = MakeNode(NodeType::kVolumeHeader, SnapshotsIndexHeader::kVolumeOffset);
     SetField(header.firstCatalogOffset, uint64_t(catalogOffset));
+    SetField(header.volumeGuid, kVolumeGuid);
+    SetField(header.storageGuid, storageGuid);
     WriteAt(image, SnapshotsIndexHeader::kVolumeOffset, header);
 
     CatalogHeader::Layout catalogHeader = {};
@@ -132,6 +138,19 @@ public:
         Assert::IsFalse(static_cast<bool>(ec));
         Assert::AreEqual(size_t(1), index.Items().size());
         Assert::IsTrue(index.Items()[0].ShadowCopyId() == kGoodShadowCopyGuid);
+    }
+
+    // With its storage on another volume, the catalog offsets are those of that volume: nothing is read from this one
+    TEST_METHOD(ShadowCopiesStoredOnAnotherVolumeAreRefused)
+    {
+        const std::vector<uint8_t> image = MakeVolumeWithOneBadApplicationInformation(kOtherVolumeGuid);
+        BufferStreamReader stream {BufferView(image)};
+
+        SnapshotsIndex index;
+        std::error_code ec;
+        SnapshotsIndex::Parse(stream, index, ec);
+        Assert::IsTrue(ec == std::errc::not_supported);
+        Assert::IsTrue(index.Items().empty());
     }
 };
 }  // namespace Orc::Test
