@@ -44,6 +44,7 @@ set(SRC_DISK_FS_NTFS_USN
     "usn_journal_test.cpp"
     "usn_walker_test.cpp"
     "vss_application_information_test.cpp"
+    "vss_catalog_entry_test.cpp"
 )
 
 source_group(Disk\\FS\\NTFS\\USN FILES ${SRC_DISK_FS_NTFS_USN})

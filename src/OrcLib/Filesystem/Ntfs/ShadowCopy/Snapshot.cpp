@@ -185,8 +185,10 @@ void Snapshot::Parse(
     DiffAreaBitmap::Parse(stream, diffAreaInfo.PreviousBitmapOffset(), previousDiffAreaBitmap, ec);
     if (ec)
     {
-        Log::Error("Failed to parse previous DiffAreaBitmap [{}]", ec);
-        return;
+        // The snapshot stays readable from its own bitmap, as the first snapshot of a volume
+        Log::Error("Failed to parse previous DiffAreaBitmap, ignored [{}]", ec);
+        previousDiffAreaBitmap = {};
+        ec.clear();
     }
 
     snapshot.m_information = snapshotInformation;

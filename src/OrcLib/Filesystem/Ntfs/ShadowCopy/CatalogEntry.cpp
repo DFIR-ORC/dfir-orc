@@ -197,7 +197,21 @@ void CatalogEntry::DiffAreaInfo::Parse(BufferView buffer, DiffAreaInfo& snapshot
 
     snapshot.m_frn = *reinterpret_cast<const uint64_t*>(&layout.frn);
     snapshot.m_allocatedSize = *reinterpret_cast<const uint64_t*>(&layout.allocatedSize);
-    snapshot.m_previousBitmapOffset = *reinterpret_cast<const int64_t*>(&layout.previousBitmapOffset);
+
+    {
+        // Zero means no previous bitmap. Unlike 'bitmapOffset' an invalid value does not fail the entry: the
+        // snapshot stays readable from its own bitmap, as the first snapshot of a volume.
+        const auto offset = *reinterpret_cast<const int64_t*>(&layout.previousBitmapOffset);
+        if (offset < 0 || offset & (Catalog::kBlockSize - 1))
+        {
+            Log::Error("Invalid VSS catalog 'DiffAreaInfo' 'previousBitmapOffset', ignored (value: {})", offset);
+            snapshot.m_previousBitmapOffset = 0;
+        }
+        else
+        {
+            snapshot.m_previousBitmapOffset = offset;
+        }
+    }
 
     std::string_view padding(reinterpret_cast<const char*>(layout.padding), sizeof(layout.padding));
     if (!std::all_of(std::cbegin(padding), std::cend(padding), [](char c) { return c == 0; }))
