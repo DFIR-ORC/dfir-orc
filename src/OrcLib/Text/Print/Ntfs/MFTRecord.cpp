@@ -485,9 +485,19 @@ void PrintAttributeList(
         if (attributeList->IsNonResident())
         {
             auto info = attributeList->GetNonResidentInformation(volume);
-            PrintValue(node, L"Data size", info->DataSize);
-            PrintValue(node, L"Valid data size", info->ValidDataSize);
-            PrintValue(node, L"Extent size", info->ExtentsSize);
+            if (info == nullptr)
+            {
+                Log::Debug(
+                    L"Failed to decode the run list of $ATTRIBUTE_LIST (frn: {}, name: '{}')",
+                    record.GetSafeMFTSegmentNumber(),
+                    name);
+            }
+            else
+            {
+                PrintValue(node, L"Data size", info->DataSize);
+                PrintValue(node, L"Valid data size", info->ValidDataSize);
+                PrintValue(node, L"Extent size", info->ExtentsSize);
+            }
         }
 
         node.AddEOL();

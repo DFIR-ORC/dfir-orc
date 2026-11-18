@@ -52,6 +52,13 @@ public:
         m_fsType = FSVBR::FSType::NTFS;
     }
 
+    // Serves 'bootSector' as the one LoadDiskProperties() would have read.
+    void SetBootSector(const PackedBootSector& bootSector)
+    {
+        m_BoostSector.SetCount(sizeof(bootSector));
+        memcpy(m_BoostSector.GetData(), &bootSector, sizeof(bootSector));
+    }
+
     using VolumeReaderTest::Read;
 
     HRESULT Read(ULONGLONG offset, CBinaryBuffer& data, ULONGLONG ullBytesToRead, ULONGLONG& ullBytesRead) override
@@ -133,6 +140,59 @@ Enumerate(const MFTUtils::NonResidentAttributeExtentVector& extents, ULONG recor
     return records;
 }
 
+// A nonresident $DATA attribute record covering 'lowestVcn' to 'highestVcn' whose mapping pairs are 'pairs'.
+std::vector<BYTE> MakeData(LONGLONG lowestVcn, LONGLONG highestVcn, const std::vector<BYTE>& pairs)
+{
+    constexpr USHORT kMappingPairsOffset = 0x48;
+    std::vector<BYTE> bytes(0x50, BYTE(0));
+    ATTRIBUTE_RECORD_HEADER* header = reinterpret_cast<ATTRIBUTE_RECORD_HEADER*>(bytes.data());
+    header->TypeCode = $DATA;
+    header->RecordLength = static_cast<ULONG>(bytes.size());
+    header->FormCode = NONRESIDENT_FORM;
+    header->Form.Nonresident.LowestVcn = lowestVcn;
+    header->Form.Nonresident.HighestVcn = highestVcn;
+    header->Form.Nonresident.MappingPairsOffset = kMappingPairsOffset;
+    header->Form.Nonresident.AllocatedLength = 8 * kBytesPerFRS;
+    header->Form.Nonresident.FileSize = 8 * kBytesPerFRS;
+    header->Form.Nonresident.ValidDataLength = 8 * kBytesPerFRS;
+    memcpy(bytes.data() + kMappingPairsOffset, pairs.data(), pairs.size());
+    return bytes;
+}
+
+// $MFT record 0 holding 'attributes', its update sequence stamped so that MultiSectorFixup() accepts it.
+std::vector<BYTE> MakeMftRecord0(const std::vector<std::vector<BYTE>>& attributes)
+{
+    constexpr USHORT kUpdateSequenceOffset = 48;
+    constexpr USHORT kUpdateSequenceNumber = 0x0101;
+    constexpr ULONG kSectorsPerFRS = kBytesPerFRS / kBytesPerCluster;
+
+    std::vector<BYTE> record(kBytesPerFRS, BYTE(0));
+    FILE_RECORD_SEGMENT_HEADER* header = reinterpret_cast<FILE_RECORD_SEGMENT_HEADER*>(record.data());
+    memcpy(header->MultiSectorHeader.Signature, "FILE", 4);
+    header->MultiSectorHeader.UpdateSequenceArrayOffset = kUpdateSequenceOffset;
+    header->MultiSectorHeader.UpdateSequenceArraySize = static_cast<USHORT>(1 + kSectorsPerFRS);
+    header->SequenceNumber = 1;
+    header->FirstAttributeOffset = 56;
+    header->Flags = FILE_RECORD_SEGMENT_IN_USE;
+
+    size_t offset = header->FirstAttributeOffset;
+    for (const std::vector<BYTE>& attribute : attributes)
+    {
+        memcpy(record.data() + offset, attribute.data(), attribute.size());
+        offset += attribute.size();
+    }
+    *reinterpret_cast<ULONG*>(record.data() + offset) = $END;
+
+    USHORT* updateSequenceArray = reinterpret_cast<USHORT*>(record.data() + kUpdateSequenceOffset);
+    updateSequenceArray[0] = kUpdateSequenceNumber;
+    for (ULONG sector = 0; sector < kSectorsPerFRS; ++sector)
+    {
+        *reinterpret_cast<USHORT*>(record.data() + (sector + 1) * kBytesPerCluster - 2) = kUpdateSequenceNumber;
+    }
+
+    return record;
+}
+
 }  // namespace
 
 TEST_CLASS(MFTOnlineTest)
@@ -195,6 +255,37 @@ public:
         {
             Assert::IsTrue(records.at(index) == MakeRecord(index));
         }
+    }
+
+    // Record 0 of $MFT: a base $DATA with a valid run list then, in the same record, a continuation whose run list
+    // cannot be decoded. Only the base one is decoded before GetNonResidentInformation(), which used to return null
+    // and be dereferenced.
+    TEST_METHOD(InitializeFailsOnUndecodableContinuationRunList)
+    {
+        constexpr ULONGLONG kMftLcn = 0x20;
+        const std::vector<BYTE> base = MakeData(0, 0x0F, {0x11, 0x10, static_cast<BYTE>(kMftLcn), 0x00});
+        const std::vector<BYTE> continuation = MakeData(0x10, 0x10, {0x09, 0x00});  // a 9 byte run length is invalid
+
+        std::vector<BYTE> image(0x50000, BYTE(0));
+        const std::vector<BYTE> record0 = MakeMftRecord0({base, continuation});
+        memcpy(image.data() + kMftLcn * kBytesPerCluster, record0.data(), record0.size());
+        for (ULONG index = 1; index < 8; ++index)
+        {
+            const std::vector<BYTE> record = MakeRecord(index);
+            memcpy(image.data() + kMftLcn * kBytesPerCluster + index * kBytesPerFRS, record.data(), record.size());
+        }
+
+        PackedBootSector bootSector = {};
+        bootSector.MftStartLcn = kMftLcn;
+        bootSector.Mft2StartLcn = kMftLcn;  // $MFTMirr is $MFT: the four records match
+        auto reader = std::make_shared<MemoryVolumeReader>(std::move(image));
+        reader->SetBootSector(bootSector);
+
+        MFTOnline mft(reader);
+        Assert::AreEqual(HRESULT_FROM_WIN32(ERROR_INVALID_DATA), mft.Initialize());
+
+        // The base run list was decoded: the failure is the continuation's, not GetAttributeNRExtents() on the base
+        Assert::AreEqual(size_t(1), mft.GetMftInfo().ExtentsVector.size());
     }
 };
 

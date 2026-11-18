@@ -333,7 +333,15 @@ HRESULT MFTOnline::GetMFTExtents(const CBinaryBuffer& buffer)
         return hr;
     }
 
-    m_MFT0Info.DataSize = dataAttribute->GetNonResidentInformation(m_pVolReader)->ValidDataSize;
+    // Unlike GetAttributeNRExtents() above, this also decodes the continuation attributes found in record 0
+    const MFTUtils::NonResidentDataAttrInfo* nonResidentInfo = dataAttribute->GetNonResidentInformation(m_pVolReader);
+    if (nonResidentInfo == nullptr)
+    {
+        Log::Debug("Failed to decode the run list of the $MFT data attribute");
+        return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+    }
+
+    m_MFT0Info.DataSize = nonResidentInfo->ValidDataSize;
 
     if (!mftRecord.GetChildRecords().empty())
     {
