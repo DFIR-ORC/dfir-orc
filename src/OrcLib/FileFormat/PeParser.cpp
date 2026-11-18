@@ -217,9 +217,16 @@ void ParseImageOptionalHeader(
     }
 }
 
-// BEWARE: this function expects the stream to be at the right file position (just after optional headers)
+bool IsRangeValid(uint64_t bufferSize, uint64_t offset, uint64_t size)
+{
+    return offset <= bufferSize && size <= bufferSize - offset;
+}
+
+// 'offset': the optional header offset plus SizeOfOptionalHeader
 void ParseImageSections(
     ByteStream& stream,
+    uint64_t streamSize,
+    uint64_t offset,
     const IMAGE_FILE_HEADER& imageFileHeader,
     PeParser::SectionHeaders& imageSectionHeader,
     std::error_code& ec)
@@ -234,8 +241,22 @@ void ParseImageSections(
         return;
     }
 
+    const uint64_t sectionsSize =
+        static_cast<uint64_t>(imageFileHeader.NumberOfSections) * sizeof(IMAGE_SECTION_HEADER);
+    if (!IsRangeValid(streamSize, offset, sectionsSize))
+    {
+        ec = std::make_error_code(std::errc::bad_message);
+        Log::Debug(
+            "Sections out of stream (offset: {:#x}, size: {:#x}, stream size: {:#x}) [{}]",
+            offset,
+            sectionsSize,
+            streamSize,
+            ec);
+        return;
+    }
+
     imageSectionHeader.resize(imageFileHeader.NumberOfSections);
-    ReadChunk(stream, imageSectionHeader, ec);
+    ReadChunkAt(stream, offset, imageSectionHeader, ec);
     if (ec)
     {
         Log::Debug("Failed to read sections [{}]", ec);
@@ -557,13 +578,39 @@ PeParser::PeParser(ByteStream& stream, PeLayout layout, std::error_code& ec)
 
     if (m_imageFileHeader)
     {
+        // The optional header follows the NT header: it is read at the stream position left by ParseImageFileHeader
         ::ParseImageOptionalHeader(m_stream, *m_imageFileHeader, m_imageOptionalHeader, ec);
         if (ec)
         {
             ec.clear();
         }
 
-        ::ParseImageSections(m_stream, *m_imageFileHeader, m_imageSectionsHeaders, ec);
+        // Like the loader, the sections are at SizeOfOptionalHeader whatever the structure read: a padded header, or a
+        // short one whose sections overlap its data directories, must not make them differ from what Windows maps
+        if (m_imageOptionalHeader)
+        {
+            const uint64_t optionalHeaderSize = std::visit(
+                [](const auto& optionalHeader) -> uint64_t { return sizeof(optionalHeader); }, *m_imageOptionalHeader);
+            if (m_imageFileHeader->SizeOfOptionalHeader != optionalHeaderSize)
+            {
+                Log::Warn(
+                    "Unusual PE optional header size: {} instead of {}",
+                    m_imageFileHeader->SizeOfOptionalHeader,
+                    optionalHeaderSize);
+            }
+        }
+
+        // A negative e_lfanew should have failed the NT header read: kept as a fail-closed guard
+        if (m_imageDosHeader.e_lfanew < 0)
+        {
+            Log::Debug("Invalid e_lfanew (value: {}), sections not read", m_imageDosHeader.e_lfanew);
+            return;
+        }
+
+        // At most 2^31 + 24 + 0xFFFF: no overflow in uint64_t
+        const uint64_t sectionsOffset = static_cast<uint64_t>(m_imageDosHeader.e_lfanew)
+            + sizeof(ImageNtHeaderFixedSize) + m_imageFileHeader->SizeOfOptionalHeader;
+        ::ParseImageSections(m_stream, m_streamSize, sectionsOffset, *m_imageFileHeader, m_imageSectionsHeaders, ec);
         if (ec)
         {
             m_imageSectionsHeaders.clear();

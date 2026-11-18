@@ -137,6 +137,9 @@ source_group(RunningCode FILES ${SRC_RUNNINGCODE})
 set(SRC_AUTHENTICODE "authenticode_test.cpp")
 source_group(Authenticode FILES ${SRC_AUTHENTICODE})
 
+set(SRC_FILEFORMAT "pe_parser_test.cpp")
+source_group(FileFormat FILES ${SRC_FILEFORMAT})
+
 set(SRC_LOCATIONS "locations.cpp")
 source_group(Locations FILES ${SRC_LOCATIONS})
 
@@ -197,6 +200,7 @@ add_library(OrcLibTest
         ${SRC_INOUT_STRUCTUREDOUTPUT}
         ${SRC_RUNNINGCODE}
         ${SRC_AUTHENTICODE}
+        ${SRC_FILEFORMAT}
         ${SRC_LOCATIONS}
         ${SRC_YARA}
         ${SRC_INOUT_TABLEOUTPUT}
