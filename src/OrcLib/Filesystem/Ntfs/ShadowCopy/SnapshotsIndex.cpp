@@ -97,24 +97,31 @@ void ReadSnapshotsInformation(
         ReadChunkAt(stream, (*diffAreaInfoIt)->ApplicationInfoOffset(), applicationInfoBuffer, ec);
         if (ec)
         {
-            Log::Debug("Failed to process ShadowCopy root index: failed to read ApplicationInformation [{}]", ec);
-            return;
+            Log::Error(
+                "Ignored ShadowCopy snapshot: failed to read ApplicationInformation (guid: {}) [{}]",
+                snapshotInfo->Guid(),
+                ec);
+            ec.clear();
+            continue;
         }
 
         ApplicationInformation applicationInfo;
         ApplicationInformation::Parse(applicationInfoBuffer, applicationInfo, ec);
         if (ec)
         {
-            Log::Debug("Failed to process ShadowCopy root index: failed to parse ApplicationInformation [{}]", ec);
-            return;
+            Log::Error(
+                "Ignored ShadowCopy snapshot: failed to parse ApplicationInformation (guid: {}) [{}]",
+                snapshotInfo->Guid(),
+                ec);
+            ec.clear();
+            continue;
         }
 
         auto vssLocalInfo = applicationInfo.Get<ApplicationInformation::VssLocalInfo>();
         if (!vssLocalInfo)
         {
-            Log::Debug("Failed to process ShadowCopy root index: no VssLocalInfo");
-            ec = std::make_error_code(std::errc::not_supported);
-            return;
+            Log::Error("Ignored ShadowCopy snapshot: no VssLocalInfo (guid: {})", snapshotInfo->Guid());
+            continue;
         }
 
         snapshots.emplace_back(*snapshotInfo, **diffAreaInfoIt, std::move(*vssLocalInfo));

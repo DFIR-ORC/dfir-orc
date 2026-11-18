@@ -660,6 +660,8 @@ source_group(Filesystem
 set(SRC_STREAM
     "Stream/BasicStreamReader.h"
     "Stream/BufferStreamConcept.h"
+    "Stream/BufferStreamReader.h"
+    "Stream/BufferStreamReader.cpp"
     "Stream/ByteStreamConcept.h"
     "Stream/PageFaultMapping.h"
     "Stream/PageFaultMapping.cpp"
