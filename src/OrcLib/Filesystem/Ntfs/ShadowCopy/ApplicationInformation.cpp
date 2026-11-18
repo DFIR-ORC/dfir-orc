@@ -51,9 +51,9 @@ const GUID ApplicationInformation::VssLocalInfo::kMicrosoftHiddenGuid =
 
 void ApplicationInformation::Parse(BufferView buffer, ApplicationInformation& info, std::error_code& ec)
 {
-    if (buffer.size() < sizeof(ApplicationInformation::kBlockSize))
+    if (buffer.size() < sizeof(ApplicationInformation::Layout))
     {
-        Log::Debug("Failed to parse VSS ApplicationInfo: invalid size");
+        Log::Debug("Failed to parse VSS ApplicationInfo: invalid size ({} bytes)", buffer.size());
         ec = std::make_error_code(std::errc::message_size);
         return;
     }

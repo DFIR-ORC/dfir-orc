@@ -54,5 +54,16 @@ public:
         Assert::AreEqual(std::wstring(L"MACHINE"), info.MachineString());
         Assert::AreEqual(std::wstring(L"SVC"), info.ServiceString());
     }
+
+    // A buffer shorter than the fixed header must be rejected before the header is read
+    TEST_METHOD(ShortBufferIsRejected)
+    {
+        const std::vector<uint8_t> buffer(sizeof(ApplicationInformation::Layout) - 1, 0);
+
+        ApplicationInformation info;
+        std::error_code ec;
+        ApplicationInformation::Parse(BufferView(buffer), info, ec);
+        Assert::IsTrue(ec == std::errc::message_size);
+    }
 };
 }  // namespace Orc::Test
