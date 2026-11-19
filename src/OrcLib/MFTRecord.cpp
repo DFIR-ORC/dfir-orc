@@ -741,15 +741,16 @@ HRESULT MFTRecord::ParseAttribute(
             const bool isSymLink = ReparsePointAttribute::IsSymbolicLink(flags);
             const bool isOverlayFile = ReparsePointAttribute::IsWindowsOverlayFile(flags);
 
+            std::shared_ptr<ReparsePointAttribute> reparsePoint;
             if (isJunction)
             {
                 Log::Trace(L"Add $REPARSE_POINT (junction)");
-                pNewAttr = make_shared<JunctionReparseAttribute>(pAttribute, this);
+                reparsePoint = make_shared<JunctionReparseAttribute>(pAttribute, this);
             }
             else if (isSymLink)
             {
                 Log::Trace(L"Add $REPARSE_POINT (symlink)");
-                pNewAttr = make_shared<SymlinkReparseAttribute>(pAttribute, this);
+                reparsePoint = make_shared<SymlinkReparseAttribute>(pAttribute, this);
             }
             else if (isOverlayFile)
             {
@@ -758,21 +759,25 @@ HRESULT MFTRecord::ParseAttribute(
                 // A bad WOF header must not drop the record: it is kept as a generic reparse point and still marked
                 // as an overlay, so its $DATA read fails instead of reading the sparse stream as zeros.
                 std::error_code ec;
-                pNewAttr = make_shared<WOFReparseAttribute>(pAttribute, this, value, ec);
+                reparsePoint = make_shared<WOFReparseAttribute>(pAttribute, this, value, ec);
                 if (ec)
                 {
                     Log::Error(
                         "Failed to parse wof reparse point, kept as a generic reparse point (frn: {:#x}) [{}]",
                         GetSafeMFTSegmentNumber(),
                         ec);
-                    pNewAttr = make_shared<ReparsePointAttribute>(pAttribute, this);
+                    reparsePoint = make_shared<ReparsePointAttribute>(pAttribute, this);
                 }
             }
             else
             {
                 Log::Trace(L"Add $REPARSE_POINT (generic)");
-                pNewAttr = make_shared<ReparsePointAttribute>(pAttribute, this);
+                reparsePoint = make_shared<ReparsePointAttribute>(pAttribute, this);
             }
+
+            // Kept for ReparsePointAttribute::Parse (names of a symlink or junction), which has no volume to read
+            reparsePoint->m_nonResidentValue = std::move(nonResidentValue);
+            pNewAttr = std::move(reparsePoint);
 
             MarkReparsePoint(isJunction, isSymLink, isOverlayFile);
         }

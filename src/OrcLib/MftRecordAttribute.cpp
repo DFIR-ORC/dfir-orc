@@ -939,13 +939,12 @@ REPARSE_POINT_TYPE_AND_FLAGS Orc::ReparsePointAttribute::GetReparsePointType(Buf
 
 HRESULT ReparsePointAttribute::Parse()
 {
-    if (m_pHeader->FormCode != RESIDENT_FORM)
-        return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
-
-    m_Flags = GetReparsePointType(m_pHeader);
-
     // Bounded by the value, not the attribute record: the bytes after ValueLength are not reparse data.
-    const BufferView value = GetResidentValue(m_pHeader);
+    const BufferView value =
+        m_pHeader->FormCode == RESIDENT_FORM ? GetResidentValue(m_pHeader) : BufferView(m_nonResidentValue);
+
+    m_Flags = GetReparsePointType(value);
+
     if (value.size() < FIELD_OFFSET(REPARSE_POINT_ATTRIBUTE, Data))
     {
         Log::Debug("Forged $REPARSE_POINT: header out of bounds");

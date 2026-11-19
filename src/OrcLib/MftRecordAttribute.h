@@ -336,6 +336,9 @@ private:
     std::wstring strSubstituteName;
     std::wstring strPrintName;
 
+    // The value of a non resident attribute, read from the volume by MFTRecord::ParseAttribute (empty if it failed)
+    std::vector<uint8_t> m_nonResidentValue;
+
 public:
     ReparsePointAttribute(PATTRIBUTE_RECORD_HEADER pHeader, MFTRecord* pRecord)
         : MftRecordAttribute(pHeader, pRecord) {};

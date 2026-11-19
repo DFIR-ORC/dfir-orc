@@ -371,6 +371,58 @@ public:
         Assert::IsTrue(mftRecord.IsOverlayFile());
     }
 
+    // The names of a symlink whose reparse data does not fit in the record are read from the value the record parse
+    // read off the volume: Parse() refused a non resident value, and the symlink had no target.
+    TEST_METHOD(NonResidentSymlinkReparsePointHasItsNames)
+    {
+        const std::wstring substituteName = L"\\Device\\HarddiskVolume1\\target";
+        const std::wstring printName = L"C:\\target";
+        const USHORT substituteBytes = static_cast<USHORT>(substituteName.size() * sizeof(WCHAR));
+        const USHORT printBytes = static_cast<USHORT>(printName.size() * sizeof(WCHAR));
+        const USHORT dataLength =
+            static_cast<USHORT>(FIELD_OFFSET(REPARSE_POINT_DATA, Data) + substituteBytes + printBytes);
+        const ULONG valueLength = FIELD_OFFSET(REPARSE_POINT_ATTRIBUTE, Data) + dataLength;
+
+        // Cluster 3: the symlink reparse point, its substitute name then its print name
+        std::vector<BYTE> volume(4 * 4096, BYTE(0));
+        const size_t reparseOffset = 3 * 4096;
+        REPARSE_POINT_ATTRIBUTE* reparseValue = reinterpret_cast<REPARSE_POINT_ATTRIBUTE*>(&volume[reparseOffset]);
+        reparseValue->TypeAndFlags = IO_REPARSE_TAG_SYMLINK;
+        reparseValue->DataLength = dataLength;
+        REPARSE_POINT_DATA* reparseData = reinterpret_cast<REPARSE_POINT_DATA*>(reparseValue->Data);
+        reparseData->SubstituteNameOffset = 0;
+        reparseData->SubstituteNameLength = substituteBytes;
+        reparseData->PrintNameOffset = substituteBytes;
+        reparseData->PrintNameLength = printBytes;
+        memcpy(reparseData->Data, substituteName.c_str(), substituteBytes);
+        memcpy(reparseData->Data + substituteBytes, printName.c_str(), printBytes);
+
+        std::vector<BYTE> reparse = MakeNonresident($REPARSE_POINT, L"", 0x50);
+        ATTRIBUTE_RECORD_HEADER* header = reinterpret_cast<ATTRIBUTE_RECORD_HEADER*>(reparse.data());
+        header->Form.Nonresident.FileSize = valueLength;
+        header->Form.Nonresident.ValidDataLength = valueLength;
+        reparse[header->Form.Nonresident.MappingPairsOffset + 2] = 0x03;
+
+        std::vector<BYTE> record = MakeRecord({reparse}, false);
+        MFTRecord mftRecord;
+
+        Assert::IsTrue(SUCCEEDED(Parse(mftRecord, record, nullptr, MakeVolumeReader(volume))));
+        Assert::IsTrue(mftRecord.IsSymbolicLink());
+
+        const std::vector<AttributeListEntry>& entries = mftRecord.GetAttributeList();
+        const auto entry = std::find_if(entries.cbegin(), entries.cend(), [](const AttributeListEntry& candidate) {
+            return candidate.TypeCode() == $REPARSE_POINT;
+        });
+        Assert::IsTrue(entry != entries.cend(), L"the $REPARSE_POINT was not registered");
+
+        const std::shared_ptr<ReparsePointAttribute> symlink =
+            std::dynamic_pointer_cast<ReparsePointAttribute>(entry->Attribute());
+        Assert::IsNotNull(symlink.get());
+        Assert::IsTrue(SUCCEEDED(symlink->Parse()), L"the names of a non resident value were refused");
+        Assert::AreEqual(substituteName, symlink->SubstituteName());
+        Assert::AreEqual(printName, symlink->PrintName());
+    }
+
     // A tag this code knows nothing about is still a reparse point, and the kind flags stay off: the dump prints
     // [reparse point] alone for it, on the base record as on the child.
     TEST_METHOD(UnknownReparseTagMarksNothingButTheReparsePoint)
