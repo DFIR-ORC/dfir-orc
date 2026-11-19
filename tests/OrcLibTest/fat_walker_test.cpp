@@ -69,6 +69,28 @@ public:
         DeleteFile(m_ArchiveItem.Path.c_str());
     }
 
+    TEST_METHOD(BruteForceDeletedEntryFirstChar)
+    {
+        FatFile83 entry = {};
+        memcpy(entry.Filename, "README  ", sizeof(entry.Filename));
+        memcpy(entry.Extension, "TXT", sizeof(entry.Extension));
+        const UCHAR expected = FatWalker::ComputeDosNameChecksum(entry);
+
+        // The long name entries of the deleted file keep the checksum of its original short name
+        FatWalker::LongFilenamesByChecksums longFilenames;
+        FatWalker::LongFilename longFilename;
+        longFilename.m_Filename = L"readme.txt";
+        longFilename.m_Checksum = expected;
+        longFilenames[expected].push_back(longFilename);
+
+        entry.Filename[0] = static_cast<CHAR>(0xE5);
+        Assert::AreNotEqual(expected, FatWalker::ComputeDosNameChecksum(entry));
+
+        UCHAR checksum = 0;
+        Assert::AreEqual(S_OK, FatWalker::BruteForceDeletedEntryFirstChar(entry, longFilenames, checksum));
+        Assert::AreEqual(expected, checksum);
+    }
+
 private:
     DWORD64 m_NbFiles;
     DWORD64 m_NbFolders;
