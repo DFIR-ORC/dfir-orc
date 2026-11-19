@@ -8,6 +8,7 @@
 
 #include "StdAfx.h"
 
+#include <limits>
 #include <sstream>
 
 #include "MFTRecord.h"
@@ -286,8 +287,41 @@ MftRecordAttribute::GetNonResidentInformation(const std::shared_ptr<VolumeReader
     if (pCurAttr->m_pHeader->Form.Nonresident.LowestVcn == 0)
         m_pNonResidentInfo->DataSize = pCurAttr->m_pHeader->Form.Nonresident.FileSize;
 
+    const ULONGLONG clusterSize = pVolReader->GetBytesPerCluster();
     while (pCurAttr != NULL)
     {
+        // A continuation's extents start at its lowest vcn, whatever came before: an extension record missing before
+        // it leaves a gap, kept as zeros so the extents after it stay at their offsets
+        const LONGLONG lowestVcn = pCurAttr->m_pHeader->Form.Nonresident.LowestVcn;
+        if (clusterSize != 0 && lowestVcn >= 0
+            && static_cast<ULONGLONG>(lowestVcn) <= (std::numeric_limits<ULONGLONG>::max)() / clusterSize)
+        {
+            const ULONGLONG start = static_cast<ULONGLONG>(lowestVcn) * clusterSize;
+            if (start < m_pNonResidentInfo->ExtentsSize)
+            {
+                Log::Error(
+                    "Skipped a continuation attribute overlapping the extents before it (lowest vcn: {}, expected: {})",
+                    lowestVcn,
+                    m_pNonResidentInfo->ExtentsSize / clusterSize);
+                pCurAttr = pCurAttr->m_pContinuationAttribute.lock();
+                continue;
+            }
+
+            if (start > m_pNonResidentInfo->ExtentsSize)
+            {
+                // No ReadReport on this branch: the gap is read as zeros, this line is all that tells it
+                const ULONGLONG gapSize = start - m_pNonResidentInfo->ExtentsSize;
+                Log::Error(
+                    "Missing extents before a continuation attribute, read as zeros (lowest vcn: {}, missing: {} "
+                    "bytes)",
+                    lowestVcn,
+                    gapSize);
+                m_pNonResidentInfo->ExtentsVector.push_back(MFTUtils::NonResidentAttributeExtent(
+                    0, gapSize, gapSize, m_pNonResidentInfo->ExtentsSize / clusterSize, true));
+                m_pNonResidentInfo->ExtentsSize = start;
+            }
+        }
+
         if (FAILED(hr = MFTUtils::GetAttributeNRExtents(pCurAttr->m_pHeader, *m_pNonResidentInfo, pVolReader)))
         {
             Log::Debug(

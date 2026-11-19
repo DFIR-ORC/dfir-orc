@@ -527,6 +527,42 @@ public:
         Assert::IsNull(mftRecord.GetDataAttributes()[0]->GetDataStream(reader).get());
     }
 
+    // A continuation attribute is placed at its lowest vcn: with the extension record of vcn 1 missing, the extents of
+    // vcn 2 must still be read at offset 8192, and the missing cluster read as zeros.
+    TEST_METHOD(ContinuationIsPlacedAtItsLowestVcn)
+    {
+        constexpr ULONGLONG kCluster = 4096;
+        std::vector<BYTE> baseBytes = MakeNonresident($DATA, L"", 0x50);
+        ATTRIBUTE_RECORD_HEADER* baseHeader = reinterpret_cast<ATTRIBUTE_RECORD_HEADER*>(baseBytes.data());
+        baseHeader->Form.Nonresident.AllocatedLength = 3 * kCluster;
+        baseHeader->Form.Nonresident.FileSize = 3 * kCluster;
+        baseHeader->Form.Nonresident.ValidDataLength = 3 * kCluster;
+
+        // vcn 2, one cluster at lcn 3
+        std::vector<BYTE> lastBytes = MakeNonresident($DATA, L"", 0x50);
+        ATTRIBUTE_RECORD_HEADER* lastHeader = reinterpret_cast<ATTRIBUTE_RECORD_HEADER*>(lastBytes.data());
+        lastHeader->Form.Nonresident.LowestVcn = 2;
+        lastHeader->Form.Nonresident.HighestVcn = 2;
+        lastBytes[lastHeader->Form.Nonresident.MappingPairsOffset + 2] = 0x03;
+
+        const auto base = std::make_shared<MftRecordAttribute>(baseHeader, nullptr);
+        const auto last = std::make_shared<MftRecordAttribute>(lastHeader, nullptr);
+        Assert::IsTrue(SUCCEEDED(base->AddContinuationAttribute(last)));
+
+        const std::shared_ptr<VolumeReader> reader = std::make_shared<GeometryReader>();
+        MFTUtils::NonResidentDataAttrInfo* info = base->GetNonResidentInformation(reader);
+        Assert::IsNotNull(info);
+
+        std::vector<MFTUtils::DataSegment> segments;
+        Assert::IsTrue(SUCCEEDED(MFTUtils::GetDataSegments(*info, segments)));
+        Assert::AreEqual(size_t(3), segments.size());
+        Assert::IsTrue(segments[1].bUnallocated, L"the missing cluster must be read as zeros");
+        Assert::AreEqual(kCluster, segments[1].ullFileBasedOffset);
+        Assert::AreEqual(2 * kCluster, segments[2].ullFileBasedOffset);
+        Assert::AreEqual(3 * kCluster, segments[2].ullDiskBasedOffset);
+        Assert::IsFalse(segments[2].bUnallocated);
+    }
+
     // Only a run with no LCN field is sparse. $Boot is written '11 <count> 00': an LCN of 0 is cluster 0 and was read
     // as a hole, so $Boot was collected as zeros. A delta of 0 still names clusters; a negative LCN fails the run list.
     TEST_METHOD(RunListLcnZeroIsNotSparse)
