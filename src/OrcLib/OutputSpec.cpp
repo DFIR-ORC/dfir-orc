@@ -2397,6 +2397,28 @@ Validation ValidateRestAuth(const Upload& upload)
     return {Verdict::Ok, {}};
 }
 
+// An SMB upload connects with the configured account, or anonymously (a null session) without one. Half of the
+// credentials is a configuration error: SmbConnection refuses it at runtime, refused here at embed time too.
+Validation ValidateSmbCredentials(const Upload& upload)
+{
+    const bool isSmb = upload.Method == UploadMethod::FileCopy
+        || (upload.Method == UploadMethod::BITS && upload.bitsMode == BITSMode::SMB);
+    if (!isSmb)
+    {
+        return {Verdict::Ok, {}};
+    }
+
+    if (upload.UserName.empty() != upload.Password.empty())
+    {
+        return {
+            Verdict::Refuse,
+            L"An SMB upload (method=\"filecopy\", or \"bits\" with a file:// server) takes a 'user' and a 'password' "
+            L"together, or neither for an anonymous connection"};
+    }
+
+    return {Verdict::Ok, {}};
+}
+
 Validation ValidateProxy(const Upload& upload)
 {
     // Every rule here is REST-only: proxy_* settings reach no other uploader, and EmitProxyAdvisories
@@ -2638,6 +2660,13 @@ Orc::OutputSpec::Upload::Validation Orc::OutputSpec::Upload::Validate() const
     }
 
     if (auto v = ValidateRestAuth(*this); v.verdict != Verdict::Ok)
+    {
+        return v;
+    }
+
+    // Refused for BITS and FileCopy too, despite the TODO above: SmbConnection refuses partial credentials at
+    // runtime, so such a config cannot work
+    if (auto v = ValidateSmbCredentials(*this); v.verdict != Verdict::Ok)
     {
         return v;
     }

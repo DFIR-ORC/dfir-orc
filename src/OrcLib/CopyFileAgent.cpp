@@ -29,12 +29,8 @@ HRESULT CopyFileAgent::Initialize()
         return E_UNEXPECTED;  // FileCopy only supports synchronous operation
     }
 
-    if (!m_config.UserName.empty())
-    {
-        return OpenUploadSmbConnection(m_config, L"CopyFileAgent", m_connection);
-    }
-
-    return S_OK;
+    // Always: without 'user' and 'password' the connection is anonymous, never ORC's own identity
+    return OpenUploadSmbConnection(m_config, L"CopyFileAgent", m_connection);
 }
 
 static DWORD WINAPI CopyProgressRoutine(

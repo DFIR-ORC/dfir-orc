@@ -1987,4 +1987,87 @@ public:
     }
 };
 
+// An SMB upload (FileCopy, BITS with a file:// server) connects anonymously without credentials; half of them is
+// refused, as SmbConnection refuses it at runtime
+TEST_CLASS(UploadValidateSmbTest)
+{
+private:
+    static OutputSpec::Upload MakeSmbUpload(OutputSpec::UploadMethod method)
+    {
+        OutputSpec::Upload u;
+        u.Method = method;
+        u.Mode = OutputSpec::UploadMode::Synchronous;
+        u.bitsMode = OutputSpec::BITSMode::SMB;
+        u.ServerName = L"host.example";
+        u.RootPath = L"\\share";
+        return u;
+    }
+
+    static constexpr OutputSpec::UploadMethod kSmbMethods[] = {
+        OutputSpec::UploadMethod::FileCopy,
+        OutputSpec::UploadMethod::BITS};
+
+public:
+    TEST_METHOD(WithoutCredentialsIsOk)
+    {
+        for (const OutputSpec::UploadMethod method : kSmbMethods)
+        {
+            const auto v = MakeSmbUpload(method).Validate();
+            Assert::IsTrue(v.verdict == OutputSpec::Upload::Verdict::Ok, v.message.c_str());
+        }
+    }
+
+    TEST_METHOD(WithCredentialsIsOk)
+    {
+        for (const OutputSpec::UploadMethod method : kSmbMethods)
+        {
+            auto u = MakeSmbUpload(method);
+            u.UserName = L"ORCTEST\\orcupload";
+            u.Password = L"secret";
+            const auto v = u.Validate();
+            Assert::IsTrue(v.verdict == OutputSpec::Upload::Verdict::Ok, v.message.c_str());
+        }
+    }
+
+    TEST_METHOD(UserWithoutPasswordRefused)
+    {
+        for (const OutputSpec::UploadMethod method : kSmbMethods)
+        {
+            auto u = MakeSmbUpload(method);
+            u.UserName = L"ORCTEST\\orcupload";
+            const auto v = u.Validate();
+            Assert::IsTrue(v.verdict == OutputSpec::Upload::Verdict::Refuse, L"a 'user' without 'password' refused");
+        }
+    }
+
+    TEST_METHOD(PasswordWithoutUserRefused)
+    {
+        for (const OutputSpec::UploadMethod method : kSmbMethods)
+        {
+            auto u = MakeSmbUpload(method);
+            u.Password = L"secret";
+            const auto v = u.Validate();
+            Assert::IsTrue(v.verdict == OutputSpec::Upload::Verdict::Refuse, L"a 'password' without 'user' refused");
+        }
+    }
+
+    // The rule is scoped to SMB: BITS over HTTP(S) with a 'user' alone keeps its verdict (Warn for clear-text HTTP)
+    TEST_METHOD(BitsHttpWithUserOnlyUnchanged)
+    {
+        OutputSpec::Upload u;
+        u.Method = OutputSpec::UploadMethod::BITS;
+        u.Mode = OutputSpec::UploadMode::Synchronous;
+        u.ServerName = L"host.example";
+        u.UserName = L"ORCTEST\\orcupload";
+
+        u.bitsMode = OutputSpec::BITSMode::HTTP;
+        const auto http = u.Validate();
+        Assert::IsTrue(http.verdict == OutputSpec::Upload::Verdict::Warn, http.message.c_str());
+
+        u.bitsMode = OutputSpec::BITSMode::HTTPS;
+        const auto https = u.Validate();
+        Assert::IsTrue(https.verdict == OutputSpec::Upload::Verdict::Ok, https.message.c_str());
+    }
+};
+
 }  // namespace Orc::Test

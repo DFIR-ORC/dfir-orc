@@ -123,8 +123,9 @@ HRESULT BITSAgent::Initialize()
         return hr;
     }
 
-    // Over SMB, the connection ('net use') also lets the existence check reach the share with the credentials
-    if (m_config.bitsMode == OutputSpec::BITSMode::SMB && !m_config.UserName.empty())
+    // Over SMB, the connection ('net use') also lets the existence check reach the share with the credentials.
+    // Always opened: without 'user' and 'password' it is anonymous, never ORC's own identity
+    if (m_config.bitsMode == OutputSpec::BITSMode::SMB)
     {
         return OpenUploadSmbConnection(m_config, L"BITSAgent", m_connection);
     }

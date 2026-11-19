@@ -106,6 +106,15 @@ bool IsNtlmBlockAvailable()
     return IsSmbNtlmBlockSupported(major, build);
 }
 
+bool IsAnonymous(const std::wstring& user, const std::wstring& password)
+{
+    return user.empty() && password.empty();
+}
+
+// Fail closed on the identity: an anonymous connection (null session, 'net use \\server\share "" /user:""') is
+// asked with EMPTY strings for the user name, the domain and the password, never NULL. NULL makes NetUseAdd and
+// WNetAddConnection2 sign in with the logon session's credentials: the user running ORC, or the computer account for
+// SYSTEM on a domain-joined host, whose NTLM response a rogue or relaying server would receive.
 NetUseStatus AddWithNetUse(const std::wstring& remote, const std::wstring& user, const std::wstring& password)
 {
     std::wstring remoteName = remote;
@@ -118,8 +127,10 @@ NetUseStatus AddWithNetUse(const std::wstring& remote, const std::wstring& user,
     connection.ui2_remote = &remoteName[0];
     connection.ui2_password = secret.Get();
     connection.ui2_asg_type = USE_DISKDEV;
-    connection.ui2_username = userName.empty() ? nullptr : &userName[0];
-    connection.ui2_domainname = domain.empty() ? nullptr : &domain[0];
+    // Never empty with credentials (see AreSmbCredentialsValid), empty for a null session
+    connection.ui2_username = &userName[0];
+    // A configured 'user' without a domain keeps NULL, as before; a null session takes the empty string
+    connection.ui2_domainname = (domain.empty() && !IsAnonymous(user, password)) ? nullptr : &domain[0];
     use.useOptionsLength = static_cast<DWORD>(options.size());
     use.useOptions = options.data();
 
@@ -136,6 +147,7 @@ DWORD AddWithWNetAddConnection2(const std::wstring& remote, const std::wstring& 
     resource.dwType = RESOURCETYPE_DISK;
     resource.lpRemoteName = &remoteName[0];
 
+    // Never NULL (see AddWithNetUse): empty strings ask for a null session, NULL for the logon session's credentials
     return WNetAddConnection2W(&resource, password.c_str(), user.c_str(), CONNECT_TEMPORARY);
 }
 
@@ -165,6 +177,16 @@ std::pair<std::wstring, std::wstring> Orc::SplitSmbUserName(const std::wstring& 
     }
 
     return {user.substr(0, separator), user.substr(separator + 1)};
+}
+
+bool Orc::AreSmbCredentialsValid(const std::wstring& user, const std::wstring& password)
+{
+    if (::IsAnonymous(user, password))
+    {
+        return true;
+    }
+
+    return !password.empty() && !SplitSmbUserName(user).second.empty();
 }
 
 std::vector<uint8_t> Orc::MakeSmbBlockNtlmOption()
@@ -225,6 +247,20 @@ Result<void> SmbConnection::Open(
     SmbConnection& connection)
 {
     connection.Close();
+
+    // Fail closed: half of the credentials, or 'DOMAIN\' with no name, is a configuration error, not a request for a
+    // null session
+    if (!AreSmbCredentialsValid(user, password))
+    {
+        const auto ec = std::make_error_code(std::errc::invalid_argument);
+        Log::Debug(L"Incomplete user name or password for the connection to '{}' [{}]", remote, ec);
+        return ec;
+    }
+
+    if (::IsAnonymous(user, password))
+    {
+        Log::Debug(L"No user name and password: the connection to '{}' is anonymous (null session)", remote);
+    }
 
     if (policy == SmbNtlmPolicy::Block)
     {

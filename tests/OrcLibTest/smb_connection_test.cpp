@@ -89,6 +89,19 @@ public:
         Assert::IsTrue(Orc::SplitSmbUserName(L"\\orcupload") == Split(L"", L"orcupload"));
     }
 
+    // No credentials at all is a null session; half of them is refused, never completed by the logon session's
+    TEST_METHOD(AreSmbCredentialsValid)
+    {
+        Assert::IsTrue(Orc::AreSmbCredentialsValid(L"", L""));
+        Assert::IsTrue(Orc::AreSmbCredentialsValid(L"ORCTEST\\orcupload", L"secret"));
+        Assert::IsTrue(Orc::AreSmbCredentialsValid(L"orcupload@ORCTEST.LOCAL", L"secret"));
+
+        Assert::IsFalse(Orc::AreSmbCredentialsValid(L"ORCTEST\\orcupload", L""));
+        Assert::IsFalse(Orc::AreSmbCredentialsValid(L"", L"secret"));
+        Assert::IsFalse(Orc::AreSmbCredentialsValid(L"ORCTEST\\", L"secret"));
+        Assert::IsFalse(Orc::AreSmbCredentialsValid(L"ORCTEST\\", L""));
+    }
+
     TEST_METHOD(MakeSmbBlockNtlmOption)
     {
         const std::vector<uint8_t> option = Orc::MakeSmbBlockNtlmOption();

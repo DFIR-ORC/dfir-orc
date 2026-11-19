@@ -29,7 +29,8 @@ enum class SmbNtlmPolicy
     Block,
 };
 
-// An SMB connection ('net use') to \\server\share with explicit credentials, deleted on Close or destruction.
+// An SMB connection ('net use') to \\server\share with explicit credentials, or anonymous (a null session) without
+// them, deleted on Close or destruction. It never signs in with the logon session's credentials.
 //
 // SmbNtlmPolicy::Block asks Windows to refuse NTLM on the connection (NetUseAdd level 5 with the BLOCK_NTLM use
 // option), so a server for which no Kerberos ticket can be obtained is refused instead of receiving an NTLM
@@ -56,6 +57,7 @@ public:
 
     // 'remote' is '\\server\share'; 'user' is 'user', 'DOMAIN\user' or 'user@REALM'. Without a domain joined
     // host, Kerberos needs the 'user@REALM' form: with 'DOMAIN\user' Windows does not locate the realm.
+    // An empty user and password open a null session; partial credentials (see AreSmbCredentialsValid) are refused.
     static Result<void> Open(
         const std::wstring& remote,
         const std::wstring& user,
@@ -93,6 +95,10 @@ bool IsNetUseOptionUnsupported(DWORD status, DWORD parameterError);
 
 // 'DOMAIN\user' gives {DOMAIN, user}; a UPN ('user@REALM') or a bare name is kept whole, with no domain
 std::pair<std::wstring, std::wstring> SplitSmbUserName(const std::wstring& user);
+
+// Both empty (a null session), or a password and a user name ('DOMAIN\' alone has none): partial credentials are a
+// configuration error
+bool AreSmbCredentialsValid(const std::wstring& user, const std::wstring& password);
 
 // The NetUseAdd use options asking for NTLM to be blocked: one BLOCK_NTLM option, header then payload
 std::vector<uint8_t> MakeSmbBlockNtlmOption();

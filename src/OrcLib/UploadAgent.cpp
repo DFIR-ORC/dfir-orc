@@ -379,7 +379,7 @@ Orc::OpenUploadSmbConnection(const OutputSpec::Upload& config, std::wstring_view
         L"{} failed to add a connection to '{}' as '{}', nothing is uploaded [{}]",
         agentName,
         remote,
-        config.UserName,
+        config.UserName.empty() ? std::wstring(L"anonymous (null session)") : config.UserName,
         opened.error());
     return ToHRESULT(opened.error());
 }

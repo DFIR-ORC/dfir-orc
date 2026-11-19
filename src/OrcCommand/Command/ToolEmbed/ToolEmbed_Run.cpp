@@ -355,17 +355,21 @@ void WarnOnSmbUploadIdentity(const std::wstring& path, const std::vector<OutputS
             continue;
         }
 
+        // Already refused by Upload::Validate: a warning saying it works would contradict the refusal
+        if (upload.UserName.empty() != upload.Password.empty())
+        {
+            continue;
+        }
+
         const std::wstring share = L"\\\\" + upload.ServerName + upload.RootPath;
 
         if (upload.UserName.empty())
         {
             Log::Warn(
-                L"ToolEmbed: '{}': <upload> #{} copies to the share '{}' without a 'user' and 'password'. This works, "
-                L"but DFIR-ORC then signs in with the account it runs as: usually SYSTEM, which the share sees as "
-                L"this computer's domain account (anonymous outside a domain). Windows may send that sign-in with "
-                L"NTLM, and a fake or intercepted server receiving it can replay it to other servers of the domain "
-                L"to act as this computer. Prefer a dedicated account with only write access to the share, set "
-                L"with 'user', 'password' and authscheme=\"Kerberos\"",
+                L"ToolEmbed: '{}': <upload> #{} copies to the share '{}' without a 'user' and 'password'. DFIR-ORC "
+                L"then connects anonymously (a null session): the share must allow anonymous writes, and nothing "
+                L"about this computer's identity or the account DFIR-ORC runs as is sent. Prefer a dedicated account "
+                L"with only write access to the share, set with 'user', 'password' and authscheme=\"Kerberos\"",
                 path,
                 i + 1,
                 share);
