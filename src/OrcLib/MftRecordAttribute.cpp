@@ -925,7 +925,11 @@ HRESULT ExtendedAttribute::CleanCachedData()
 
 REPARSE_POINT_TYPE_AND_FLAGS Orc::ReparsePointAttribute::GetReparsePointType(PATTRIBUTE_RECORD_HEADER pHeader)
 {
-    const BufferView value = GetResidentValue(pHeader);
+    return GetReparsePointType(GetResidentValue(pHeader));
+}
+
+REPARSE_POINT_TYPE_AND_FLAGS Orc::ReparsePointAttribute::GetReparsePointType(BufferView value)
+{
     if (value.size() < sizeof(REPARSE_POINT_ATTRIBUTE::TypeAndFlags))
         return (REPARSE_POINT_TYPE_AND_FLAGS)0L;
 
@@ -993,12 +997,20 @@ HRESULT ReparsePointAttribute::CleanCachedData()
 }
 
 WOFReparseAttribute::WOFReparseAttribute(PATTRIBUTE_RECORD_HEADER pHeader, MFTRecord* pRecord, std::error_code& ec)
+    : WOFReparseAttribute(pHeader, pRecord, GetResidentValue(pHeader), ec)
+{
+}
+
+WOFReparseAttribute::WOFReparseAttribute(
+    PATTRIBUTE_RECORD_HEADER pHeader,
+    MFTRecord* pRecord,
+    BufferView value,
+    std::error_code& ec)
     : ReparsePointAttribute(pHeader, pRecord)
     , m_provider(Ntfs::WofProviderType::kFile)
     , m_algorithm(Ntfs::WofAlgorithm::kUnknown)
 {
     // DataLength is read from disk: the WOF header it announces must lie inside the attribute value.
-    const BufferView value = GetResidentValue(Header());
     if (value.size() < FIELD_OFFSET(REPARSE_POINT_ATTRIBUTE, Data))
     {
         Log::Debug("Forged wof $REPARSE_POINT: header out of bounds (value length: {})", value.size());

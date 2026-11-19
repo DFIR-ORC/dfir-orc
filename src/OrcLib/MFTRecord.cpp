@@ -92,6 +92,48 @@ bool IsUsableIndexRoot(const ATTRIBUTE_RECORD_HEADER* pAttribute)
 // otherwise dereference a null pointer.
 const std::vector<AttributeListEntry> kNoAttributes;
 
+// The value of a non resident $REPARSE_POINT, at most the 16 KB a reparse point can hold
+HRESULT ReadNonResidentReparseValue(
+    const std::shared_ptr<VolumeReader>& volume,
+    PATTRIBUTE_RECORD_HEADER header,
+    MFTRecord& record,
+    std::vector<uint8_t>& value)
+{
+    constexpr ULONGLONG kMaxReparseValueSize = 16 * 1024;
+
+    if (header->Form.Nonresident.LowestVcn != 0)
+    {
+        Log::Debug("Non resident $REPARSE_POINT starting at vcn {}", header->Form.Nonresident.LowestVcn);
+        return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+    }
+
+    const ULONGLONG size = header->Form.Nonresident.FileSize;
+    if (size > kMaxReparseValueSize)
+    {
+        Log::Debug("Non resident $REPARSE_POINT too large (size: {})", size);
+        return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+    }
+
+    const auto attribute = std::make_shared<MftRecordAttribute>(header, &record);
+    CBinaryBuffer buffer;
+    ULONGLONG read = 0;
+    HRESULT hr = record.ReadData(volume, attribute, 0, size, buffer, &read);
+    if (FAILED(hr))
+    {
+        Log::Debug("Failed to read a non resident $REPARSE_POINT [{}]", SystemError(hr));
+        return hr;
+    }
+
+    if (read != size || buffer.GetCount() != size)
+    {
+        Log::Debug("Short read of a non resident $REPARSE_POINT (read: {}, size: {})", read, size);
+        return HRESULT_FROM_WIN32(ERROR_HANDLE_EOF);
+    }
+
+    value.assign(buffer.GetData(), buffer.GetData() + buffer.GetCount());
+    return S_OK;
+}
+
 }  // namespace
 
 HRESULT MFTRecord::ParseRecord(
@@ -676,7 +718,25 @@ HRESULT MFTRecord::ParseAttribute(
         }
         break;
         case $REPARSE_POINT: {
-            const REPARSE_POINT_TYPE_AND_FLAGS flags = ReparsePointAttribute::GetReparsePointType(pAttribute);
+            // A non resident value is read from the volume: its tag tells a WOF file, whose $DATA alone reads as zeros
+            std::vector<uint8_t> nonResidentValue;
+            BufferView value = GetResidentValue(pAttribute);
+            if (pAttribute->FormCode == NONRESIDENT_FORM)
+            {
+                if (FAILED(hr = ::ReadNonResidentReparseValue(VolReader, pAttribute, *this, nonResidentValue)))
+                {
+                    Log::Error(
+                        "Failed to read a non resident $REPARSE_POINT, kept as a generic reparse point (frn: {:#x}) "
+                        "[{}]",
+                        GetSafeMFTSegmentNumber(),
+                        SystemError(hr));
+                    nonResidentValue.clear();
+                }
+
+                value = BufferView(nonResidentValue);
+            }
+
+            const REPARSE_POINT_TYPE_AND_FLAGS flags = ReparsePointAttribute::GetReparsePointType(value);
             const bool isJunction = ReparsePointAttribute::IsJunction(flags);
             const bool isSymLink = ReparsePointAttribute::IsSymbolicLink(flags);
             const bool isOverlayFile = ReparsePointAttribute::IsWindowsOverlayFile(flags);
@@ -698,7 +758,7 @@ HRESULT MFTRecord::ParseAttribute(
                 // A bad WOF header must not drop the record: it is kept as a generic reparse point and still marked
                 // as an overlay, so its $DATA read fails instead of reading the sparse stream as zeros.
                 std::error_code ec;
-                pNewAttr = make_shared<WOFReparseAttribute>(pAttribute, this, ec);
+                pNewAttr = make_shared<WOFReparseAttribute>(pAttribute, this, value, ec);
                 if (ec)
                 {
                     Log::Error(

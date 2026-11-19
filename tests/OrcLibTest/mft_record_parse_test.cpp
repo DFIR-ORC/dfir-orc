@@ -38,19 +38,40 @@ TEST_CLASS(MFTRecordParseTest)
     static constexpr size_t kResidentNameOffset = 0x18;  // FIELD_OFFSET(.., Form) + the resident part
     static constexpr size_t kNonresidentNameOffset = 0x48;  // FIELD_OFFSET(.., Form) + the nonresident part
 
-    // A reader carrying nothing but the geometry ParseRecord() and MultiSectorFixup() read off it.
+    // A reader carrying nothing but the geometry ParseRecord() and MultiSectorFixup() read off it, and the bytes
+    // 'read' serves when a test needs the volume.
     class GeometryReader : public VolumeReaderTest
     {
     public:
-        GeometryReader()
-            : VolumeReaderTest(nullptr, nullptr)
+        GeometryReader(ReadCallBack read = {})
+            : VolumeReaderTest(nullptr, read ? &m_read : nullptr)
+            , m_read(std::move(read))
         {
             m_BytesPerFRS = kBytesPerFRS;
             m_BytesPerSector = kBytesPerSector;
             m_BytesPerCluster = 4096;
             m_fsType = FSVBR::FSType::NTFS;
         }
+
+    private:
+        ReadCallBack m_read;
     };
+
+    // A reader serving 'volume' from offset 0, which DuplicateReader() does not carry over: a test reading through
+    // it must keep the reader alive.
+    static std::shared_ptr<VolumeReader> MakeVolumeReader(const std::vector<BYTE>& volume)
+    {
+        return std::make_shared<GeometryReader>(
+            [&volume](ULONGLONG offset, CBinaryBuffer& data, ULONGLONG bytesToRead, ULONGLONG& bytesRead) {
+                bytesRead = 0;
+                if (offset > volume.size() || bytesToRead > volume.size() - offset)
+                    return HRESULT_FROM_WIN32(ERROR_HANDLE_EOF);
+
+                memcpy(data.GetData(), volume.data() + offset, static_cast<size_t>(bytesToRead));
+                bytesRead = bytesToRead;
+                return S_OK;
+            });
+    }
 
     static std::vector<BYTE>
     MakeResident(ATTRIBUTE_TYPE_CODE type, const std::wstring& name, DWORD recordLength, DWORD valueLength)
@@ -177,9 +198,12 @@ TEST_CLASS(MFTRecordParseTest)
         StampUpdateSequence(record);
     }
 
-    static HRESULT Parse(MFTRecord& mftRecord, std::vector<BYTE>& record, MFTRecord* baseRecord = nullptr)
+    static HRESULT Parse(
+        MFTRecord& mftRecord,
+        std::vector<BYTE>& record,
+        MFTRecord* baseRecord = nullptr,
+        std::shared_ptr<VolumeReader> reader = std::make_shared<GeometryReader>())
     {
-        const std::shared_ptr<VolumeReader> reader = std::make_shared<GeometryReader>();
         return mftRecord.ParseRecord(
             reader, reinterpret_cast<PFILE_RECORD_SEGMENT_HEADER>(record.data()), kBytesPerFRS, baseRecord);
     }
@@ -317,6 +341,32 @@ public:
         MFTRecord mftRecord;
 
         Assert::IsTrue(SUCCEEDED(Parse(mftRecord, record)));
+        Assert::IsTrue(mftRecord.HasReparsePoint());
+        Assert::IsTrue(mftRecord.IsOverlayFile());
+    }
+
+    // A $REPARSE_POINT can be non resident: its tag must be read from the volume, else a WOF file is not seen as one
+    // and its sparse $DATA reads as zeros. The value sits in cluster 3 of the test volume.
+    TEST_METHOD(NonResidentWofReparsePointIsRead)
+    {
+        // Cluster 3: the tag then 16 bytes of WOF header (version 1, file provider, provider version 1, XPRESS4K)
+        std::vector<BYTE> volume(4 * 4096, BYTE(0));
+        const size_t reparseOffset = 3 * 4096;
+        *reinterpret_cast<ULONG*>(&volume[reparseOffset]) = IO_REPARSE_TAG_WOF;
+        *reinterpret_cast<USHORT*>(&volume[reparseOffset + 4]) = 16;
+        const ULONG wofHeader[4] = {1, 2, 1, 0};
+        memcpy(&volume[reparseOffset + 8], wofHeader, sizeof(wofHeader));
+
+        std::vector<BYTE> reparse = MakeNonresident($REPARSE_POINT, L"", 0x50);
+        ATTRIBUTE_RECORD_HEADER* header = reinterpret_cast<ATTRIBUTE_RECORD_HEADER*>(reparse.data());
+        header->Form.Nonresident.FileSize = 24;
+        header->Form.Nonresident.ValidDataLength = 24;
+        reparse[header->Form.Nonresident.MappingPairsOffset + 2] = 0x03;
+
+        std::vector<BYTE> record = MakeRecord({reparse}, false);
+        MFTRecord mftRecord;
+
+        Assert::IsTrue(SUCCEEDED(Parse(mftRecord, record, nullptr, MakeVolumeReader(volume))));
         Assert::IsTrue(mftRecord.HasReparsePoint());
         Assert::IsTrue(mftRecord.IsOverlayFile());
     }
