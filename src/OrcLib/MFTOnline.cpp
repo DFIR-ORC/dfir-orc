@@ -325,6 +325,13 @@ HRESULT MFTOnline::GetMFTExtents(const CBinaryBuffer& buffer)
         return E_FAIL;
     }
 
+    // A resident $DATA has no run list: GetAttributeNRExtents() would misread its value as nonresident fields
+    if (dataAttribute->IsResident())
+    {
+        Log::Debug("Invalid $MFT record 0: its $DATA attribute is resident");
+        return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+    }
+
     hr = MFTUtils::GetAttributeNRExtents(dataAttribute->Header(), m_MFT0Info, m_pVolReader);
     if (FAILED(hr))
     {

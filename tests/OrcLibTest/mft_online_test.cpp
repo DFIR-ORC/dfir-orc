@@ -159,6 +159,21 @@ std::vector<BYTE> MakeData(LONGLONG lowestVcn, LONGLONG highestVcn, const std::v
     return bytes;
 }
 
+// A resident $DATA attribute record holding 'value' at offset 0x18.
+std::vector<BYTE> MakeResidentData(const std::vector<BYTE>& value)
+{
+    constexpr USHORT kValueOffset = 0x18;
+    std::vector<BYTE> bytes(kValueOffset + ((value.size() + 7) & ~size_t(7)), BYTE(0));
+    ATTRIBUTE_RECORD_HEADER* header = reinterpret_cast<ATTRIBUTE_RECORD_HEADER*>(bytes.data());
+    header->TypeCode = $DATA;
+    header->RecordLength = static_cast<ULONG>(bytes.size());
+    header->FormCode = RESIDENT_FORM;
+    header->Form.Resident.ValueLength = static_cast<ULONG>(value.size());
+    header->Form.Resident.ValueOffset = kValueOffset;
+    memcpy(bytes.data() + kValueOffset, value.data(), value.size());
+    return bytes;
+}
+
 // $MFT record 0 holding 'attributes', its update sequence stamped so that MultiSectorFixup() accepts it.
 std::vector<BYTE> MakeMftRecord0(const std::vector<std::vector<BYTE>>& attributes)
 {
@@ -286,6 +301,39 @@ public:
 
         // The base run list was decoded: the failure is the continuation's, not GetAttributeNRExtents() on the base
         Assert::AreEqual(size_t(1), mft.GetMftInfo().ExtentsVector.size());
+    }
+
+    // Record 0 of $MFT with a resident $DATA: Initialize() must refuse it before any run list decode, which only an
+    // _ASSERT (compiled out in release) guarded.
+    TEST_METHOD(InitializeFailsOnResidentMftData)
+    {
+        // The value, misread as nonresident fields, holds MappingPairsOffset 0x40 and a valid run list there: without
+        // the guard GetAttributeNRExtents() decodes it into an extent
+        constexpr ULONGLONG kMftLcn = 0x20;
+        std::vector<BYTE> value(0x30, BYTE(0));
+        value[0x20 - 0x18] = 0x40;
+        const std::vector<BYTE> pairs = {0x11, 0x10, static_cast<BYTE>(kMftLcn), 0x00};
+        std::copy(std::cbegin(pairs), std::cend(pairs), std::begin(value) + (0x40 - 0x18));
+        const std::vector<BYTE> data = MakeResidentData(value);
+
+        std::vector<BYTE> image(0x50000, BYTE(0));
+        const std::vector<BYTE> record0 = MakeMftRecord0({data});
+        memcpy(image.data() + kMftLcn * kBytesPerCluster, record0.data(), record0.size());
+        for (ULONG index = 1; index < 8; ++index)
+        {
+            const std::vector<BYTE> record = MakeRecord(index);
+            memcpy(image.data() + kMftLcn * kBytesPerCluster + index * kBytesPerFRS, record.data(), record.size());
+        }
+
+        PackedBootSector bootSector = {};
+        bootSector.MftStartLcn = kMftLcn;
+        bootSector.Mft2StartLcn = kMftLcn;  // $MFTMirr is $MFT: the four records match
+        auto reader = std::make_shared<MemoryVolumeReader>(std::move(image));
+        reader->SetBootSector(bootSector);
+
+        MFTOnline mft(reader);
+        Assert::AreEqual(HRESULT_FROM_WIN32(ERROR_INVALID_DATA), mft.Initialize());
+        Assert::IsTrue(mft.GetMftInfo().ExtentsVector.empty());
     }
 };
 
