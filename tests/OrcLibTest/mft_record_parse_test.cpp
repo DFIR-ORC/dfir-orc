@@ -309,6 +309,18 @@ public:
         }
     }
 
+    // A WOF reparse point that fails to parse, here too short for its header, must not drop the record: the file
+    // stays listed, still marked as an overlay so its data is not read as the zeros of its sparse $DATA.
+    TEST_METHOD(BadWofReparsePointKeepsTheRecord)
+    {
+        std::vector<BYTE> record = MakeRecord({MakeReparsePoint(IO_REPARSE_TAG_WOF, 48, 16)}, false);
+        MFTRecord mftRecord;
+
+        Assert::IsTrue(SUCCEEDED(Parse(mftRecord, record)));
+        Assert::IsTrue(mftRecord.HasReparsePoint());
+        Assert::IsTrue(mftRecord.IsOverlayFile());
+    }
+
     // A tag this code knows nothing about is still a reparse point, and the kind flags stay off: the dump prints
     // [reparse point] alone for it, on the base record as on the child.
     TEST_METHOD(UnknownReparseTagMarksNothingButTheReparsePoint)

@@ -695,12 +695,17 @@ HRESULT MFTRecord::ParseAttribute(
             {
                 Log::Trace(L"Add $REPARSE_POINT (overlay)");
 
+                // A bad WOF header must not drop the record: it is kept as a generic reparse point and still marked
+                // as an overlay, so its $DATA read fails instead of reading the sparse stream as zeros.
                 std::error_code ec;
                 pNewAttr = make_shared<WOFReparseAttribute>(pAttribute, this, ec);
                 if (ec)
                 {
-                    Log::Debug("Failed to parse wof reparse point [{}]", ec);
-                    return E_FAIL;
+                    Log::Error(
+                        "Failed to parse wof reparse point, kept as a generic reparse point (frn: {:#x}) [{}]",
+                        GetSafeMFTSegmentNumber(),
+                        ec);
+                    pNewAttr = make_shared<ReparsePointAttribute>(pAttribute, this);
                 }
             }
             else
