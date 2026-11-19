@@ -994,6 +994,7 @@ HRESULT ReparsePointAttribute::CleanCachedData()
 
 WOFReparseAttribute::WOFReparseAttribute(PATTRIBUTE_RECORD_HEADER pHeader, MFTRecord* pRecord, std::error_code& ec)
     : ReparsePointAttribute(pHeader, pRecord)
+    , m_provider(Ntfs::WofProviderType::kFile)
     , m_algorithm(Ntfs::WofAlgorithm::kUnknown)
 {
     // DataLength is read from disk: the WOF header it announces must lie inside the attribute value.
@@ -1026,6 +1027,7 @@ WOFReparseAttribute::WOFReparseAttribute(PATTRIBUTE_RECORD_HEADER pHeader, MFTRe
         return;
     }
 
+    m_provider = wofHeader.value().Provider();
     m_algorithm = wofHeader.value().CompressionFormat();
 };
 
@@ -1034,6 +1036,12 @@ HRESULT WOFReparseAttribute::GetStreams(
     std::shared_ptr<ByteStream>& rawStream,
     std::shared_ptr<ByteStream>& dataStream)
 {
+    if (m_provider != Ntfs::WofProviderType::kFile)
+    {
+        Log::Debug("WOF WIM provider: the content is in a WIM file outside the volume, not read");
+        return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+    }
+
     auto baseRecord = GetBaseRecord();
     if (!baseRecord)
     {

@@ -39,6 +39,12 @@ Result<WofReparsePoint> WofReparsePoint::Parse(const WofReparsePoint::Layout& la
         return std::errc::bad_message;
     }
 
+    // A WIMBoot file (WIM provider) keeps its content in a WIM file outside the volume: no compression format
+    if (layout.provider == std::underlying_type_t<WofProviderType>(WofProviderType::kWim))
+    {
+        return WofReparsePoint(layout);
+    }
+
     if (layout.provider != std::underlying_type_t<WofProviderType>(WofProviderType::kFile))
     {
         Log::Debug("Failed to parse wof reparse point: unsupported provider (provider: {})", layout.provider);
@@ -61,7 +67,8 @@ WofReparsePoint::WofReparsePoint(const WofReparsePoint::Layout& header)
     m_version = header.version;
     m_provider = static_cast<WofProviderType>(header.provider);
     m_providerVersion = header.providerVersion;
-    m_compressionFormat = static_cast<WofAlgorithm>(header.compressionFormat);
+    m_compressionFormat = m_provider == WofProviderType::kFile ? static_cast<WofAlgorithm>(header.compressionFormat)
+                                                               : WofAlgorithm::kUnknown;
 }
 
 uint32_t WofReparsePoint::Version() const

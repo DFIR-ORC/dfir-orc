@@ -16,6 +16,7 @@
 #include "DataDetails.h"
 #include "MFTUtils.h"
 #include "CryptoHashStream.h"
+#include "Filesystem/Ntfs/Attribute/ReparsePoint/WofReparsePoint.h"
 #include "Filesystem/Ntfs/Compression/WofAlgorithm.h"
 #include "Utils/BufferView.h"
 
@@ -374,6 +375,7 @@ class WOFReparseAttribute : public ReparsePointAttribute
 public:
     WOFReparseAttribute(PATTRIBUTE_RECORD_HEADER pHeader, MFTRecord* pRecord, std::error_code& ec);
 
+    Ntfs::WofProviderType Provider() const { return m_provider; }
     Ntfs::WofAlgorithm Algorithm() const { return m_algorithm; }
 
     HRESULT GetStreams(
@@ -382,6 +384,7 @@ public:
         std::shared_ptr<ByteStream>& dataStream);
 
 private:
+    Ntfs::WofProviderType m_provider;
     Ntfs::WofAlgorithm m_algorithm;
 };
 
