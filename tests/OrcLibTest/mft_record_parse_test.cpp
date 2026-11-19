@@ -73,6 +73,44 @@ TEST_CLASS(MFTRecordParseTest)
             });
     }
 
+    // A reader serving 'volume' from where Seek() left it, the way a VolumeStreamReader reads: the positionless Read()
+    // of VolumeReaderTest always reads offset 0.
+    class SeekingVolumeReader : public GeometryReader
+    {
+    public:
+        SeekingVolumeReader(const std::vector<BYTE>& volume)
+            : GeometryReader(
+                  [&volume](ULONGLONG offset, CBinaryBuffer& data, ULONGLONG bytesToRead, ULONGLONG& bytesRead) {
+                      bytesRead = 0;
+                      if (offset > volume.size() || bytesToRead > volume.size() - offset)
+                          return HRESULT_FROM_WIN32(ERROR_HANDLE_EOF);
+
+                      memcpy(data.GetData(), volume.data() + offset, static_cast<size_t>(bytesToRead));
+                      bytesRead = bytesToRead;
+                      return S_OK;
+                  })
+        {
+        }
+
+        HRESULT Seek(ULONGLONG offset) override
+        {
+            m_position = offset;
+            return S_OK;
+        }
+
+        HRESULT Read(CBinaryBuffer& data, ULONGLONG bytesToRead, ULONGLONG& bytesRead) override
+        {
+            HRESULT hr = GeometryReader::Read(m_position, data, bytesToRead, bytesRead);
+            m_position += bytesRead;
+            return hr;
+        }
+
+        using GeometryReader::Read;
+
+    private:
+        ULONGLONG m_position = 0;
+    };
+
     static std::vector<BYTE>
     MakeResident(ATTRIBUTE_TYPE_CODE type, const std::wstring& name, DWORD recordLength, DWORD valueLength)
     {
@@ -602,6 +640,70 @@ public:
         MFTUtils::NonResidentDataAttrInfo overflow;
         Assert::IsTrue(FAILED(
             decode({0x11, 0x01, 0x01, 0x81, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F}, 1, overflow)));
+    }
+
+    // The valid data length counts decoded bytes. It was applied to the compressed bytes of the unit holding it: a unit
+    // stored as raw chunks (a 2-byte header each) lost the last 2 * 4 bytes before it, read as zeros (DATA-309). The
+    // unit: 4 raw chunks over 5 clusters at lcn 2, then 11 sparse clusters; the valid data length is inside chunk 3.
+    TEST_METHOD(CompressedValidDataLengthCutsTheDecodedData)
+    {
+        constexpr ULONGLONG kCluster = 4096;
+        constexpr size_t kChunk = 4096;
+        constexpr size_t kChunkCount = 4;
+        constexpr ULONGLONG kFileSize = kChunkCount * kChunk;
+        constexpr ULONGLONG kValidDataSize = 3 * kChunk + 100;
+
+        std::vector<BYTE> volume(8 * kCluster, BYTE(0));
+        std::vector<BYTE> expected(static_cast<size_t>(kFileSize), BYTE(0));
+        for (size_t chunk = 0; chunk < kChunkCount; ++chunk)
+        {
+            // An uncompressed chunk header: 4096 + 2 - 3 in the low 12 bits, the compressed bit clear
+            const size_t header = 2 * kCluster + chunk * (kChunk + 2);
+            volume[header] = 0xFF;
+            volume[header + 1] = 0x3F;
+            for (size_t i = 0; i < kChunk; ++i)
+            {
+                const BYTE value = static_cast<BYTE>((chunk * kChunk + i) % 251 + 1);
+                volume[header + 2 + i] = value;
+                if (chunk * kChunk + i < kValidDataSize)
+                {
+                    expected[chunk * kChunk + i] = value;
+                }
+            }
+        }
+
+        std::vector<BYTE> dataBytes = MakeNonresident($DATA, L"", 0x50);
+        ATTRIBUTE_RECORD_HEADER* header = reinterpret_cast<ATTRIBUTE_RECORD_HEADER*>(dataBytes.data());
+        header->Flags = 0x0001;  // LZNT1, within ATTRIBUTE_FLAG_COMPRESSION_MASK
+        header->Form.Nonresident.CompressionUnit = 4;
+        header->Form.Nonresident.HighestVcn = 15;
+        header->Form.Nonresident.AllocatedLength = 16 * kCluster;
+        header->Form.Nonresident.FileSize = kFileSize;
+        header->Form.Nonresident.ValidDataLength = kValidDataSize;
+        const BYTE runs[] = {0x11, 0x05, 0x02, 0x01, 0x0B, 0x00};
+        std::copy(std::cbegin(runs), std::cend(runs), dataBytes.begin() + header->Form.Nonresident.MappingPairsOffset);
+
+        const auto attribute = std::make_shared<MftRecordAttribute>(header, nullptr);
+        const std::shared_ptr<VolumeReader> reader = std::make_shared<SeekingVolumeReader>(volume);
+        std::shared_ptr<ByteStream> rawStream;
+        std::shared_ptr<ByteStream> dataStream;
+        Assert::IsTrue(SUCCEEDED(attribute->GetStreams(reader, rawStream, dataStream)));
+        Assert::IsNotNull(dataStream.get());
+        Assert::AreEqual(kFileSize, dataStream->GetSize());
+
+        std::vector<BYTE> data(static_cast<size_t>(kFileSize), BYTE(0xCC));
+        ULONGLONG read = 0;
+        Assert::IsTrue(SUCCEEDED(dataStream->Read(data.data(), data.size(), &read)));
+        Assert::AreEqual(kFileSize, read);
+
+        const size_t validEnd = static_cast<size_t>(kValidDataSize);
+        Assert::IsTrue(
+            std::equal(expected.cbegin() + validEnd - 16, expected.cbegin() + validEnd, data.cbegin() + validEnd - 16),
+            L"the bytes before the valid data length must be the stored ones");
+        Assert::IsTrue(
+            std::all_of(data.cbegin() + validEnd, data.cend(), [](BYTE value) { return value == 0; }),
+            L"the bytes from the valid data length on must be zeros");
+        Assert::IsTrue(data == expected);
     }
 };
 
