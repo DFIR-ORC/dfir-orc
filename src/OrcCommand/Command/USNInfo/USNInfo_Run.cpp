@@ -210,6 +210,7 @@ HRESULT Main::Run()
                 continue;
             }
 
+            // Critical although the loop goes on: a volume that is not walked must always be raised
             Log::Critical(L"Failed to init walk for volume '{}' [{}]", loc->GetLocation(), SystemError(hr));
             continue;
         }
