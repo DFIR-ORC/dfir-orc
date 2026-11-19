@@ -424,6 +424,47 @@ public:
         Assert::IsNull(dataStream.get());
         Assert::IsNull(mftRecord.GetDataAttributes()[0]->GetDataStream(reader).get());
     }
+
+    // Only a run with no LCN field is sparse. $Boot is written '11 <count> 00': an LCN of 0 is cluster 0 and was read
+    // as a hole, so $Boot was collected as zeros. A delta of 0 still names clusters; a negative LCN fails the run list.
+    TEST_METHOD(RunListLcnZeroIsNotSparse)
+    {
+        // The cluster size of GeometryReader
+        constexpr ULONGLONG kCluster = 4096;
+        const std::shared_ptr<VolumeReader> reader = std::make_shared<GeometryReader>();
+        const auto decode =
+            [&reader](std::initializer_list<BYTE> runs, LONGLONG highestVcn, MFTUtils::NonResidentDataAttrInfo& info) {
+                std::vector<BYTE> bytes = MakeNonresident($DATA, L"", 0x60);
+                ATTRIBUTE_RECORD_HEADER* header = reinterpret_cast<ATTRIBUTE_RECORD_HEADER*>(bytes.data());
+                std::fill(bytes.begin() + header->Form.Nonresident.MappingPairsOffset, bytes.end(), BYTE(0));
+                std::copy(runs.begin(), runs.end(), bytes.begin() + header->Form.Nonresident.MappingPairsOffset);
+                header->Form.Nonresident.HighestVcn = highestVcn;
+                return MFTUtils::GetAttributeNRExtents(header, info, reader);
+            };
+
+        MFTUtils::NonResidentDataAttrInfo boot;
+        Assert::IsTrue(SUCCEEDED(decode({0x11, 0x02, 0x00}, 1, boot)));
+        Assert::AreEqual(size_t(1), boot.ExtentsVector.size());
+        Assert::IsFalse(boot.ExtentsVector[0].bZero);
+        Assert::AreEqual(ULONGLONG(0), boot.ExtentsVector[0].DiskOffset);
+        Assert::AreEqual(2 * kCluster, boot.ExtentsVector[0].DataSize);
+
+        // lcn 2, then a delta of 0 (lcn 2 again), then a run with no LCN field
+        MFTUtils::NonResidentDataAttrInfo runs;
+        Assert::IsTrue(SUCCEEDED(decode({0x11, 0x01, 0x02, 0x11, 0x01, 0x00, 0x01, 0x01}, 2, runs)));
+        Assert::AreEqual(size_t(3), runs.ExtentsVector.size());
+        Assert::IsFalse(runs.ExtentsVector[1].bZero);
+        Assert::AreEqual(2 * kCluster, runs.ExtentsVector[1].DiskOffset);
+        Assert::IsTrue(runs.ExtentsVector[2].bZero);
+
+        MFTUtils::NonResidentDataAttrInfo negative;
+        Assert::IsTrue(FAILED(decode({0x11, 0x01, 0xFF}, 0, negative)));
+
+        // lcn 1, then the largest 8-byte delta: the sum overflows
+        MFTUtils::NonResidentDataAttrInfo overflow;
+        Assert::IsTrue(FAILED(
+            decode({0x11, 0x01, 0x01, 0x81, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F}, 1, overflow)));
+    }
 };
 
 }  // namespace Orc::Test

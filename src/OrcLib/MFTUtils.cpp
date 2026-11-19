@@ -150,12 +150,24 @@ HRESULT MFTUtils::GetAttributeNRExtents(
         //      CurrentVcn to NextVcn-1 are unallocated.
 
         NextVcn = CurrentVcn + ClusterCount;
+
+        // CurrentLcn stays in [0, max / BytesPerCluster]: only a positive delta can overflow it
+        if (DeltaLcn > 0 && CurrentLcn > (std::numeric_limits<LONGLONG>::max)() - DeltaLcn)
+        {
+            Log::Debug("Invalid DataRun entry (lcn: {}, delta: {}, overflow)", CurrentLcn, DeltaLcn);
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        }
+
         CurrentLcn += DeltaLcn;
-        //
-        // If Current LCN becomes zero, it means that everything from CurrentVcn to NextVcn-1
-        // is unallocated, so pad it up with zero's
-        //
-        if (bSparseRun || 0 == CurrentLcn || DeltaLcn == 0)
+        if (CurrentLcn < 0 || CurrentLcn > (std::numeric_limits<LONGLONG>::max)() / BytesPerCluster)
+        {
+            Log::Debug("Invalid DataRun entry (lcn: {})", CurrentLcn);
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        }
+
+        // A run is sparse only when it has no LCN field. An LCN of 0 is the first cluster, where $Boot starts
+        // (Windows writes its run as '11 <count> 00'), and a delta of 0 still names clusters.
+        if (bSparseRun)
         {
             // Account the hole in cluster units: the extent pushed below is sized with BytesPerCluster, so
             // using BytesPerFRS here made TotalBytes/ExtentsSize disagree with the extents it describes.
