@@ -78,6 +78,22 @@ bool IsRecordInUseOrResident(const MFTRecord& record)
     return true;
 }
 
+// True when one of the child records of 'record' could not be parsed
+bool HasUnparsedChild(
+    const std::unordered_set<MFTUtils::SafeMFTSegmentNumber>& unparsedRecords,
+    const MFTRecord& record)
+{
+    for (const auto& child : record.GetChildRecords())
+    {
+        if (unparsedRecords.find(child.first) != std::cend(unparsedRecords))
+        {
+            return true;
+        }
+    }
+
+    return false;
+}
+
 }  // namespace
 
 // Number of items in the VirtualStore
@@ -1156,6 +1172,14 @@ HRESULT MFTWalker::SimpleCallCallbackForRecord(MFTRecord* pRecord, bool& bFreeRe
     {
         m_dwWalkedItems++;
 
+        // No Status column on this branch: the incomplete record is reported here
+        if (::HasUnparsedChild(m_unparsedRecords, *pRecord))
+        {
+            Log::Error(
+                "Record {:#x} is incomplete: a child record holding its attributes could not be parsed",
+                NtfsFullSegmentNumber(&pRecord->GetFileReferenceNumber()));
+        }
+
         m_Callbacks.ElementCallback(m_pVolReader, pRecord);
 
         if (m_Callbacks.I30Callback && pRecord->IsDirectory())
@@ -1191,6 +1215,23 @@ HRESULT MFTWalker::FullCallCallbackForRecord(MFTRecord* pRecord, bool& bFreeReco
     if (!pRecord->HasCallbackBeenCalled())
     {
         m_dwWalkedItems++;
+
+        // Its data attribute was in a child that could not be parsed: listed by its names, with no data, rather than
+        // not at all. No Status column on this branch: the incomplete record is reported here, once.
+        const bool hasUnparsedChild = ::HasUnparsedChild(m_unparsedRecords, *pRecord);
+        const bool listedWithoutData = hasUnparsedChild && pRecord->m_DataAttrList.empty() && !pRecord->IsDirectory();
+        if (listedWithoutData)
+        {
+            Log::Error(
+                "Record {:#x} listed without data: a child record holding its attributes could not be parsed",
+                NtfsFullSegmentNumber(&pRecord->GetFileReferenceNumber()));
+        }
+        else if (hasUnparsedChild)
+        {
+            Log::Error(
+                "Record {:#x} is incomplete: a child record holding its attributes could not be parsed",
+                NtfsFullSegmentNumber(&pRecord->GetFileReferenceNumber()));
+        }
 
         if (m_Callbacks.ElementCallback)
             m_Callbacks.ElementCallback(m_pVolReader, pRecord);
@@ -1272,6 +1313,10 @@ HRESULT MFTWalker::FullCallCallbackForRecord(MFTRecord* pRecord, bool& bFreeReco
                         if (pFullName && m_Callbacks.FileNameAndDataCallback)
                             m_Callbacks.FileNameAndDataCallback(m_pVolReader, pRecord, name, data);
                     }
+                }
+                else if (bInSpecificLocation && listedWithoutData && pFullName && m_Callbacks.FileNameAndDataCallback)
+                {
+                    m_Callbacks.FileNameAndDataCallback(m_pVolReader, pRecord, name, nullptr);
                 }
             }
             if (pRecord->m_DataAttrList.size() && m_Callbacks.DataCallback)
@@ -1724,6 +1769,7 @@ MFTWalker::AddRecord(MFTUtils::SafeMFTSegmentNumber& ullRecordIndex, CBinaryBuff
                         L"Failed to parse MFT record (frn: {:#x}) [{}]",
                         NtfsFullSegmentNumber(&pRecord->m_FileReferenceNumber),
                         SystemError(hr));
+                    m_unparsedRecords.insert(NtfsFullSegmentNumber(&pRecord->m_FileReferenceNumber));
                 }
 
                 DeleteRecord(pRecord);
@@ -1838,7 +1884,17 @@ HRESULT MFTWalker::AddRecordCallback(MFTUtils::SafeMFTSegmentNumber& ullRecordIn
                             MFTRecord* pRecord = nullptr;
                             HRESULT hr = E_FAIL;
                             if (FAILED(hr = AddRecord(ullRecordIndex, Data, pRecord)))
-                                return hr;
+                            {
+                                if (hr == E_OUTOFMEMORY || hr == HRESULT_FROM_WIN32(ERROR_NO_MORE_FILES))
+                                {
+                                    return hr;
+                                }
+
+                                // Already logged by AddRecord. A child that does not parse must not stop the fetch
+                                // of the other ones: its base record is listed without it.
+                                Log::Debug("Fetched record {} is not usable [{}]", ullRecordIndex, SystemError(hr));
+                                return S_OK;
+                            }
 
                             if (FAILED(hr) || pRecord == nullptr)
                             {
