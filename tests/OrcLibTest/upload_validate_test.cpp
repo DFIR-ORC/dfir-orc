@@ -2051,6 +2051,25 @@ public:
         }
     }
 
+    // Checked live on Windows 11 (build 26300): NetUseAdd with NTLM blocked refuses a null session with
+    // ERROR_NTLM_BLOCKED, so an anonymous upload asking for Kerberos can never reach the share there
+    TEST_METHOD(AnonymousWithKerberosRefused)
+    {
+        for (const OutputSpec::UploadMethod method : kSmbMethods)
+        {
+            auto u = MakeSmbUpload(method);
+            u.AuthScheme = OutputSpec::UploadAuthScheme::Kerberos;
+            const auto v = u.Validate();
+            Assert::IsTrue(v.verdict == OutputSpec::Upload::Verdict::Refuse, L"anonymous with Kerberos refused");
+
+            u.UserName = L"ORCTEST\\orcupload";
+            u.Password = L"secret";
+            const auto withCredentials = u.Validate();
+            Assert::IsTrue(
+                withCredentials.verdict == OutputSpec::Upload::Verdict::Ok, withCredentials.message.c_str());
+        }
+    }
+
     // The rule is scoped to SMB: BITS over HTTP(S) with a 'user' alone keeps its verdict (Warn for clear-text HTTP)
     TEST_METHOD(BitsHttpWithUserOnlyUnchanged)
     {

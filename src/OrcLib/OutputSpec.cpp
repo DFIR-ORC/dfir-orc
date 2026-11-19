@@ -2416,6 +2416,16 @@ Validation ValidateSmbCredentials(const Upload& upload)
             L"together, or neither for an anonymous connection"};
     }
 
+    // A null session is anonymous NTLM: with NTLM blocked (authscheme="Kerberos") Windows 11 24H2 / Server 2025
+    // refuse it (ERROR_NTLM_BLOCKED) and the upload is lost, while an older Windows cannot block and connects
+    if (upload.UserName.empty() && upload.AuthScheme == UploadAuthScheme::Kerberos)
+    {
+        return {
+            Verdict::Refuse,
+            L"An SMB upload with authscheme=\"Kerberos\" requires a 'user' and a 'password': an anonymous connection "
+            L"is NTLM, which that scheme blocks"};
+    }
+
     return {Verdict::Ok, {}};
 }
 
