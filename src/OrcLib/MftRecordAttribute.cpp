@@ -832,10 +832,16 @@ HRESULT BitmapAttribute::LoadBitField(const std::shared_ptr<VolumeReader>& volre
 
     if (m_pHeader->FormCode == RESIDENT_FORM)
     {
-        m_bitset = BitsetFromContainer<decltype(m_bitset)::block_type>(std::string_view(
-            reinterpret_cast<const char*>(
-                reinterpret_cast<const uint8_t*>(m_pHeader) + m_pHeader->Form.Resident.ValueOffset),
-            m_pHeader->Form.Resident.ValueLength));
+        // An empty view is legitimate only for a zero-length value, otherwise the value lies out of its attribute
+        const BufferView value = GetResidentValue(m_pHeader);
+        if (value.empty() && m_pHeader->Form.Resident.ValueLength != 0)
+        {
+            Log::Debug("Invalid $BITMAP: resident value out of its attribute");
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        }
+
+        m_bitset = BitsetFromContainer<decltype(m_bitset)::block_type>(
+            std::string_view(reinterpret_cast<const char*>(value.data()), value.size()));
 
         return S_OK;
     }
