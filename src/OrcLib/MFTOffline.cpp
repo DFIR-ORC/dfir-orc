@@ -25,8 +25,14 @@ MFTOffline::~MFTOffline() {}
 
 HRESULT MFTOffline::Initialize()
 {
+    // The fetch reader has its own handle: EnumMFTRecord reads sequentially, so a fetch must not move its file pointer
     m_pFetchReader = std::dynamic_pointer_cast<OfflineMFTReader>(m_pVolReader->ReOpen(
         FILE_READ_DATA, FILE_SHARE_READ | FILE_SHARE_DELETE | FILE_SHARE_WRITE, FILE_RANDOM_ACCESS));
+    if (m_pFetchReader == nullptr)
+    {
+        Log::Debug(L"Failed to open the fetch reader of the offline MFT [{}]", SystemError(E_FAIL));
+        return E_FAIL;
+    }
 
     return S_OK;
 }
@@ -144,12 +150,18 @@ HRESULT MFTOffline::FetchMFTRecord(std::vector<MFT_SEGMENT_REFERENCE>& frn, MFTU
 
     for (const auto& idx : frn)
     {
+        const ULONGLONG segmentNumber = SegmentNumberOf(idx);
+        if (ulBytesPerFRS == 0 || segmentNumber > static_cast<ULONGLONG>(MAXLONGLONG) / ulBytesPerFRS)
+        {
+            Log::Debug(
+                L"Record {} is out of reach of the MFT file, skipped [{}]",
+                segmentNumber,
+                SystemError(HRESULT_FROM_WIN32(ERROR_ARITHMETIC_OVERFLOW)));
+            continue;
+        }
+
         LARGE_INTEGER Index;
-
-        Index.LowPart = idx.SegmentNumberLowPart;
-        Index.HighPart = idx.SegmentNumberHighPart;
-
-        Index.QuadPart *= ulBytesPerFRS;
+        Index.QuadPart = static_cast<LONGLONG>(segmentNumber * ulBytesPerFRS);
 
         if (INVALID_SET_FILE_POINTER
             == SetFilePointer(m_pFetchReader->GetHandle(), Index.LowPart, &Index.HighPart, FILE_BEGIN))
@@ -208,7 +220,8 @@ HRESULT MFTOffline::FetchMFTRecord(std::vector<MFT_SEGMENT_REFERENCE>& frn, MFTU
             continue;
         }
 
-        MFTUtils::SafeMFTSegmentNumber safeFRN = (ULONGLONG)Index.QuadPart;
+        // The walker matches the index against the header's segment number: it is the segment, not the file offset
+        MFTUtils::SafeMFTSegmentNumber safeFRN = segmentNumber;
         if (FAILED(hr = pCallBack(safeFRN, localReadBuffer)))
         {
             if (hr == E_OUTOFMEMORY)

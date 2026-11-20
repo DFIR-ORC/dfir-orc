@@ -111,13 +111,22 @@ std::shared_ptr<VolumeReader> OfflineMFTReader::ReOpen(DWORD dwDesiredAccess, DW
 
 std::shared_ptr<VolumeReader> OfflineMFTReader::DuplicateReader()
 {
-    auto retval = std::make_shared<OfflineMFTReader>(m_szLocation);
+    // The file is opened again rather than its handle duplicated: a duplicated handle shares the file pointer, and
+    // MFTOffline reads its enumeration and its fetches with ReadFile at the current position of their own handle.
+    auto retval = std::make_shared<OfflineMFTReader>(m_szMFTFileName);
 
     retval->m_cOriginalName = m_cOriginalName;
-    wcscpy_s(retval->m_szMFTFileName, m_szMFTFileName);
+    retval->m_BytesPerCluster = m_BytesPerCluster;
+    retval->m_BytesPerSector = m_BytesPerSector;
+    retval->m_BytesPerFRS = m_BytesPerFRS;
+    retval->m_llVolumeSerialNumber = m_llVolumeSerialNumber;
+    retval->m_dwMaxComponentLength = m_dwMaxComponentLength;
+    retval->m_fsType = m_fsType;
 
-    DuplicateHandle(
-        GetCurrentProcess(), m_hMFT, GetCurrentProcess(), &retval->m_hMFT, 0L, FALSE, DUPLICATE_SAME_ACCESS);
+    if (FAILED(retval->LoadDiskProperties()))  // already logged with its error code
+    {
+        return nullptr;
+    }
 
     return retval;
 }

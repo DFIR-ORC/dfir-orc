@@ -113,6 +113,10 @@ public:
         const std::shared_ptr<VolumeReader>& pVolReader);
 };
 
+// The 48 bit segment number of 'reference', without its sequence number: what identifies a record's slot across
+// the lives of that slot. NtfsSegmentNumber() keeps the low 32 bits only.
+ULONGLONG SegmentNumberOf(const MFT_SEGMENT_REFERENCE& reference);
+
 }  // namespace Orc
 
 #pragma managed(pop)

@@ -509,3 +509,8 @@ HRESULT MFTUtils::MultiSectorFixup(
 
     return S_OK;
 }
+
+ULONGLONG Orc::SegmentNumberOf(const MFT_SEGMENT_REFERENCE& reference)
+{
+    return (static_cast<ULONGLONG>(reference.SegmentNumberHighPart) << 32) | reference.SegmentNumberLowPart;
+}
