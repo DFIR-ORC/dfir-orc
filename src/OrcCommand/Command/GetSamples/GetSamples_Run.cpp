@@ -345,14 +345,7 @@ HRESULT Main::WriteGetThisConfig(
         }
 
         getthisconfig[GETTHIS_SAMPLES][CONFIG_SAMPLE].Status = ConfigItem::PRESENT;
-        if (!item->Path.empty())
-        {
-            config_writer.AddSamplePath(getthisconfig[GETTHIS_SAMPLES][CONFIG_SAMPLE], item->Path);
-        }
-        else if (!item->FileName.empty())
-        {
-            config_writer.AddSampleName(getthisconfig[GETTHIS_SAMPLES][CONFIG_SAMPLE], item->Path);
-        }
+        config_writer.AddSample(getthisconfig[GETTHIS_SAMPLES][CONFIG_SAMPLE], item->Path, item->FileName);
     }
 
     hr = config_writer.SetLocations(getthisconfig[GETTHIS_LOCATION], locs);
