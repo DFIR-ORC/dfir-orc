@@ -67,6 +67,8 @@ set(SRC_UTILITIES
     "profile_list.cpp"
     "registry.cpp"
     "registry_walker_test.cpp"
+    "remote_path_test.cpp"
+    "task_tracker_test.cpp"
     "temporary.cpp"
     "upload_validate_test.cpp"
     "bits_auth_scheme_test.cpp"

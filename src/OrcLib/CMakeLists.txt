@@ -908,6 +908,8 @@ set(SRC_UTILITIES
     "Utils/MapFile.h"
     "Utils/MapFile.cpp"
     "Utils/MetaPtr.h"
+    "Utils/RemotePath.cpp"
+    "Utils/RemotePath.h"
     "Utils/Result.h"
     "Utils/Round.h"
     "Utils/StackStash.h"
