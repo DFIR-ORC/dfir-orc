@@ -2429,6 +2429,34 @@ Validation ValidateSmbCredentials(const Upload& upload)
     return {Verdict::Ok, {}};
 }
 
+// A BITS upload over HTTP(S) answers a server challenge only with the configured account: without one, BITS would
+// answer it with the identity of the job owner (the computer account for SYSTEM on a domain-joined host).
+Validation ValidateBitsHttpCredentials(const Upload& upload)
+{
+    const bool isBitsHttp = upload.Method == UploadMethod::BITS
+        && (upload.bitsMode == BITSMode::HTTP || upload.bitsMode == BITSMode::HTTPS);
+    if (!isBitsHttp || upload.AuthScheme == UploadAuthScheme::Anonymous)
+    {
+        return {Verdict::Ok, {}};
+    }
+
+    // BITS has no request signing: the job could only be given a user and password it would never use
+    if (upload.AuthScheme == UploadAuthScheme::AWSv4)
+    {
+        return {Verdict::Refuse, L"authscheme=\"AWSv4\" only applies to REST uploads (method=\"REST\")"};
+    }
+
+    if (upload.UserName.empty() || upload.Password.empty())
+    {
+        return {
+            Verdict::Refuse,
+            L"A BITS upload over HTTP(S) requires a 'user' and a 'password' unless authscheme=\"Anonymous\": it "
+            L"never signs in as the computer or the user running ORC"};
+    }
+
+    return {Verdict::Ok, {}};
+}
+
 Validation ValidateProxy(const Upload& upload)
 {
     // Every rule here is REST-only: proxy_* settings reach no other uploader, and EmitProxyAdvisories
@@ -2677,6 +2705,13 @@ Orc::OutputSpec::Upload::Validation Orc::OutputSpec::Upload::Validate() const
     // Refused for BITS and FileCopy too, despite the TODO above: SmbConnection refuses partial credentials at
     // runtime, so such a config cannot work
     if (auto v = ValidateSmbCredentials(*this); v.verdict != Verdict::Ok)
+    {
+        return v;
+    }
+
+    // Refused for BITS over HTTP(S) too, for the same reason: a server challenge would be answered with ORC's own
+    // identity
+    if (auto v = ValidateBitsHttpCredentials(*this); v.verdict != Verdict::Ok)
     {
         return v;
     }

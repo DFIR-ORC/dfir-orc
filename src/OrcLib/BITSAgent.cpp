@@ -20,6 +20,7 @@
 #include <boost/scope_exit.hpp>
 
 #include "BITSAgent.h"
+#include "OutputSpec.h"
 #include "ParameterCheck.h"
 #include "Text/Fmt/GUID.h"
 #include "Utils/String.h"
@@ -71,6 +72,77 @@ private:
 
     UploadNotification::ITarget& m_pNotificationTarget;
 };
+
+namespace {
+
+// A job that failed to be set up must not linger in the BITS queue, where it would stay suspended until it expires.
+void CancelJob(IBackgroundCopyJob& job)
+{
+    if (HRESULT hr = job.Cancel(); FAILED(hr))
+    {
+        Log::Debug(L"Failed to cancel the BITS job [{}]", SystemError(hr));
+    }
+}
+
+// The credential BITS answers a server challenge with. It is copied into NUL-terminated buffers because
+// BG_BASIC_CREDENTIALS takes non-const strings; the copies are wiped once BITS holds the credential.
+// Kerberos goes as Negotiate: BG_AUTH_SCHEME has no Kerberos value, so Windows picks the protocol itself and a
+// server offering Negotiate without a service principal name known to the domain still receives an NTLM response.
+HRESULT SetJobCredentials(
+    IBackgroundCopyJob2& job,
+    OutputSpec::UploadAuthScheme scheme,
+    const std::wstring& user,
+    const std::wstring& password)
+{
+    if (user.empty())
+    {
+        Log::Debug(L"No 'user' to set on the BITS job");
+        return E_INVALIDARG;
+    }
+
+    BG_AUTH_CREDENTIALS creds {};
+    creds.Target = BG_AUTH_TARGET_SERVER;
+
+    switch (scheme)
+    {
+        case OutputSpec::UploadAuthScheme::Basic:
+            creds.Scheme = BG_AUTH_SCHEME_BASIC;
+            break;
+        case OutputSpec::UploadAuthScheme::NTLM:
+            creds.Scheme = BG_AUTH_SCHEME_NTLM;
+            break;
+        case OutputSpec::UploadAuthScheme::Kerberos:
+        case OutputSpec::UploadAuthScheme::Negotiate:
+            creds.Scheme = BG_AUTH_SCHEME_NEGOTIATE;
+            break;
+        default:
+            Log::Debug(L"Authentication scheme {} cannot be set on a BITS job", static_cast<int>(scheme));
+            return E_INVALIDARG;
+    }
+
+    std::vector<wchar_t> userCopy(user.begin(), user.end());
+    userCopy.push_back(L'\0');
+    std::vector<wchar_t> passwordCopy(password.begin(), password.end());
+    passwordCopy.push_back(L'\0');
+
+    creds.Credentials.Basic.UserName = userCopy.data();
+    creds.Credentials.Basic.Password = passwordCopy.data();
+
+    const HRESULT hr = job.SetCredentials(&creds);
+
+    SecureZeroMemory(userCopy.data(), userCopy.size() * sizeof(wchar_t));
+    SecureZeroMemory(passwordCopy.data(), passwordCopy.size() * sizeof(wchar_t));
+
+    if (FAILED(hr))
+    {
+        Log::Debug(L"Failed IBackgroundCopyJob2::SetCredentials [{}]", SystemError(hr));
+        return hr;
+    }
+
+    return S_OK;
+}
+
+}  // namespace
 
 HRESULT BITSAgent::Initialize()
 {
@@ -159,64 +231,30 @@ BITSAgent::UploadFile(
 
     Guard::ComPtr<IBackgroundCopyJob2> job2;
     hr = job->QueryInterface(IID_IBackgroundCopyJob2, reinterpret_cast<void**>(&job2));
-    if (!job2)
+    if (FAILED(hr) || !job2)
     {
-        Log::Critical(L"Failed to retrieve IID_IBackgroundCopyJob2 interface [{}]", SystemError(hr));
+        if (SUCCEEDED(hr))
+        {
+            hr = E_NOINTERFACE;
+        }
+
+        Log::Error(L"Failed to retrieve IID_IBackgroundCopyJob2 interface [{}]", SystemError(hr));
+        CancelJob(*job);
         return hr;
     }
 
-    if (!m_config.UserName.empty() && m_config.AuthScheme != OutputSpec::UploadAuthScheme::Anonymous)
+    // Fail closed: a job without its credentials would answer a server challenge with the identity of its owner
+    if (m_config.AuthScheme != OutputSpec::UploadAuthScheme::Anonymous)
     {
-        if (job2 == nullptr)
+        hr = SetJobCredentials(*job2, m_config.AuthScheme, m_config.UserName, m_config.Password);
+        if (FAILED(hr))
         {
-            Log::Error("Local version of BITS does not support IBackgroundCopyJob2, cannot configure credentials");
+            Log::Error(L"Failed to set credentials on BITS job '{}' [{}]", m_config.JobName, SystemError(hr));
+            CancelJob(*job);
+            return hr;
         }
-        else
-        {
-            BG_AUTH_CREDENTIALS creds;
 
-            creds.Target = BG_AUTH_TARGET_SERVER;
-            creds.Scheme = BG_AUTH_SCHEME_NEGOTIATE;
-
-            switch (m_config.AuthScheme)
-            {
-                case OutputSpec::UploadAuthScheme::Basic:
-                    creds.Scheme = BG_AUTH_SCHEME::BG_AUTH_SCHEME_BASIC;
-                    break;
-                case OutputSpec::UploadAuthScheme::NTLM:
-                    creds.Scheme = BG_AUTH_SCHEME::BG_AUTH_SCHEME_NTLM;
-                    break;
-                case OutputSpec::UploadAuthScheme::Kerberos:
-                    // BG_AUTH_SCHEME has no Kerberos value: Negotiate, which may fall back to NTLM
-                    creds.Scheme = BG_AUTH_SCHEME::BG_AUTH_SCHEME_NEGOTIATE;
-                    break;
-                case OutputSpec::UploadAuthScheme::Negotiate:
-                    creds.Scheme = BG_AUTH_SCHEME::BG_AUTH_SCHEME_NEGOTIATE;
-                    break;
-            }
-
-            WCHAR szUser[ORC_MAX_PATH];
-            WCHAR szPass[ORC_MAX_PATH];
-
-            m_config.UserName._Copy_s(szUser, ORC_MAX_PATH, ORC_MAX_PATH);
-            m_config.Password._Copy_s(szPass, ORC_MAX_PATH, ORC_MAX_PATH);
-
-            creds.Credentials.Basic.UserName = szUser;
-            creds.Credentials.Basic.UserName[m_config.UserName.size()] = L'\0';
-            creds.Credentials.Basic.Password = szPass;
-            creds.Credentials.Basic.Password[m_config.Password.size()] = L'\0';
-
-            if (FAILED(hr = job2->SetCredentials(&creds)))
-            {
-                Log::Error("Failed to set credentials on the BITS job [{}]", SystemError(hr));
-            }
-            else
-            {
-                Log::Debug("Successfully set the username and password on the BITS job");
-            }
-            SecureZeroMemory(szUser, m_config.UserName.size() * sizeof(WCHAR));
-            SecureZeroMemory(szPass, m_config.Password.size() * sizeof(WCHAR));
-        }
+        Log::Debug("Successfully set the username and password on the BITS job");
     }
 
     std::wstring strRemotePath = GetRemoteFullPath(strRemoteName);
@@ -224,6 +262,7 @@ BITSAgent::UploadFile(
     if (FAILED(hr = job->AddFile(strRemotePath.c_str(), strLocalName.c_str())))
     {
         Log::Error(L"Failed to add file '{}' to BITS job '{}' [{}]", strLocalName, m_config.JobName, SystemError(hr));
+        CancelJob(*job);
         return hr;
     }
 
@@ -497,12 +536,11 @@ Orc::SelectHttpAuthScheme(OutputSpec::UploadAuthScheme configured, bool hasCrede
     return scheme;
 }
 
+// 200: S_OK with the remote size. 404: S_FALSE, no remote copy. Anything else, or no answer: a failed HRESULT, which
+// the caller (GetRemoteOutputFileInformations) logs before collecting the set anyway.
 HRESULT BITSAgent::CheckFileUploadOverHttp(const std::wstring& strRemoteName, std::optional<uint64_t>& fileSize)
 {
     HRESULT hr = E_FAIL;
-
-    // Warning!!! to ensure DFIR-ORC does not execute again when upload server is unavailable,
-    // we return S_OK in all cases (except HTTP Status 404, in that case, we return S_FALSE)
 
     std::wstring strRemotePath = GetRemotePath(strRemoteName);
 
@@ -546,6 +584,18 @@ HRESULT BITSAgent::CheckFileUploadOverHttp(const std::wstring& strRemoteName, st
     }
     BOOST_SCOPE_EXIT((&hRequest)) { WinHttpCloseHandle(hRequest); }
     BOOST_SCOPE_EXIT_END;
+
+    // Never the identity ORC runs under: without this policy WinHTTP answers a Negotiate/NTLM challenge from a host it
+    // takes for intranet with the default credentials (the computer account for SYSTEM), before the configured ones
+    // are even considered. Fail closed when it cannot be set.
+    DWORD autoLogonPolicy = WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH;
+    if (!WinHttpSetOption(hRequest, WINHTTP_OPTION_AUTOLOGON_POLICY, &autoLogonPolicy, sizeof(autoLogonPolicy)))
+    {
+        hr = HRESULT_FROM_WIN32(GetLastError());
+        Log::Debug(
+            L"Failed to set the auto-logon policy for {}/{} [{}]", m_config.ServerName, strRemotePath, SystemError(hr));
+        return hr;
+    }
 
     // Send a Request.
     if (!WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0))

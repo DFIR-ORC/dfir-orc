@@ -1738,12 +1738,13 @@ private:
     }
 
     // BITS, for the async rules: REST refuses mode="async" on its own, so a REST fixture could not tell
-    // the retry rule apart from that older refusal.
+    // the retry rule apart from that older refusal. With credentials, which BITS over HTTPS requires.
     static std::string MakeBitsXml(const std::string& attrs)
     {
         return "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
                "<dfir-orc>\n"
-               "  <upload method=\"BITS\" server=\"https://host.example\" " + attrs + "/>\n"
+               "  <upload method=\"BITS\" server=\"https://host.example\" user=\"orcupload\" password=\"secret\" "
+               + attrs + "/>\n"
                "</dfir-orc>\n";
     }
 
@@ -2086,6 +2087,151 @@ public:
         u.bitsMode = OutputSpec::BITSMode::HTTPS;
         const auto https = u.Validate();
         Assert::IsTrue(https.verdict == OutputSpec::Upload::Verdict::Ok, https.message.c_str());
+    }
+};
+
+// A BITS upload over HTTP(S) without credentials would answer a server challenge with ORC's own identity: refused
+// unless authscheme="Anonymous"
+TEST_CLASS(UploadBitsHttpValidateTest)
+{
+private:
+    static OutputSpec::Upload MakeBitsHttpUpload(OutputSpec::BITSMode mode)
+    {
+        OutputSpec::Upload u;
+        u.Method = OutputSpec::UploadMethod::BITS;
+        u.Mode = OutputSpec::UploadMode::Synchronous;
+        u.bitsMode = mode;
+        u.ServerName = L"host.example";
+        u.AuthScheme = OutputSpec::UploadAuthScheme::Negotiate;
+        return u;
+    }
+
+    // Parse an inline <upload> the way the config engine does, without a fixture on disk.
+    static HRESULT ReadInlineUpload(const std::string& xmlUtf8, OutputSpec::Upload& upload)
+    {
+        ConfigItem root;
+        root.strName = L"dfir-orc";
+        root.Flags = ConfigItem::MANDATORY;
+        root.dwIndex = 0L;
+        root.Status = ConfigItem::MISSING;
+
+        HRESULT hr = Orc::Config::Common::upload(root, 0);
+        if (FAILED(hr))
+        {
+            return hr;
+        }
+
+        auto stream = std::make_shared<MemoryStream>();
+        hr = stream->OpenForReadOnly(const_cast<char*>(xmlUtf8.data()), xmlUtf8.size());
+        if (FAILED(hr))
+        {
+            return hr;
+        }
+
+        ConfigFileReader reader;
+        hr = reader.ReadConfig(stream, root);
+        if (FAILED(hr))
+        {
+            return hr;
+        }
+
+        return upload.Configure(root.SubItems[0]);
+    }
+
+public:
+    TEST_METHOD(BitsHttpWithoutCredentialsRefused)
+    {
+        const auto u = MakeBitsHttpUpload(OutputSpec::BITSMode::HTTPS);
+
+        const auto v = u.Validate();
+        Assert::IsTrue(
+            v.verdict == OutputSpec::Upload::Verdict::Refuse, L"BITS HTTPS without credentials must be refused");
+        Assert::IsTrue(v.message.find(L"'user'") != std::wstring::npos, v.message.c_str());
+    }
+
+    TEST_METHOD(BitsHttpWithoutPasswordRefused)
+    {
+        auto u = MakeBitsHttpUpload(OutputSpec::BITSMode::HTTPS);
+        u.UserName = L"ORCTEST\\orcupload";
+
+        const auto v = u.Validate();
+        Assert::IsTrue(
+            v.verdict == OutputSpec::Upload::Verdict::Refuse, L"BITS HTTPS without a password must be refused");
+        Assert::IsTrue(v.message.find(L"'password'") != std::wstring::npos, v.message.c_str());
+    }
+
+    TEST_METHOD(BitsPlainHttpWithoutCredentialsRefused)
+    {
+        const auto u = MakeBitsHttpUpload(OutputSpec::BITSMode::HTTP);
+
+        const auto v = u.Validate();
+        Assert::IsTrue(
+            v.verdict == OutputSpec::Upload::Verdict::Refuse, L"BITS HTTP without credentials must be refused");
+        Assert::IsTrue(v.message.find(L"'user'") != std::wstring::npos, v.message.c_str());
+    }
+
+    // The configuration as written: with no 'authscheme' a BITS upload defaults to Negotiate, so it is refused
+    // without credentials, and authscheme="Anonymous" is the explicit way to upload without them
+    TEST_METHOD(BitsHttpDefaultSchemeFromXml)
+    {
+        OutputSpec::Upload defaulted;
+        Assert::IsTrue(
+            SUCCEEDED(ReadInlineUpload(
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+                "<dfir-orc>\n"
+                "  <upload method=\"bits\" server=\"http://nas/\" />\n"
+                "</dfir-orc>\n",
+                defaulted)),
+            L"the default-scheme fixture must parse");
+        Assert::IsTrue(defaulted.AuthScheme == OutputSpec::UploadAuthScheme::Negotiate, L"BITS defaults to Negotiate");
+        Assert::IsTrue(
+            defaulted.Validate().verdict == OutputSpec::Upload::Verdict::Refuse,
+            L"BITS HTTP with the default scheme and no credentials must be refused");
+
+        OutputSpec::Upload anonymous;
+        Assert::IsTrue(
+            SUCCEEDED(ReadInlineUpload(
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+                "<dfir-orc>\n"
+                "  <upload method=\"bits\" server=\"http://nas/\" authscheme=\"Anonymous\" />\n"
+                "</dfir-orc>\n",
+                anonymous)),
+            L"the anonymous fixture must parse");
+        Assert::IsTrue(
+            anonymous.Validate().verdict != OutputSpec::Upload::Verdict::Refuse,
+            L"BITS HTTP with authscheme=\"Anonymous\" must not be refused");
+    }
+
+    TEST_METHOD(BitsHttpAwsV4Refused)
+    {
+        auto u = MakeBitsHttpUpload(OutputSpec::BITSMode::HTTPS);
+        u.AuthScheme = OutputSpec::UploadAuthScheme::AWSv4;
+        u.UserName = L"AKIAEXAMPLE";
+        u.Password = L"secret";
+
+        const auto v = u.Validate();
+        Assert::IsTrue(v.verdict == OutputSpec::Upload::Verdict::Refuse, L"BITS with AWSv4 must be refused");
+        Assert::IsTrue(v.message.find(L"AWSv4") != std::wstring::npos, v.message.c_str());
+    }
+
+    TEST_METHOD(BitsHttpAnonymousAccepted)
+    {
+        auto u = MakeBitsHttpUpload(OutputSpec::BITSMode::HTTPS);
+        u.AuthScheme = OutputSpec::UploadAuthScheme::Anonymous;
+
+        const auto v = u.Validate();
+        Assert::IsTrue(v.verdict == OutputSpec::Upload::Verdict::Ok, v.message.c_str());
+    }
+
+    TEST_METHOD(BitsHttpWithCredentialsAccepted)
+    {
+        auto u = MakeBitsHttpUpload(OutputSpec::BITSMode::HTTPS);
+        u.AuthScheme = OutputSpec::UploadAuthScheme::NTLM;
+        u.UserName = L"ORCTEST\\orcupload";
+        u.Password = L"secret";
+
+        const auto v = u.Validate();
+        Assert::IsTrue(v.verdict == OutputSpec::Upload::Verdict::Ok, v.message.c_str());
     }
 };
 
