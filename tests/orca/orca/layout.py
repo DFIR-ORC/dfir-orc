@@ -49,7 +49,8 @@ DERIVED_PARQUET = ("dfir-orc.parquet", "outcome.parquet", "outline.parquet", "ge
 
 
 def archive_stem(path: str) -> str:
-    """'ORC_Offline.7z.p7b' -> 'ORC_Offline'; 'ORC_Outcome.json.7z.p7b' -> 'ORC_Outcome.json'."""
+    """'ORC_Offline.7z.p7b' -> 'ORC_Offline'; 'ORC_Outcome.json.p7b' (or '.json.7z.p7b', as
+    10.4.0 sealed it) -> 'ORC_Outcome.json'."""
     name = os.path.basename(path)
     stripping = True
     while stripping:
@@ -133,7 +134,8 @@ def decrypted_path(archive: str, work_dir: str | None = None) -> str:
 
 
 def unsealed_path(sealed: str, work_dir: str | None = None) -> str:
-    """Where the plain payload of a sealed sidecar ('<name>.7z.p7b') is written."""
+    """Where the plain payload of a sealed sidecar ('<name>.7z.p7b', '<name>.json.p7b') is
+    written."""
     return os.path.join(_beside(sealed, work_dir), archive_stem(sealed))
 
 

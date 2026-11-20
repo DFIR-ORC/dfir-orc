@@ -667,7 +667,7 @@ width of the report:
   error (131)
     ORC_HOST.log  16:53:45  Failed CreateFile for 'C:\Windows\Temp\orc-temp\WorkingTe...
       ------------------------------
-        16:53:45 [I] Upload  Add file: ORC_..._Outline.json.7z.p7b (5 KB)
+        16:53:45 [I] Upload  Add file: ORC_..._Outline.json.p7b (5 KB)
         16:53:45 [D] capsule: Created
         16:53:45 [D] CommandAgent: Execute command 'VSS_list'
       > 16:53:45 [E] Failed CreateFile for 'C:\Windows\Temp\orc-temp\WorkingTemp\3308.tmp\orc_x64-xp.exe' [0x80070020: The process cannot access the file because it is being used by another process.]
@@ -1250,8 +1250,8 @@ beside an archive, so one place holds everything that came out of one collection
 ```
 E:\dumps\                                        with --out-at-input
   ORC_WS_HOST01_20260921_172528.log.7z.p7b      the collection as ORC left it, untouched
-  ORC_WS_HOST01_20260921_172528_Outcome.json.7z.p7b
-  ORC_WS_HOST01_20260921_172528_Outline.json.7z.p7b
+  ORC_WS_HOST01_20260921_172528_Outcome.json.p7b
+  ORC_WS_HOST01_20260921_172528_Outline.json.p7b
   ORC_WS_HOST01_Offline.7z.p7b                  the collected archive
   ORC_WS_HOST01_Offline\                        the run (see above)
     NTFSInfo_details.parquet  GetThis_Default.parquet  ...
@@ -1272,8 +1272,10 @@ Beside the input the products are found from anywhere: by any command, from any 
 by everyone reading a collection on a share. It is refused with `--work-dir`, and with `--out`
 on `ingest` and `fleet`, which already name a place.
 
-**One rule for every sealed file**: `X.7z.p7b` holds `X.7z`, `X_Outcome.json.7z.p7b` holds
-`X_Outcome.json`. When the plain file is already there - beside the sealed one, or in a dataset
+**One rule for every sealed file**: `X.7z.p7b` holds `X.7z`, `X.log.7z.p7b` holds `X.log`,
+`X_Outcome.json.p7b` holds `X_Outcome.json`. Since 10.4.1 ORC seals the Outcome and Outlines as a
+CMS message around the JSON itself (`.json.p7b`, no 7-Zip needed to read them); the
+`.json.7z.p7b` of a 10.4.0 collection is read the same way. When the plain file is already there - beside the sealed one, or in a dataset
 under the output (the Outcome, Outlines and log at its top, each `.7z` in its archive's
 directory) - it is used and nothing is decrypted. So a second `fleet` or `report` over a sealed
 collection whose datasets are current **needs no key**. Otherwise the file is decrypted into

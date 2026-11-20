@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stdout
-from orca import (check, cli, cms, engine, journal, layout, report, scratch,
+from orca import (check, cli, cms, engine, ingest, journal, layout, report, scratch,
                   sevenzip)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -106,12 +106,18 @@ class OrcFixtures:
         os.remove(stream)
         return encrypted
 
-    def seal(self, name: str, text: str) -> str:
-        """A sealed ORC sidecar: '<name>.7z.p7b' over a journaled 7z holding one file.
+    def seal(self, name: str, text: str, in_7z: bool | None = None) -> str:
+        """A sealed ORC sidecar as WolfLauncher leaves it when the collection is encrypted.
 
-        This is what WolfLauncher's SealClosedFile leaves beside the archives for the Outcome,
-        the Outline and its own log when the collection is encrypted.
+        A JSON (Outcome, Outline) is a CMS message around the JSON itself, '<name>.p7b'; the
+        log is '<name>.7z.p7b' over a journaled 7z holding it. 'in_7z' forces the form: 10.4.0
+        sealed the JSON files like the log.
         """
+        if in_7z is None:
+            in_7z = not name.lower().endswith(".json")
+        if not in_7z:
+            return self.seal_json(name, text)
+
         build = os.path.join(self.dir.name, "seal")
         os.makedirs(build, exist_ok=True)
         payload = os.path.join(build, name)
@@ -133,6 +139,38 @@ class OrcFixtures:
                         "-in", journal_path, "-out", sealed, PUBLIC_KEY],
                        check=True, capture_output=True)
         return sealed
+
+    def seal_json(self, name: str, text: str) -> str:
+        """'<name>.p7b': the CMS content is the JSON itself, no 7z and no journal."""
+        build = os.path.join(self.dir.name, "seal")
+        os.makedirs(build, exist_ok=True)
+        payload = os.path.join(build, name)
+        with open(payload, "w", encoding="utf-8") as f:
+            f.write(text)
+
+        sealed = os.path.join(self.dumps, name + ".p7b")
+        subprocess.run([OPENSSL, "cms", "-encrypt", "-binary", "-outform", "DER",
+                        "-in", payload, "-out", sealed, PUBLIC_KEY],
+                       check=True, capture_output=True)
+        return sealed
+
+
+@unittest.skipUnless(OPENSSL and os.path.exists(PRIVATE_KEY), "needs openssl and the CI test key")
+class TestUnsealJson(OrcFixtures, unittest.TestCase):
+    """A '<name>.json.p7b' unseals with openssl alone: no 7-Zip, no journal replay."""
+
+    def test_the_json_comes_back_as_it_was_sealed(self):
+        document = json.dumps({"dfir-orc": {"outcome": {"computer_name": "HOST"}}})
+        sealed = self.seal("ORC_HOST_Outcome.json", document)
+        self.assertEqual(os.path.basename(sealed), "ORC_HOST_Outcome.json.p7b")
+
+        target = os.path.join(self.dir.name, "ORC_HOST_Outcome.json")
+        scratch.use(self.work)
+        with redirect_stdout(io.StringIO()):
+            ingest.unseal_one(sealed, target, "", PRIVATE_KEY)
+
+        with open(target, encoding="utf-8") as f:
+            self.assertEqual(f.read(), document)
 
 
 @unittest.skipUnless(SEVEN_ZIP and OPENSSL and os.path.exists(PRIVATE_KEY),
@@ -284,6 +322,19 @@ class TestReportSealedCollection(OrcFixtures, unittest.TestCase):
                       "--private-key", PRIVATE_KEY, "--work-dir", self.work])
 
         self.assertIn("v10.3.4-62-g48af8529a-x64-xp", out.getvalue())
+
+    def test_a_collection_sealed_by_10_4_0_is_read_too(self):
+        # 10.4.0 sealed the Outcome and Outline like the log: '<name>.json.7z.p7b'.
+        self.encrypt(self.build_archive("SEALED", "200", "aaaa"))
+        self.seal("ORC_SEALED_Outcome.json", json.dumps(self.OUTCOME), in_7z=True)
+        self.seal("ORC_SEALED_Outline.json", json.dumps(self.OUTLINE), in_7z=True)
+
+        out = io.StringIO()
+        with redirect_stdout(out):
+            cli.main(["report", self.dumps, "--list", "--private-key", PRIVATE_KEY,
+                      "--work-dir", self.work])
+
+        self.assertIn("SEALEDHOST", out.getvalue())
 
     def test_the_outcome_mode_reads_the_sealed_outcome(self):
         out = io.StringIO()

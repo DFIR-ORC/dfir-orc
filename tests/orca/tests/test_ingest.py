@@ -162,19 +162,29 @@ class TestSealedOutputs(unittest.TestCase):
         self.assertEqual(ingest.sealed_name("outcome.json.7z.p7b"), "outcome.json")
         self.assertEqual(ingest.sealed_name("SystemInfo.7z.p7b"), "SystemInfo")
 
+    def test_sealed_name_of_a_json_sealed_without_7z(self):
+        # Since 10.4.1 the Outcome and Outline are a CMS message around the JSON itself.
+        self.assertEqual(ingest.sealed_name("ORC_Outcome.json.p7b"), "ORC_Outcome.json")
+        self.assertEqual(ingest.sealed_name("ORC_Outline.JSON.p7b"), "ORC_Outline.JSON")
+        self.assertFalse(ingest.sealed_in_7z("ORC_Outcome.json.p7b"))
+        self.assertTrue(ingest.sealed_in_7z("ORC_Outcome.json.7z.p7b"))
+
     def test_sealed_name_of_something_else(self):
         self.assertIsNone(ingest.sealed_name("GetThis.7z"))
         self.assertIsNone(ingest.sealed_name("archive.p7b"))
+        self.assertIsNone(ingest.sealed_name("ORC.log.p7b"))
 
     def test_sealed_outputs_are_not_archives(self):
         self.assertTrue(ingest.sealed_output("outcome.json.7z.p7b"))
+        self.assertTrue(ingest.sealed_output("outcome.json.p7b"))
         self.assertTrue(ingest.sealed_output("GetThis.log.7z.p7b"))
         self.assertFalse(ingest.sealed_output("SystemInfo.7z.p7b"))
         self.assertFalse(ingest.sealed_output("DFIR-ORC_HOST.7z"))
 
     def test_resolve_archives_skips_a_sealed_outcome(self):
         with tempfile.TemporaryDirectory() as d:
-            for name in ("SystemInfo.7z.p7b", "outcome.json.7z.p7b", "GetThis.log.7z.p7b"):
+            for name in ("SystemInfo.7z.p7b", "outcome.json.7z.p7b", "outline.json.p7b",
+                         "GetThis.log.7z.p7b"):
                 with open(os.path.join(d, name), "wb") as f:
                     f.write(b"x")
 
@@ -293,6 +303,43 @@ class TestUnsealSidecars(UnsealCase):
         with mock.patch.object(ingest, "decrypt_archive", refuse), redirect_stdout(out):
             self.assertEqual(ingest.unseal_sidecars(self.dir.name, "7z", self.dir.name), [])
         self.assertIn("could not unseal", out.getvalue())
+
+    def test_a_json_sealed_without_7z_is_decrypted_straight_to_the_json(self):
+        # 10.4.1 and 10.4.0 forms side by side: the first never reaches 7-Zip.
+        self.seal("ORC_H_172528_Outcome.json.p7b")
+        self.seal("ORC_H_172528_Outline.json.7z.p7b")
+        decrypted = []
+
+        def fake_cms(src, dst, private_key=None, backend=None):
+            decrypted.append(os.path.basename(src))
+            with open(dst, "wb") as f:
+                f.write(b'\xef\xbb\xbf{"dfir-orc": {}}')
+            return "fake"
+
+        with mock.patch.object(ingest.cms, "decrypt", fake_cms):
+            unsealed = self.unseal()
+
+        self.assertEqual(sorted(os.path.basename(p) for p in unsealed),
+                         ["ORC_H_172528_Outcome.json", "ORC_H_172528_Outline.json"])
+        self.assertEqual(decrypted, ["ORC_H_172528_Outcome.json.p7b"])
+        self.assertEqual(self.decrypted, ["ORC_H_172528_Outline.json.7z.p7b"])
+        with open(os.path.join(self.dir.name, "ORC_H_172528_Outcome.json"), "rb") as f:
+            self.assertEqual(f.read(), b'\xef\xbb\xbf{"dfir-orc": {}}')
+
+    def test_a_json_that_decrypts_to_garbage_takes_no_plain_name(self):
+        # A wrong key decrypts without an error; a plain file in place would then be reused.
+        self.seal("ORC_Outcome.json.p7b")
+
+        def garbage(src, dst, private_key=None, backend=None):
+            with open(dst, "wb") as f:
+                f.write(b"\x93\x01garbage")
+            return "fake"
+
+        out = io.StringIO()
+        with mock.patch.object(ingest.cms, "decrypt", garbage), redirect_stdout(out):
+            self.assertEqual(ingest.unseal_sidecars(self.dir.name, "7z", self.dir.name), [])
+        self.assertIn("not JSON", out.getvalue())
+        self.assertFalse(os.path.exists(os.path.join(self.dir.name, "ORC_Outcome.json")))
 
     def test_a_file_source_unseals_the_sidecars_of_its_collection(self):
         archive = os.path.join(self.dir.name, "ORC_Offline.7z")

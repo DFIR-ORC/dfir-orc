@@ -227,8 +227,11 @@ def resolve_archives(path: str, outcome_dir: str | None = None) -> list[str]:
 
 
 # ORC seals a closed file into '<name>.7z.p7b' (WolfLauncher_Run.cpp), so an encrypted
-# collection holds 'outcome.json.7z.p7b' and '<command>.log.7z.p7b' beside the real archives.
+# collection holds '<command>.log.7z.p7b' beside the real archives. Since 10.4.1 the Outcome and
+# the Outlines are a CMS message around the JSON itself, 'outcome.json.p7b'; 10.4.0 sealed them
+# like the log, 'outcome.json.7z.p7b', and both forms are read.
 SEALED_SUFFIX = ".7z.p7b"
+SEALED_JSON_SUFFIX = ".json.p7b"
 SEALED_OUTPUT_EXTENSIONS = (".json", ".log", ".txt", ".xml")
 
 # ORC collects the failing commands' output into an 'Errors' sub-archive; it is expanded into a
@@ -237,19 +240,29 @@ ERRORS_DIR = "Errors"
 
 
 def sealed_name(path: str) -> str | None:
-    """The name ORC sealed, for a '<name>.7z.p7b'; None when this is not a sealed file."""
+    """The name ORC sealed, for a '<name>.7z.p7b' or a '<name>.json.p7b'; None when this is not
+    a sealed file."""
     base = os.path.basename(path)
-    if not base.lower().endswith(SEALED_SUFFIX):
-        return None
-    return base[:-len(SEALED_SUFFIX)]
+    if base.lower().endswith(SEALED_SUFFIX):
+        return base[:-len(SEALED_SUFFIX)]
+    if base.lower().endswith(SEALED_JSON_SUFFIX):
+        return base[:-len(".p7b")]
+    return None
+
+
+def sealed_in_7z(path: str) -> bool:
+    """True when the sealed file holds a 7z around its payload ('<name>.7z.p7b'), False when the
+    CMS message holds the payload itself ('<name>.json.p7b', an Outcome or Outline since 10.4.1)."""
+    return os.path.basename(path).lower().endswith(SEALED_SUFFIX)
 
 
 def sealed_output(path: str) -> bool:
     """True for a sealed ORC *output* (an outcome, a log) rather than a sealed archive.
 
-    Both are '<name>.7z.p7b'; what separates them is the extension underneath, because
-    'SystemInfo.7z.p7b' seals an archive while 'outcome.json.7z.p7b' seals a JSON file. Without
-    this the outcome would be ingested as if it were a result archive.
+    Both end in '.p7b'; what separates them is the extension underneath, because
+    'SystemInfo.7z.p7b' seals an archive while 'outcome.json.p7b' (or 'outcome.json.7z.p7b'
+    before 10.4.1) seals a JSON file. Without this the outcome would be ingested as if it were a
+    result archive.
     """
     name = sealed_name(path)
     return bool(name) and name.lower().endswith(SEALED_OUTPUT_EXTENSIONS)
@@ -270,7 +283,8 @@ def sidecar_dirs(source: str, keep_dir: str) -> list[str]:
 
 
 def sealed_sidecars(directory: str) -> list[str]:
-    """Every sealed ORC output ('<name>.7z.p7b' over a json/log/txt/xml) in 'directory'."""
+    """Every sealed ORC output ('<name>.7z.p7b' over a json/log/txt/xml, or '<name>.json.p7b')
+    in 'directory'."""
     try:
         entries = sorted(os.listdir(directory))
     except OSError:
@@ -283,6 +297,9 @@ def unseal_one(sealed: str, target: str, seven_zip: str, private_key=None,
                cms_backend=None) -> str:
     """Decrypt one sealed sidecar and put the file it holds at 'target'."""
     work = scratch.directory("unseal_")
+    if not sealed_in_7z(sealed):
+        return _unseal_json(sealed, target, work, private_key, cms_backend)
+
     archive = decrypt_archive(sealed, work, private_key, cms_backend)
     entries = sevenzip.list_entries(seven_zip, archive)
     if not entries:
@@ -297,13 +314,37 @@ def unseal_one(sealed: str, target: str, seven_zip: str, private_key=None,
     return target
 
 
+def _unseal_json(sealed: str, target: str, work: str, private_key=None,
+                 cms_backend=None) -> str:
+    """Decrypt a '<name>.json.p7b': the CMS content is the JSON itself, no 7z and no journal.
+
+    The content is checked to start like a JSON object before it takes the plain name: a wrong
+    key decrypts to garbage without an error (CMS over AES-CBC has no integrity check), and a
+    plain file once in place is reused rather than decrypted again.
+    """
+    decrypted = os.path.join(work, os.path.basename(target))
+    cms.decrypt(sealed, decrypted, private_key, cms_backend)
+    with open(decrypted, "rb") as f:
+        head = f.read(64).lstrip(b"\xef\xbb\xbf").lstrip()
+    if not head.startswith(b"{"):
+        os.remove(decrypted)
+        raise RuntimeError("decrypted to something that is not JSON - most likely the wrong "
+                           "private key")
+
+    if os.path.exists(target):
+        os.remove(target)
+    shutil.move(decrypted, target)
+    return target
+
+
 def unseal_sidecars(source: str, seven_zip: str, keep_dir: str, private_key=None,
                     cms_backend=None, refresh: bool = False) -> list[str]:
     """Unseal every Outcome, Outline, log and console output sealed beside the collection.
 
     Each lands in 'keep_dir' - the current directory, or next to the file it came from with
-    '--out-at-input' - under the sealed file's own name with only the extension dropped ('ORC_Outcome.json.7z.p7b' -> 'ORC_Outcome.json'). Doing this first means
-    everything downstream reads plain files and never has to care whether the collection was
+    '--out-at-input' - under the sealed file's own name with only the extension dropped
+    ('ORC_Outcome.json.p7b' or 'ORC_Outcome.json.7z.p7b' -> 'ORC_Outcome.json'). Doing this
+    first means everything downstream reads plain files and never has to care whether the collection was
     encrypted; an already-unsealed file is reused rather than decrypted again.
     """
     unsealed = []

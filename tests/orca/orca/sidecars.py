@@ -2,7 +2,8 @@
 
 Two rules (docs/superpowers/specs/2026-10-07-orca-dataset-layout-design.md, section 4.4):
 
-- One rule for every sealed file: '<name>.7z.p7b' holds '<name>', and when a plain '<name>' is
+- One rule for every sealed file: '<name>.7z.p7b' holds '<name>' (so does '<name>.json.p7b',
+  how ORC seals an Outcome or Outline since 10.4.1), and when a plain '<name>' is
   already there - in the collection, or in a dataset under the output - it is used and nothing
   is decrypted, so a fleet whose every host is current needs no key. Otherwise the sealed file
   is decrypted into scratch; ingest copies what it needs into the dataset, which then holds the
@@ -131,10 +132,10 @@ def _file_name(outcome: dict, key: str) -> str:
 def named_sidecar(by_name: dict, name: str) -> str | None:
     """The plain sidecar an Outcome names, from 'by_name' (lowercased basename -> path).
 
-    An encrypted run's Outcome names its log and Outline as delivered - '<x>.log.7z.p7b' - while
-    what is at hand is the plain '<x>.log' unsealed from it. Matching the sealed name alone left
-    the log attached to no run: it was never copied into the dataset, so every later run found
-    no plain copy and unsealed it again.
+    An encrypted run's Outcome names its log and Outline as delivered - '<x>.log.7z.p7b',
+    '<x>_Outline.json.p7b' - while what is at hand is the plain '<x>.log' unsealed from it.
+    Matching the sealed name alone left the log attached to no run: it was never copied into the
+    dataset, so every later run found no plain copy and unsealed it again.
     """
     if not name:
         return None

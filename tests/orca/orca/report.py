@@ -1141,7 +1141,8 @@ def unsealed_sidecar_dirs(dirs: list, work: str, private_key=None, cms_backend=N
                           refresh: bool = False) -> dict:
     """The plain sidecars of every sealed collection in 'dirs'; map run dir -> where they are.
 
-    A collection arrives with its Outcome, Outlines and log each sealed into a '.7z.p7b', and
+    A collection arrives with its Outcome, Outlines and log each sealed ('.json.p7b' for the
+    JSON files since 10.4.1, '.7z.p7b' otherwise), and
     without them a report can say almost nothing: not the machine's name, not which command
     failed. Each sealed one is put in the work dir, never beside the collection: a report only
     reads, and must leave what it reads as it was.
@@ -1174,9 +1175,11 @@ def unsealed_sidecar_dirs(dirs: list, work: str, private_key=None, cms_backend=N
                     shutil.copy(plain, os.path.join(target, name))
                 continue
 
-            if seven is None:
+            # A '.json.p7b' holds the JSON itself: only a '.7z.p7b' needs 7-Zip.
+            needs_7z = ingest.sealed_in_7z(path)
+            if needs_7z and seven is None:
                 seven = sevenzip.find_7z() or ""
-            if not seven:
+            if needs_7z and not seven:
                 # Not fatal: the views that read ORC's own files go quiet, the rest still print.
                 print(f"cannot unseal '{os.path.basename(path)}': 7z.exe not found")
                 continue
@@ -1358,8 +1361,7 @@ def holds_outcome(directory: str) -> bool:
     if ingest.find_outcome_jsons(directory):
         return True
 
-    suffix = OUTCOME_SUFFIX.lower() + ingest.SEALED_SUFFIX
-    return any(os.path.basename(path).lower().endswith(suffix)
+    return any((ingest.sealed_name(path) or "").lower().endswith(OUTCOME_SUFFIX.lower())
                for path in ingest.sealed_sidecars(directory))
 
 

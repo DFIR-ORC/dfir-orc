@@ -521,6 +521,32 @@ class TestUnsealedSidecarDirs(unittest.TestCase):
 
         self.assertEqual(mapped, {})
 
+    def test_a_json_sealed_without_7z_needs_no_7z(self):
+        # Since 10.4.1 the Outcome is a CMS message around the JSON: 7-Zip is not looked for.
+        directory = os.path.join(self.root.name, "ORC_SEALED")
+        os.makedirs(directory)
+        with open(os.path.join(directory, "ORC_HOST_Outcome.json.p7b"), "wb") as f:
+            f.write(b"sealed")
+
+        def fake_cms(src, dst, private_key=None, backend=None):
+            with open(dst, "w", encoding="utf-8") as f:
+                f.write(OUTCOME_DOC)
+            return "fake"
+
+        out = io.StringIO()
+        with mock.patch.object(report.sevenzip, "find_7z") as find_7z, \
+                mock.patch.object(report.ingest.cms, "decrypt", fake_cms), redirect_stdout(out):
+            mapped = report.unsealed_sidecar_dirs([directory], self.work)
+
+        find_7z.assert_not_called()
+        self.assertEqual(os.listdir(mapped[directory]), ["ORC_HOST_Outcome.json"])
+
+    def test_both_sealed_outcome_forms_make_a_collection(self):
+        for name in ("ORC_HOST_Outcome.json.p7b", "ORC_HOST_Outcome.json.7z.p7b"):
+            with tempfile.TemporaryDirectory() as directory:
+                open(os.path.join(directory, name), "wb").close()
+                self.assertTrue(report.holds_outcome(directory), name)
+
 
 def write_outcome(directory: str, host: str, run_id: str = "", code: int = 0) -> str:
     """An Outcome named the way ORC names one, so the sidecars of a run can be told apart."""
