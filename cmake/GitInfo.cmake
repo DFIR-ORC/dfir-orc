@@ -1,11 +1,52 @@
 find_package(Git REQUIRED)
 
 #
-# git_monitor_status: trigger a cmake configuration on commit/index changes
+# git_monitor_status: trigger a cmake configuration when HEAD moves (commit,
+# checkout, reset, rebase...) in the repository holding the calling directory.
+#
+# The git dir is resolved with `git rev-parse`, so submodules and worktrees
+# (where `.git` is a file) are handled. The reflog (`logs/HEAD`) is watched
+# rather than the index: the index is rewritten by `git add`, `git status` and
+# IDE polling, none of which changes what git_info() reports. Without a reflog,
+# HEAD and the ref it points to are watched instead. Only existing files are
+# added, since a missing configure dependency re-runs cmake on every build.
+# Not detected: a new tag on the current HEAD (reconfigure by hand).
 #
 function(git_monitor_status)
-  set_property(DIRECTORY
-    APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/.git/index)
+  execute_process(
+    COMMAND ${GIT_EXECUTABLE} rev-parse --path-format=absolute --git-dir --git-common-dir
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+    OUTPUT_VARIABLE _git_dirs
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    RESULT_VARIABLE _git_result
+    ERROR_QUIET
+  )
+  if(NOT _git_result EQUAL 0)
+    return()
+  endif()
+
+  string(REPLACE "\n" ";" _git_dirs "${_git_dirs}")
+  list(GET _git_dirs 0 _git_dir)
+  list(GET _git_dirs 1 _git_common_dir)
+
+  set(_deps)
+  if(EXISTS "${_git_dir}/logs/HEAD")
+    list(APPEND _deps "${_git_dir}/logs/HEAD")
+  elseif(EXISTS "${_git_dir}/HEAD")
+    list(APPEND _deps "${_git_dir}/HEAD")
+    file(STRINGS "${_git_dir}/HEAD" _head LIMIT_COUNT 1)
+    if(_head MATCHES "^ref: (.+)$")
+      if(EXISTS "${_git_common_dir}/${CMAKE_MATCH_1}")
+        list(APPEND _deps "${_git_common_dir}/${CMAKE_MATCH_1}")
+      elseif(EXISTS "${_git_common_dir}/packed-refs")
+        list(APPEND _deps "${_git_common_dir}/packed-refs")
+      endif()
+    endif()
+  endif()
+
+  if(_deps)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_deps})
+  endif()
 endfunction()
 
 
