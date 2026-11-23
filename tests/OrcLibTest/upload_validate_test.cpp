@@ -2235,4 +2235,138 @@ public:
     }
 };
 
+// A BITS upload over a file:// server keeps its SMB session, opened with the configured account, only while DFIR-ORC
+// runs: in async mode ORC exits while BITS still transfers and renames, which would then run as ORC's own identity
+TEST_CLASS(UploadBitsSmbModeValidateTest)
+{
+private:
+    static OutputSpec::Upload MakeBitsSmbUpload(OutputSpec::UploadMode mode)
+    {
+        OutputSpec::Upload u;
+        u.Method = OutputSpec::UploadMethod::BITS;
+        u.Mode = mode;
+        u.bitsMode = OutputSpec::BITSMode::SMB;
+        u.ServerName = L"host";
+        u.RootPath = L"\\share";
+        u.UserName = L"ORCTEST\\orcupload";
+        u.Password = L"secret";
+        return u;
+    }
+
+    static OutputSpec::Upload MakeBitsHttpUpload(OutputSpec::BITSMode mode)
+    {
+        OutputSpec::Upload u;
+        u.Method = OutputSpec::UploadMethod::BITS;
+        u.Mode = OutputSpec::UploadMode::Synchronous;
+        u.bitsMode = mode;
+        u.ServerName = L"host.example";
+        u.AuthScheme = OutputSpec::UploadAuthScheme::Negotiate;
+        return u;
+    }
+
+    // Parse an inline <upload> the way the config engine does, without a fixture on disk.
+    static HRESULT ReadInlineUpload(const std::string& xmlUtf8, OutputSpec::Upload& upload)
+    {
+        ConfigItem root;
+        root.strName = L"dfir-orc";
+        root.Flags = ConfigItem::MANDATORY;
+        root.dwIndex = 0L;
+        root.Status = ConfigItem::MISSING;
+
+        HRESULT hr = Orc::Config::Common::upload(root, 0);
+        if (FAILED(hr))
+        {
+            return hr;
+        }
+
+        auto stream = std::make_shared<MemoryStream>();
+        hr = stream->OpenForReadOnly(const_cast<char*>(xmlUtf8.data()), xmlUtf8.size());
+        if (FAILED(hr))
+        {
+            return hr;
+        }
+
+        ConfigFileReader reader;
+        hr = reader.ReadConfig(stream, root);
+        if (FAILED(hr))
+        {
+            return hr;
+        }
+
+        return upload.Configure(root.SubItems[0]);
+    }
+
+public:
+    TEST_METHOD(AsyncWithFileServerRefused)
+    {
+        const auto u = MakeBitsSmbUpload(OutputSpec::UploadMode::Asynchronous);
+
+        const auto v = u.Validate();
+        Assert::IsTrue(v.verdict == OutputSpec::Upload::Verdict::Refuse, L"BITS async over file:// must be refused");
+        Assert::IsTrue(v.message.find(L"async") != std::wstring::npos, v.message.c_str());
+    }
+
+    TEST_METHOD(SyncWithFileServerAccepted)
+    {
+        const auto u = MakeBitsSmbUpload(OutputSpec::UploadMode::Synchronous);
+
+        const auto v = u.Validate();
+        Assert::IsTrue(v.verdict != OutputSpec::Upload::Verdict::Refuse, v.message.c_str());
+    }
+
+    // Over HTTP(S) there is no SMB session to close: async keeps working as before
+    TEST_METHOD(AsyncWithHttpsServerUnaffected)
+    {
+        auto u = MakeBitsHttpUpload(OutputSpec::BITSMode::HTTPS);
+        u.Mode = OutputSpec::UploadMode::Asynchronous;
+        u.AuthScheme = OutputSpec::UploadAuthScheme::NTLM;
+        u.UserName = L"ORCTEST\\orcupload";
+        u.Password = L"secret";
+
+        const auto v = u.Validate();
+        Assert::IsTrue(v.verdict != OutputSpec::Upload::Verdict::Refuse, v.message.c_str());
+    }
+
+    // CopyFileAgent never reads Mode: the copy runs in-process, so the rule is BITS-only
+    TEST_METHOD(FileCopyAsyncUnaffected)
+    {
+        auto u = MakeBitsSmbUpload(OutputSpec::UploadMode::Asynchronous);
+        u.Method = OutputSpec::UploadMethod::FileCopy;
+
+        const auto v = u.Validate();
+        Assert::IsTrue(v.verdict != OutputSpec::Upload::Verdict::Refuse, v.message.c_str());
+    }
+
+    // The configuration as written: mode="async" with a file:// server is refused, mode="sync" is not
+    TEST_METHOD(AsyncWithFileServerFromXml)
+    {
+        OutputSpec::Upload asyncUpload;
+        Assert::IsTrue(
+            SUCCEEDED(ReadInlineUpload(
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+                "<dfir-orc>\n"
+                "  <upload method=\"bits\" mode=\"async\" server=\"file://nas/drop$\" user=\"u\" password=\"p\" />\n"
+                "</dfir-orc>\n",
+                asyncUpload)),
+            L"the async fixture must parse");
+        Assert::IsTrue(asyncUpload.bitsMode == OutputSpec::BITSMode::SMB, L"a file:// server is BITS over SMB");
+        const auto refused = asyncUpload.Validate();
+        Assert::IsTrue(
+            refused.verdict == OutputSpec::Upload::Verdict::Refuse, L"BITS async over file:// must be refused");
+        Assert::IsTrue(refused.message.find(L"async") != std::wstring::npos, refused.message.c_str());
+
+        OutputSpec::Upload syncUpload;
+        Assert::IsTrue(
+            SUCCEEDED(ReadInlineUpload(
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+                "<dfir-orc>\n"
+                "  <upload method=\"bits\" mode=\"sync\" server=\"file://nas/drop$\" user=\"u\" password=\"p\" />\n"
+                "</dfir-orc>\n",
+                syncUpload)),
+            L"the sync fixture must parse");
+        const auto accepted = syncUpload.Validate();
+        Assert::IsTrue(accepted.verdict != OutputSpec::Upload::Verdict::Refuse, accepted.message.c_str());
+    }
+};
+
 }  // namespace Orc::Test

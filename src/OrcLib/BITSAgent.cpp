@@ -266,20 +266,24 @@ BITSAgent::UploadFile(
         return hr;
     }
 
-    ULONG ulNotifyFlags = 0L;
+    // Fail closed: the callback runs Complete(), without it the job would stay TRANSFERRED and IsComplete would wait
+    // on it for nothing
     Guard::ComPtr<IBackgroundCopyCallback2> pNotify = new CNotifyInterface(
         m_config.JobName, request, m_notificationTarget, bDeleteWhenCopied, strLocalName, strRemotePath);
-    if (SUCCEEDED(hr = job->SetNotifyInterface(pNotify)))
+    if (FAILED(hr = job->SetNotifyInterface(pNotify)))
     {
-        ulNotifyFlags |= BG_NOTIFY_JOB_TRANSFERRED | BG_NOTIFY_JOB_ERROR;
-        if (FAILED(hr = job->SetNotifyFlags(ulNotifyFlags)))
-        {
-            Log::Error("Failed to SetNotifyFlags to delete uploaded files [{}]", SystemError(hr));
-        }
+        Log::Error(
+            L"Failed to set the notification interface on BITS job '{}' [{}]", m_config.JobName, SystemError(hr));
+        CancelJob(*job);
+        return hr;
     }
-    else
+
+    ULONG ulNotifyFlags = BG_NOTIFY_JOB_TRANSFERRED | BG_NOTIFY_JOB_ERROR;
+    if (FAILED(hr = job->SetNotifyFlags(ulNotifyFlags)))
     {
-        Log::Error("Failed to SetNotifyInterface to delete uploaded files [{}]", SystemError(hr));
+        Log::Error(L"Failed to set the notification flags on BITS job '{}' [{}]", m_config.JobName, SystemError(hr));
+        CancelJob(*job);
+        return hr;
     }
 
     if (job2 == nullptr)
@@ -388,13 +392,16 @@ HRESULT BITSAgent::IsComplete(bool bReadyToExit, bool& hasFailure)
                     case BG_JOB_STATE_TRANSFERRING:
                     case BG_JOB_STATE_SUSPENDED:
                     case BG_JOB_STATE_TRANSIENT_ERROR:
+                    // TRANSFERRED only means the bytes are on the server: the rename and the delete-when-copied
+                    // run in the JobTransferred callback (Complete() makes it ACKNOWLEDGED), and over SMB they
+                    // need the connection UnInitialize closes
+                    case BG_JOB_STATE_TRANSFERRED:
                         // Those status indicate a job "in progress"
                         return S_FALSE;
                     case BG_JOB_STATE_ERROR: {
                         hasFailure = true;
                     }
                     break;
-                    case BG_JOB_STATE_TRANSFERRED:
                     case BG_JOB_STATE_ACKNOWLEDGED:
                     case BG_JOB_STATE_CANCELLED:
                         // Those status indicate a job "complete": either on error or transfered
@@ -901,12 +908,28 @@ HRESULT CNotifyInterface::JobTransferred(IBackgroundCopyJob* pJob)
     // Add logic that will not block the callback thread. If you need to perform
     // extensive logic at this time, consider creating a separate thread to perform
     // the work.
+    // Fail closed: a job whose Complete() failed (BITS could not rename the temporary file, see the Remarks of
+    // IBackgroundCopyJob::Complete) stays TRANSFERRED, which IsComplete now waits on; cancelling it ends that wait
+    // and the failure notification carries the error
     hr = pJob->Complete();
     if (FAILED(hr))
     {
-        // Handle error. BITS probably was unable to rename one or more of the
-        // temporary files. See the Remarks section of the IBackgroundCopyJob::Complete
-        // method for more details.
+        Log::Error(L"Failed to complete BITS job '{}' for '{}' [{}]", m_strJobName, m_source, SystemError(hr));
+
+        if (HRESULT hrCancel = pJob->Cancel(); FAILED(hrCancel))
+        {
+            Log::Debug(L"Failed to cancel BITS job '{}' [{}]", m_strJobName, SystemError(hrCancel));
+        }
+
+        auto notify = UploadNotification::MakeFailureNotification(
+            m_request,
+            UploadNotification::Type::UploadComplete,
+            m_source,
+            m_destination,
+            hr,
+            L"Failed to complete the BITS job (rename of the uploaded file)");
+        Concurrency::send(m_pNotificationTarget, notify);
+        return S_OK;
     }
 
     if (m_bDeleteWhenUploaded && !m_source.empty())
