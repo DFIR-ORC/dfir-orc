@@ -263,6 +263,16 @@ Result<bool> CancelBitsJob(IBackgroundCopyManager& manager, const GUID& id)
         return DecideBitsJobAction(state) == BitsJobAction::WaitGone;
     }
 
+    // A cancelled upload keeps retrying its server-side cleanup for up to 24 h, or the no-progress timeout if
+    // shorter: with a timeout of 0, BITS makes one attempt (about 30 s measured) and forgets the job, so a job whose
+    // server cannot be reached leaves the queue within kBitsJobsGoneTimeout instead of blocking the next uploads.
+    // Consequence: its temporary file ('<name>-{guid}BITS.tmp') may stay on the server. Only effective before the
+    // cancel; a failure here does not stop the cancel, the wait still decides.
+    if (HRESULT hrTimeout = job->SetNoProgressTimeout(0); FAILED(hrTimeout))
+    {
+        Log::Debug(L"Failed to set the no-progress timeout of BITS job {} [{}]", id, SystemError(hrTimeout));
+    }
+
     hr = job->Cancel();
     if (SUCCEEDED(hr))
     {
@@ -437,7 +447,8 @@ HRESULT SetJobMarker(IBackgroundCopyJob& job)
 }
 
 // A failed job is cancelled while ORC runs: left in ERROR it would stay in the queue and, once ORC's session is gone,
-// could be resumed as the job owner
+// could be resumed as the job owner. The no-progress timeout is left as is, unlike CancelBitsJob: the server was just
+// reachable, so the normal cleanup should remove the temporary file.
 void CancelFailedJob(IBackgroundCopyJob& job, const std::wstring& jobName)
 {
     if (HRESULT hr = job.Cancel(); FAILED(hr))

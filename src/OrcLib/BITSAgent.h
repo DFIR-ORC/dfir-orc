@@ -106,8 +106,10 @@ constexpr std::wstring_view kOrcBitsJobDescription = L"DFIR-ORC upload";
 
 // How long cancelled jobs are given to leave the BITS queue. A cancelled upload is not over when Cancel returns:
 // BITS still deletes its temporary file on the server, over SMB with the stored credential or the session, and only
-// then forgets the job. Long enough for that cleanup on a reachable server, short enough not to stall a collection;
-// a job still known when it expires fails the upload (fail closed).
+// then forgets the job. Long enough for that cleanup on a reachable server, and for the single attempt BITS makes
+// on an unreachable one (the job is cancelled with a no-progress timeout of 0, about 30 s measured), short enough not
+// to stall a collection. A job still known when it expires fails the upload (fail closed): one already CANCELLED
+// before this run, whose timeout can no longer be changed, or a cleanup slower than the wait.
 constexpr std::chrono::seconds kBitsJobsGoneTimeout {60};
 constexpr std::chrono::milliseconds kBitsJobsGonePollInterval {250};
 
