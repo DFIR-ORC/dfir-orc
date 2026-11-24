@@ -168,6 +168,42 @@ Result<void> Orc::StoreSmbCredential(const std::wstring& target, const std::wstr
     return Success<void>();
 }
 
+Result<void> Orc::DeleteOrcSmbCredential(const std::wstring& target)
+{
+    const auto existing = ReadExistingEntry(target);
+    if (existing.has_error())
+    {
+        Log::Debug(L"Failed to read the stored credential for '{}' [{}]", target, existing.error());
+        return existing.error();
+    }
+
+    if (!existing.value().has_value())
+    {
+        return Success<void>();
+    }
+
+    if (!*existing.value())
+    {
+        Log::Debug(L"The stored credential for '{}' was not created by DFIR-ORC, it is left in place", target);
+        return Success<void>();
+    }
+
+    if (!CredDeleteW(target.c_str(), CRED_TYPE_DOMAIN_PASSWORD, 0))
+    {
+        auto ec = LastWin32Error();
+        if (ec == Win32Error(ERROR_NOT_FOUND))
+        {
+            return Success<void>();
+        }
+
+        Log::Debug(L"Failed CredDeleteW for '{}' [{}]", target, ec);
+        return ec;
+    }
+
+    Log::Debug(L"Deleted the stored credential for '{}'", target);
+    return Success<void>();
+}
+
 Result<void> Orc::DeleteOrcSmbCredentials()
 {
     DWORD count = 0;

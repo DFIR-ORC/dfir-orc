@@ -55,6 +55,9 @@ private:
 
     std::vector<BITSJob> m_jobs;
 
+    // Over SMB with 'user': the Credential Manager target this agent stored, removed once no ORC job needs it
+    std::optional<std::wstring> m_storedCredentialTarget;
+
     HRESULT CheckFileUploadOverHttp(const std::wstring& strRemoteName, std::optional<uint64_t>& fileSize);
     HRESULT CheckFileUploadOverSMB(const std::wstring& strRemoteName, std::optional<uint64_t>& fileSize);
 
@@ -138,6 +141,11 @@ struct BitsJobsClearing
 // knows any of them: a cancelled SMB job still deletes its temporary file on the share after Cancel returns, with
 // that entry; without it, the cleanup reconnects as the computer account. Otherwise every entry stays in place.
 bool MayRemoveStoredCredentials(const BitsJobsClearing& clearing);
+
+// Whether the credential this agent stored may be removed when it is done: only when the listing of ORC's upload
+// jobs succeeded and none is still known to BITS. Otherwise it stays: a pending job (one still cleaning up after a
+// cancel included) would reconnect as the computer account without it.
+bool MayRemoveOwnStoredCredential(bool listingSucceeded, size_t orcJobsStillKnown);
 
 // Whether this run clears the jobs of former runs: once per process, by its first BITS agent, unless
 // 'keep_former_jobs'. Later agents of the same run must not cancel the jobs the earlier ones handed to BITS.

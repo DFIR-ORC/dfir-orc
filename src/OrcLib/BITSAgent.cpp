@@ -395,6 +395,34 @@ HRESULT ClearFormerRuns(IBackgroundCopyManager& manager)
     return S_OK;
 }
 
+// Removes the credential stored for 'target' once no upload job of ORC is known to BITS: the share password does not
+// stay on the host for nothing. Kept while a job is pending, or when the jobs cannot be listed. A failure is logged
+// and does not fail the upload: the next run removes the entry.
+void RemoveOwnStoredCredentialIfUnused(IBackgroundCopyManager& manager, const std::wstring& target)
+{
+    const auto jobs = ListFormerOrcJobs(manager);
+    if (jobs.has_error())
+    {
+        Log::Debug(L"Failed to list the upload jobs, the credential for '{}' is kept [{}]", target, jobs.error());
+    }
+
+    const size_t stillKnown = jobs.has_error() ? 0 : jobs.value().size();
+    if (!MayRemoveOwnStoredCredential(!jobs.has_error(), stillKnown))
+    {
+        Log::Debug(L"The stored credential for '{}' is kept for {} pending upload job(s)", target, stillKnown);
+        return;
+    }
+
+    const auto deleted = DeleteOrcSmbCredential(target);
+    if (deleted.has_error())
+    {
+        Log::Warn(
+            L"BITSAgent failed to delete the stored credential for '{}', the next run removes it [{}]",
+            target,
+            deleted.error());
+    }
+}
+
 // Fail closed: a job without ORC's description cannot be recognised, hence cleared, by a later run
 HRESULT SetJobMarker(IBackgroundCopyJob& job)
 {
@@ -508,6 +536,11 @@ bool Orc::MayRemoveStoredCredentials(const BitsJobsClearing& clearing)
     return clearing.everyCancelSucceeded && clearing.jobsStillKnown == 0;
 }
 
+bool Orc::MayRemoveOwnStoredCredential(bool listingSucceeded, size_t orcJobsStillKnown)
+{
+    return listingSucceeded && orcJobsStillKnown == 0;
+}
+
 bool Orc::ShouldClearFormerBitsJobs(bool keepFormerJobs, bool alreadyDecided)
 {
     return !keepFormerJobs && !alreadyDecided;
@@ -603,11 +636,21 @@ HRESULT BITSAgent::Initialize()
                 stored.error());
             return ToHRESULT(stored.error());
         }
+
+        m_storedCredentialTarget = target;
     }
 
     // Over SMB, the connection ('net use') also lets the existence check reach the share with the credentials.
     // Always opened: without 'user' and 'password' it is anonymous, never ORC's own identity
-    return OpenUploadSmbConnection(m_config, L"BITSAgent", m_connection);
+    hr = OpenUploadSmbConnection(m_config, L"BITSAgent", m_connection);
+    if (FAILED(hr) && m_storedCredentialTarget)
+    {
+        // No job will be created by this agent: its entry goes unless a job of ORC still needs it
+        RemoveOwnStoredCredentialIfUnused(*m_pbcm, *m_storedCredentialTarget);
+        m_storedCredentialTarget.reset();
+    }
+
+    return hr;
 }
 
 HRESULT
@@ -907,6 +950,13 @@ HRESULT BITSAgent::UnInitialize()
                 kBitsJobsGoneTimeout.count());
             hr = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
         }
+    }
+
+    // Kept only while an upload job of ORC is pending (this agent's or another's), to resume it after a reboot
+    if (m_storedCredentialTarget && m_pbcm)
+    {
+        RemoveOwnStoredCredentialIfUnused(*m_pbcm, *m_storedCredentialTarget);
+        m_storedCredentialTarget.reset();
     }
 
     m_connection.Close();

@@ -40,6 +40,10 @@ Result<void> StoreSmbCredential(const std::wstring& target, const std::wstring& 
 // Deletes every CRED_TYPE_DOMAIN_PASSWORD entry of the current account carrying kOrcStoredCredentialComment
 Result<void> DeleteOrcSmbCredentials();
 
+// Deletes the entry for 'target' if and only if it carries kOrcStoredCredentialComment: a missing entry or one ORC
+// did not create is left as is, and is not an error
+Result<void> DeleteOrcSmbCredential(const std::wstring& target);
+
 // Pure helpers, exposed for the unit tests
 
 // The host of the UNC path BITSAgent builds ('\\' + ServerName + RootPath): ServerName up to its first separator.

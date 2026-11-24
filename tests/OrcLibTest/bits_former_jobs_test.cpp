@@ -87,6 +87,17 @@ public:
         Assert::IsFalse(MayRemoveStoredCredentials(clearing));
     }
 
+    // At exit the agent's own entry goes only when the listing worked and no job of ORC is left
+    TEST_METHOD(OwnStoredCredentialIsRemovedOnlyWithoutPendingJob)
+    {
+        Assert::IsTrue(MayRemoveOwnStoredCredential(true, 0));
+
+        Assert::IsFalse(MayRemoveOwnStoredCredential(true, 1), L"a pending job keeps the entry");
+        Assert::IsFalse(MayRemoveOwnStoredCredential(true, 5));
+        Assert::IsFalse(MayRemoveOwnStoredCredential(false, 0), L"a failed listing keeps the entry");
+        Assert::IsFalse(MayRemoveOwnStoredCredential(false, 2));
+    }
+
     TEST_METHOD(FormerJobsAreClearedOncePerProcessUnlessKept)
     {
         Assert::IsTrue(ShouldClearFormerBitsJobs(false, false));
