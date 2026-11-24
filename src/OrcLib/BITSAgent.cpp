@@ -20,6 +20,7 @@
 #include <boost/scope_exit.hpp>
 
 #include "BITSAgent.h"
+#include "Network/Http/HttpClient.h"  // SplitHostPort
 #include "OutputSpec.h"
 #include "ParameterCheck.h"
 #include "Text/Fmt/GUID.h"
@@ -551,6 +552,15 @@ HRESULT BITSAgent::CheckFileUploadOverHttp(const std::wstring& strRemoteName, st
 
     std::wstring strRemotePath = GetRemotePath(strRemoteName);
 
+    // WinHttpConnect takes the port apart from the host name: "host:8080" as a server name is E_INVALIDARG. Without
+    // a port, INTERNET_DEFAULT_PORT lets WinHTTP pick 80 or 443 from the request's WINHTTP_FLAG_SECURE.
+    const auto hostPort = SplitHostPort(m_config.ServerName, INTERNET_DEFAULT_PORT);
+    if (hostPort.has_error())
+    {
+        Log::Debug(L"Failed to split host and port of '{}' [{}]", m_config.ServerName, hostPort.error());
+        return ToHRESULT(hostPort.error());
+    }
+
     // Use WinHttpOpen to obtain a session handle.
     HINTERNET hSession = WinHttpOpen(
         L"WinHTTP Program/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
@@ -564,7 +574,7 @@ HRESULT BITSAgent::CheckFileUploadOverHttp(const std::wstring& strRemoteName, st
     BOOST_SCOPE_EXIT_END;
 
     // Specify an HTTP server.
-    HINTERNET hConnect = WinHttpConnect(hSession, m_config.ServerName.c_str(), INTERNET_DEFAULT_PORT, 0);
+    HINTERNET hConnect = WinHttpConnect(hSession, hostPort.value().host.c_str(), hostPort.value().port, 0);
     if (hConnect == NULL)
     {
         hr = HRESULT_FROM_WIN32(GetLastError());

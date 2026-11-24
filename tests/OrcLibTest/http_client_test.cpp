@@ -45,6 +45,27 @@ public:
         Assert::AreEqual(9000, (int)hp->port);
     }
 
+    TEST_METHOD(SplitHostPortIpv4WithPort)
+    {
+        // The server of a BITS upload as issue 134 met it: WinHttpConnect needs the two apart.
+        const auto hp = SplitHostPort(L"192.168.254.102:8080", INTERNET_DEFAULT_PORT);
+        Assert::IsTrue(hp.has_value());
+        Assert::AreEqual(std::wstring(L"192.168.254.102"), hp->host);
+        Assert::AreEqual(8080, (int)hp->port);
+    }
+
+    TEST_METHOD(SplitHostPortNoPortKeepsDefault)
+    {
+        // INTERNET_DEFAULT_PORT (0) is handed back untouched, so WinHTTP still picks 80 or 443 from the scheme.
+        for (const wchar_t* server : {L"192.168.254.102", L"host.example", L"[2001:db8::1]"})
+        {
+            const auto hp = SplitHostPort(server, INTERNET_DEFAULT_PORT);
+            Assert::IsTrue(hp.has_value());
+            Assert::AreEqual(std::wstring(server), hp->host);
+            Assert::AreEqual((int)INTERNET_DEFAULT_PORT, (int)hp->port);
+        }
+    }
+
     TEST_METHOD(SplitHostPortMalformedPortRefused)
     {
         // A separator is present but the port is invalid: a configuration error, refused (std::nullopt)
