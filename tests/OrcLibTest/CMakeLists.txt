@@ -72,6 +72,7 @@ set(SRC_UTILITIES
     "temporary.cpp"
     "upload_validate_test.cpp"
     "bits_auth_scheme_test.cpp"
+    "bits_former_jobs_test.cpp"
     "upload_destinations_test.cpp"
     "config_file_sample_test.cpp"
     "webdav_upload_test.cpp"

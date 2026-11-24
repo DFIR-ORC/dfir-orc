@@ -202,11 +202,10 @@ HRESULT Orc::Config::Common::uploads(ConfigItem& parent, DWORD dwIndex)
 }
 
 // The shared tail of the <upload> schema: proxy attributes (indices 22-26), follow_redirects (27), the
-// AWS SigV4 attributes (28-33) and the retry policy (34-35). Must be registered AFTER the <header> list
-// (20) and <rest> list (21) because ConfigItem::AddAttribute requires dwIndex == SubItems.size() (strictly
-// ascending registration). Shared by upload() and Wolf::upload() so the two schemas stay in sync.
-// The single 'proxy' attribute carries the discovery mode (host:port / system / wpad / pac:url / *.pac);
-// see Orc::ClassifyProxy.
+// AWS SigV4 attributes (28-33), the retry policy (34-35) and keep_former_jobs (36). Must be registered AFTER the
+// <header> list (20) and <rest> list (21) because ConfigItem::AddAttribute requires dwIndex == SubItems.size()
+// (strictly ascending registration). Shared by upload() and Wolf::upload() so the two schemas stay in sync. The single
+// 'proxy' attribute carries the discovery mode (host:port / system / wpad / pac:url / *.pac); see Orc::ClassifyProxy.
 HRESULT Orc::Config::Common::upload_proxy_attributes(ConfigItem& item)
 {
     HRESULT hr = E_FAIL;
@@ -237,6 +236,8 @@ HRESULT Orc::Config::Common::upload_proxy_attributes(ConfigItem& item)
     if (FAILED(hr = item.AddAttribute(L"retry", CONFIG_UPLOAD_RETRY, ConfigItem::OPTION)))
         return hr;
     if (FAILED(hr = item.AddAttribute(L"retry_delay", CONFIG_UPLOAD_RETRY_DELAY, ConfigItem::OPTION)))
+        return hr;
+    if (FAILED(hr = item.AddAttribute(L"keep_former_jobs", CONFIG_UPLOAD_KEEP_FORMER_JOBS, ConfigItem::OPTION)))
         return hr;
     return S_OK;
 }

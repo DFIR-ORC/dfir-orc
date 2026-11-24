@@ -808,6 +808,8 @@ source_group(Network\\Http FILES ${SRC_NETWORK_HTTP})
 set(SRC_NETWORK_SMB
     "Network/Smb/SmbConnection.cpp"
     "Network/Smb/SmbConnection.h"
+    "Network/Smb/SmbStoredCredential.cpp"
+    "Network/Smb/SmbStoredCredential.h"
 )
 
 source_group(Network\\Smb FILES ${SRC_NETWORK_SMB})

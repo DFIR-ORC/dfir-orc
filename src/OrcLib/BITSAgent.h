@@ -13,22 +13,37 @@
 
 #include <bits.h>
 
+#include <chrono>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+
 #pragma managed(push, off)
 
 namespace Orc {
 
-class BITSJob
+// The failure of a job as the notification callback saw it. A failed job is cancelled (see JobError), so its state
+// ends CANCELLED and BITS no longer gives its error: IsComplete reads it here instead.
+class BitsJobFailure
 {
-    friend class BITSAgent;
+public:
+    void Record(HRESULT error, const std::wstring& description);
+    bool Failed() const;
+    std::wstring Description() const;
 
 private:
-    const GUID& m_id;
-    Guard::ComPtr<IBackgroundCopyJob> m_job;
+    mutable std::mutex m_lock;
+    bool m_failed = false;
+    HRESULT m_error = S_OK;
+    std::wstring m_description;
+};
 
-public:
-    BITSJob(const GUID& id, const Guard::ComPtr<IBackgroundCopyJob>& job)
-        : m_id(id)
-        , m_job(job) {};
+struct BITSJob
+{
+    GUID m_id;
+    Guard::ComPtr<IBackgroundCopyJob> m_job;
+    std::shared_ptr<BitsJobFailure> m_failure;
 };
 
 class BITSAgent : public UploadAgent
@@ -81,6 +96,52 @@ public:
 // NTLM otherwise, and neither API lets the caller forbid NTLM. A server offering Negotiate without a service
 // principal name known to the domain, as a rogue one, therefore still receives an NTLM response.
 Result<DWORD> SelectHttpAuthScheme(OutputSpec::UploadAuthScheme configured, bool hasCredentials, DWORD offeredSchemes);
+
+// Description of every upload job ORC creates: how a later run recognises the jobs it may clear. The display name
+// cannot serve, it is the optional 'job' attribute and empty without it.
+constexpr std::wstring_view kOrcBitsJobDescription = L"DFIR-ORC upload";
+
+// How long cancelled jobs are given to leave the BITS queue. A cancelled upload is not over when Cancel returns:
+// BITS still deletes its temporary file on the server, over SMB with the stored credential or the session, and only
+// then forgets the job. Long enough for that cleanup on a reachable server, short enough not to stall a collection;
+// a job still known when it expires fails the upload (fail closed).
+constexpr std::chrono::seconds kBitsJobsGoneTimeout {60};
+constexpr std::chrono::milliseconds kBitsJobsGonePollInterval {250};
+
+enum class BitsJobAction
+{
+    None,  // nothing left to do on the server
+    WaitGone,  // already cancelled, BITS may still be cleaning up
+    CancelAndWaitGone,
+};
+
+// Pure helpers of BITSAgent, exposed for the unit tests
+
+// ACKNOWLEDGED is over (renamed on the server); CANCELLED still has its cleanup to run; every other state is cancelled
+BitsJobAction DecideBitsJobAction(BG_JOB_STATE state);
+
+// Whether a job is one ORC created: an upload carrying kOrcBitsJobDescription. Any other job is never touched.
+bool IsOrcBitsUploadJob(BG_JOB_TYPE type, const wchar_t* description);
+
+// Only "BITS no longer knows the job" ends the wait: GetJob failing with BG_E_NOT_FOUND. A job found, whatever its
+// state (CANCELLED included), is still known; any other failure says nothing and is not taken for "gone".
+bool IsBitsJobGone(HRESULT getJobResult);
+
+// What clearing a set of jobs came to
+struct BitsJobsClearing
+{
+    bool everyCancelSucceeded = true;
+    size_t jobsStillKnown = 0;  // when the wait ended: found by GetJob, or GetJob failed otherwise
+};
+
+// The stored credentials of former runs may be removed only once every former job was cancelled AND BITS no longer
+// knows any of them: a cancelled SMB job still deletes its temporary file on the share after Cancel returns, with
+// that entry; without it, the cleanup reconnects as the computer account. Otherwise every entry stays in place.
+bool MayRemoveStoredCredentials(const BitsJobsClearing& clearing);
+
+// Whether this run clears the jobs of former runs: once per process, by its first BITS agent, unless
+// 'keep_former_jobs'. Later agents of the same run must not cancel the jobs the earlier ones handed to BITS.
+bool ShouldClearFormerBitsJobs(bool keepFormerJobs, bool alreadyDecided);
 
 }  // namespace Orc
 

@@ -9,7 +9,10 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <sstream>
 #include <regex>
@@ -21,6 +24,7 @@
 
 #include "BITSAgent.h"
 #include "Network/Http/HttpClient.h"  // SplitHostPort
+#include "Network/Smb/SmbStoredCredential.h"
 #include "OutputSpec.h"
 #include "ParameterCheck.h"
 #include "Text/Fmt/GUID.h"
@@ -40,8 +44,10 @@ public:
         UploadNotification::ITarget& pNotificationTarget,
         bool bDeleteWhenUploaded,
         const std::wstring& source,
-        const std::wstring& destination)
+        const std::wstring& destination,
+        std::shared_ptr<BitsJobFailure> failure)
         : m_request(request)
+        , m_failure(std::move(failure))
         , m_strJobName(strJobName)
         , m_bDeleteWhenUploaded(bDeleteWhenUploaded)
         , m_source(source)
@@ -66,6 +72,7 @@ private:
     LONG m_PendingJobModificationCount = 0L;
 
     UploadMessage::Ptr m_request;
+    std::shared_ptr<BitsJobFailure> m_failure;
     std::wstring m_strJobName;
     std::wstring m_source;
     std::wstring m_destination;
@@ -143,7 +150,368 @@ HRESULT SetJobCredentials(
     return S_OK;
 }
 
+struct CoTaskMemDeleter
+{
+    void operator()(void* p) const noexcept { CoTaskMemFree(p); }
+};
+
+using CoTaskString = std::unique_ptr<wchar_t, CoTaskMemDeleter>;
+
+// Whether the former runs were already cleared, or deliberately kept, by an earlier BITS agent of this process
+std::mutex g_formerJobsLock;
+bool g_formerJobsDecided = false;
+
+Result<bool> IsOrcJob(IBackgroundCopyJob& job)
+{
+    BG_JOB_TYPE type = BG_JOB_TYPE_DOWNLOAD;
+    if (HRESULT hr = job.GetType(&type); FAILED(hr))
+    {
+        Log::Debug(L"Failed to read the type of a BITS job [{}]", SystemError(hr));
+        return SystemError(hr);
+    }
+
+    wchar_t* rawDescription = nullptr;
+    if (HRESULT hr = job.GetDescription(&rawDescription); FAILED(hr))
+    {
+        Log::Debug(L"Failed to read the description of a BITS job [{}]", SystemError(hr));
+        return SystemError(hr);
+    }
+
+    CoTaskString description(rawDescription);
+    return IsOrcBitsUploadJob(type, description.get());
+}
+
+// The upload jobs ORC created in former runs, owned by the current account (EnumJobs without
+// BG_JOB_ENUM_ALL_USERS). Fail closed: a job that cannot be read may be one of ORC's, whose stored credential would
+// then be deleted under it.
+Result<std::vector<GUID>> ListFormerOrcJobs(IBackgroundCopyManager& manager)
+{
+    Guard::ComPtr<IEnumBackgroundCopyJobs> jobs;
+    if (HRESULT hr = manager.EnumJobs(0, &jobs); FAILED(hr))
+    {
+        Log::Debug(L"Failed IBackgroundCopyManager::EnumJobs [{}]", SystemError(hr));
+        return SystemError(hr);
+    }
+
+    std::vector<GUID> ids;
+    for (;;)
+    {
+        Guard::ComPtr<IBackgroundCopyJob> job;
+        ULONG fetched = 0;
+        const HRESULT hr = jobs->Next(1, &job, &fetched);
+        if (FAILED(hr))
+        {
+            Log::Debug(L"Failed IEnumBackgroundCopyJobs::Next [{}]", SystemError(hr));
+            return SystemError(hr);
+        }
+
+        if (hr == S_FALSE || fetched == 0 || !job)
+        {
+            break;
+        }
+
+        const auto isOrc = IsOrcJob(*job);
+        if (isOrc.has_error())
+        {
+            Log::Debug(L"Failed to tell whether a BITS job is one of DFIR-ORC [{}]", isOrc.error());
+            return isOrc.error();
+        }
+
+        if (!isOrc.value())
+        {
+            continue;
+        }
+
+        GUID id = {};
+        if (HRESULT hrId = job->GetId(&id); FAILED(hrId))
+        {
+            Log::Debug(L"Failed to read the identifier of a BITS job [{}]", SystemError(hrId));
+            return SystemError(hrId);
+        }
+
+        ids.push_back(id);
+    }
+
+    return ids;
+}
+
+// Cancels the job as its state asks (see DecideBitsJobAction). Returns whether BITS may still know it afterwards.
+Result<bool> CancelBitsJob(IBackgroundCopyManager& manager, const GUID& id)
+{
+    Guard::ComPtr<IBackgroundCopyJob> job;
+    HRESULT hr = manager.GetJob(id, &job);
+    if (IsBitsJobGone(hr))
+    {
+        return false;
+    }
+
+    if (FAILED(hr))
+    {
+        Log::Debug(L"Failed to get BITS job {} [{}]", id, SystemError(hr));
+        return SystemError(hr);
+    }
+
+    BG_JOB_STATE state = BG_JOB_STATE_QUEUED;
+    if (hr = job->GetState(&state); FAILED(hr))
+    {
+        Log::Debug(L"Failed to read the state of BITS job {} [{}]", id, SystemError(hr));
+        return SystemError(hr);
+    }
+
+    if (DecideBitsJobAction(state) != BitsJobAction::CancelAndWaitGone)
+    {
+        return DecideBitsJobAction(state) == BitsJobAction::WaitGone;
+    }
+
+    hr = job->Cancel();
+    if (SUCCEEDED(hr))
+    {
+        return true;
+    }
+
+    // The job turned CANCELLED or ACKNOWLEDGED meanwhile: decide again from the state it reached
+    if (hr == BG_E_INVALID_STATE && SUCCEEDED(job->GetState(&state))
+        && DecideBitsJobAction(state) != BitsJobAction::CancelAndWaitGone)
+    {
+        return DecideBitsJobAction(state) == BitsJobAction::WaitGone;
+    }
+
+    Log::Debug(L"Failed to cancel BITS job {} [{}]", id, SystemError(hr));
+    return SystemError(hr);
+}
+
+// Cancels the jobs, then waits, at most 'timeout', until BITS no longer knows any of them (see IsBitsJobGone).
+// 'pendingJob' names one job that failed its cancel or was still known when the wait ended.
+BitsJobsClearing ClearBitsJobs(
+    IBackgroundCopyManager& manager,
+    const std::vector<GUID>& ids,
+    std::chrono::milliseconds timeout,
+    GUID& pendingJob)
+{
+    BitsJobsClearing clearing;
+    std::vector<GUID> waiting;
+
+    for (const GUID& id : ids)
+    {
+        const auto mayBeKnown = CancelBitsJob(manager, id);
+        if (mayBeKnown.has_error())
+        {
+            Log::Debug(L"Failed to clear BITS job {} [{}]", id, mayBeKnown.error());
+            clearing.everyCancelSucceeded = false;
+            pendingJob = id;
+            continue;
+        }
+
+        if (mayBeKnown.value())
+        {
+            waiting.push_back(id);
+        }
+    }
+
+    // Polled: BITS has no notification for a job leaving the queue
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (!waiting.empty())
+    {
+        std::vector<GUID> stillKnown;
+        for (const GUID& id : waiting)
+        {
+            Guard::ComPtr<IBackgroundCopyJob> job;
+            const HRESULT hr = manager.GetJob(id, &job);
+            if (IsBitsJobGone(hr))
+            {
+                continue;
+            }
+
+            if (FAILED(hr))
+            {
+                Log::Debug(
+                    L"Failed to get BITS job {} while waiting for it to leave the queue [{}]", id, SystemError(hr));
+            }
+
+            stillKnown.push_back(id);
+        }
+
+        waiting.swap(stillKnown);
+        if (waiting.empty() || std::chrono::steady_clock::now() >= deadline)
+        {
+            break;
+        }
+
+        Sleep(static_cast<DWORD>(kBitsJobsGonePollInterval.count()));
+    }
+
+    clearing.jobsStillKnown = waiting.size();
+    if (!waiting.empty())
+    {
+        pendingJob = waiting.front();
+        Log::Debug(
+            L"{} BITS job(s) still known after {} s, among them {}",
+            waiting.size(),
+            std::chrono::duration_cast<std::chrono::seconds>(timeout).count(),
+            pendingJob);
+    }
+
+    return clearing;
+}
+
+// Clears the upload jobs of former runs, then the credentials ORC stored for them, strictly in that order (see
+// MayRemoveStoredCredentials). On any failure the upload is refused and every stored entry stays: the next run
+// tries again.
+HRESULT ClearFormerRuns(IBackgroundCopyManager& manager)
+{
+    const auto ids = ListFormerOrcJobs(manager);
+    if (ids.has_error())
+    {
+        Log::Error(L"BITSAgent failed to list the upload jobs of former runs, nothing is uploaded [{}]", ids.error());
+        return ToHRESULT(ids.error());
+    }
+
+    if (!ids.value().empty())
+    {
+        Log::Info(L"BITSAgent: clearing {} upload job(s) left by former runs", ids.value().size());
+    }
+
+    GUID pendingJob = {};
+    const BitsJobsClearing clearing = ClearBitsJobs(manager, ids.value(), kBitsJobsGoneTimeout, pendingJob);
+    if (!MayRemoveStoredCredentials(clearing))
+    {
+        Log::Error(
+            L"BITSAgent could not clear the upload job {} of a former run (cancel failed, or still known to BITS after "
+            L"{} s): nothing is uploaded and the stored credentials are kept",
+            pendingJob,
+            kBitsJobsGoneTimeout.count());
+        return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+    }
+
+    const auto deleted = DeleteOrcSmbCredentials();
+    if (deleted.has_error())
+    {
+        Log::Error(
+            L"BITSAgent failed to delete the credentials stored for former uploads, nothing is uploaded [{}]",
+            deleted.error());
+        return ToHRESULT(deleted.error());
+    }
+
+    return S_OK;
+}
+
+// Fail closed: a job without ORC's description cannot be recognised, hence cleared, by a later run
+HRESULT SetJobMarker(IBackgroundCopyJob& job)
+{
+    const std::wstring description(kOrcBitsJobDescription);
+    if (HRESULT hr = job.SetDescription(description.c_str()); FAILED(hr))
+    {
+        Log::Debug(L"Failed IBackgroundCopyJob::SetDescription [{}]", SystemError(hr));
+        return hr;
+    }
+
+    return S_OK;
+}
+
+// A failed job is cancelled while ORC runs: left in ERROR it would stay in the queue and, once ORC's session is gone,
+// could be resumed as the job owner
+void CancelFailedJob(IBackgroundCopyJob& job, const std::wstring& jobName)
+{
+    if (HRESULT hr = job.Cancel(); FAILED(hr))
+    {
+        Log::Debug(L"Failed to cancel the failed BITS job '{}' [{}]", jobName, SystemError(hr));
+    }
+}
+
+// The error of a failed job: the one the callback recorded, else the one BITS still holds for a job left in ERROR
+void LogJobFailure(const BITSJob& job)
+{
+    if (job.m_failure && job.m_failure->Failed())
+    {
+        Log::Error(L"Failed BITS job: {} (guid: {})", job.m_failure->Description(), job.m_id);
+        return;
+    }
+
+    BG_JOB_STATE progress = BG_JOB_STATE_QUEUED;
+    if (!job.m_job || FAILED(job.m_job->GetState(&progress)) || progress != BG_JOB_STATE_ERROR)
+    {
+        return;
+    }
+
+    Guard::ComPtr<IBackgroundCopyError> error;
+    HRESULT hr = job.m_job->GetError(&error);
+    if (FAILED(hr))
+    {
+        Log::Error(L"Failed to retrieve BITS job error (guid: {}) [{}]", job.m_id, SystemError(hr));
+        return;
+    }
+
+    wchar_t* rawDescription = nullptr;
+    hr = error->GetErrorDescription(MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US), &rawDescription);
+    if (FAILED(hr))
+    {
+        Log::Error(L"Failed to retrieve BITS job error string (guid: {}) [{}]", job.m_id, SystemError(hr));
+        return;
+    }
+
+    CoTaskString description(rawDescription);
+    Log::Error(L"Failed BITS job: {} (guid: {})", description.get(), job.m_id);
+}
+
 }  // namespace
+
+void BitsJobFailure::Record(HRESULT error, const std::wstring& description)
+{
+    std::lock_guard<std::mutex> lock(m_lock);
+    m_failed = true;
+    m_error = error;
+    m_description = description;
+}
+
+bool BitsJobFailure::Failed() const
+{
+    std::lock_guard<std::mutex> lock(m_lock);
+    return m_failed;
+}
+
+std::wstring BitsJobFailure::Description() const
+{
+    std::lock_guard<std::mutex> lock(m_lock);
+    return fmt::format(L"{} [{}]", m_description, SystemError(m_error));
+}
+
+BitsJobAction Orc::DecideBitsJobAction(BG_JOB_STATE state)
+{
+    switch (state)
+    {
+        case BG_JOB_STATE_ACKNOWLEDGED:
+            return BitsJobAction::None;
+        case BG_JOB_STATE_CANCELLED:
+            return BitsJobAction::WaitGone;
+        default:
+            return BitsJobAction::CancelAndWaitGone;
+    }
+}
+
+bool Orc::IsOrcBitsUploadJob(BG_JOB_TYPE type, const wchar_t* description)
+{
+    if (type != BG_JOB_TYPE_UPLOAD || description == nullptr)
+    {
+        return false;
+    }
+
+    return kOrcBitsJobDescription == description;
+}
+
+bool Orc::IsBitsJobGone(HRESULT getJobResult)
+{
+    return getJobResult == BG_E_NOT_FOUND;
+}
+
+bool Orc::MayRemoveStoredCredentials(const BitsJobsClearing& clearing)
+{
+    return clearing.everyCancelSucceeded && clearing.jobsStillKnown == 0;
+}
+
+bool Orc::ShouldClearFormerBitsJobs(bool keepFormerJobs, bool alreadyDecided)
+{
+    return !keepFormerJobs && !alreadyDecided;
+}
 
 HRESULT BITSAgent::Initialize()
 {
@@ -196,14 +564,50 @@ HRESULT BITSAgent::Initialize()
         return hr;
     }
 
-    // Over SMB, the connection ('net use') also lets the existence check reach the share with the credentials.
-    // Always opened: without 'user' and 'password' it is anonymous, never ORC's own identity
-    if (m_config.bitsMode == OutputSpec::BITSMode::SMB)
+    // Before anything touches the network: the jobs of former runs and their stored credentials, once per process
     {
-        return OpenUploadSmbConnection(m_config, L"BITSAgent", m_connection);
+        std::lock_guard<std::mutex> lock(g_formerJobsLock);
+        if (ShouldClearFormerBitsJobs(m_config.bitsKeepFormerJobs, g_formerJobsDecided))
+        {
+            if (hr = ClearFormerRuns(*m_pbcm); FAILED(hr))
+            {
+                return hr;
+            }
+        }
+        else if (m_config.bitsKeepFormerJobs && !g_formerJobsDecided)
+        {
+            Log::Warn(L"BITSAgent: 'keep_former_jobs' leaves the upload jobs and stored credentials of former runs");
+        }
+
+        g_formerJobsDecided = true;
     }
 
-    return S_OK;
+    if (m_config.bitsMode != OutputSpec::BITSMode::SMB)
+    {
+        return S_OK;
+    }
+
+    // The SMB job uses the stored credential once ORC's session is gone (after an exit or a reboot), never the
+    // computer account. Left in place on exit, removed by the next run (ClearFormerRuns).
+    if (!m_config.UserName.empty())
+    {
+        const std::wstring target = SmbCredentialTargetName(m_config.ServerName);
+        const std::wstring user = QualifySmbCredentialUser(m_config.UserName, target);
+        const auto stored = StoreSmbCredential(target, user, m_config.Password);
+        if (stored.has_error())
+        {
+            Log::Error(
+                L"BITSAgent failed to store the credential of '{}' for '{}', nothing is uploaded [{}]",
+                user,
+                target,
+                stored.error());
+            return ToHRESULT(stored.error());
+        }
+    }
+
+    // Over SMB, the connection ('net use') also lets the existence check reach the share with the credentials.
+    // Always opened: without 'user' and 'password' it is anonymous, never ORC's own identity
+    return OpenUploadSmbConnection(m_config, L"BITSAgent", m_connection);
 }
 
 HRESULT
@@ -227,6 +631,13 @@ BITSAgent::UploadFile(
     if (FAILED(hr))
     {
         Log::Error(L"Failed to create job '{}' for background copy [{}]", m_config.JobName, SystemError(hr));
+        return hr;
+    }
+
+    if (hr = SetJobMarker(*job); FAILED(hr))
+    {
+        Log::Error(L"Failed to set the description of BITS job '{}' [{}]", m_config.JobName, SystemError(hr));
+        CancelJob(*job);
         return hr;
     }
 
@@ -269,8 +680,9 @@ BITSAgent::UploadFile(
 
     // Fail closed: the callback runs Complete(), without it the job would stay TRANSFERRED and IsComplete would wait
     // on it for nothing
+    auto failure = std::make_shared<BitsJobFailure>();
     Guard::ComPtr<IBackgroundCopyCallback2> pNotify = new CNotifyInterface(
-        m_config.JobName, request, m_notificationTarget, bDeleteWhenCopied, strLocalName, strRemotePath);
+        m_config.JobName, request, m_notificationTarget, bDeleteWhenCopied, strLocalName, strRemotePath, failure);
     if (FAILED(hr = job->SetNotifyInterface(pNotify)))
     {
         Log::Error(
@@ -360,7 +772,7 @@ BITSAgent::UploadFile(
     }
 
     pNotify.Release();
-    m_jobs.emplace_back(JobId, job);
+    m_jobs.push_back(BITSJob {JobId, job, failure});
 
     if (FAILED(hr = job->Resume()))
     {
@@ -377,7 +789,7 @@ HRESULT BITSAgent::IsComplete(bool bReadyToExit, bool& hasFailure)
     if (m_config.Mode == OutputSpec::UploadMode::Asynchronous && bReadyToExit)
         return S_OK;  // If the agent is ready to exit, let it be!!
 
-    for (auto job : m_jobs)
+    for (const auto& job : m_jobs)
     {
         if (job.m_job)
         {
@@ -399,13 +811,18 @@ HRESULT BITSAgent::IsComplete(bool bReadyToExit, bool& hasFailure)
                     case BG_JOB_STATE_TRANSFERRED:
                         // Those status indicate a job "in progress"
                         return S_FALSE;
-                    case BG_JOB_STATE_ERROR: {
+                    case BG_JOB_STATE_ERROR:
+                        // The callback cancels a failed job: ERROR remains when that cancel failed
                         hasFailure = true;
-                    }
-                    break;
-                    case BG_JOB_STATE_ACKNOWLEDGED:
+                        break;
                     case BG_JOB_STATE_CANCELLED:
-                        // Those status indicate a job "complete": either on error or transfered
+                        // A failed job ends CANCELLED (see JobError): the failure is the one the callback recorded
+                        if (job.m_failure && job.m_failure->Failed())
+                        {
+                            hasFailure = true;
+                        }
+                        break;
+                    case BG_JOB_STATE_ACKNOWLEDGED:
                     default:
                         break;
                 }
@@ -420,39 +837,9 @@ HRESULT BITSAgent::IsComplete(bool bReadyToExit, bool& hasFailure)
     // Only getting there if all jobs are done
     if (hasFailure)
     {
-        for (auto job : m_jobs)
+        for (const auto& job : m_jobs)
         {
-            if (!job.m_job)
-            {
-                continue;
-            }
-
-            BG_JOB_STATE progress = BG_JOB_STATE_QUEUED;
-            if (FAILED(job.m_job->GetState(&progress)) || progress != BG_JOB_STATE_ERROR)
-            {
-                continue;
-            }
-
-            GUID guid = {0};
-            job.m_job->GetId(&guid);
-
-            Guard::ComPtr<IBackgroundCopyError> error;
-            HRESULT hr = job.m_job->GetError(&error);
-            if (FAILED(hr))
-            {
-                Log::Error(L"Failed to retrieve BITS job error (guid: {}) [{}]", guid, SystemError(hr));
-                continue;
-            }
-
-            LPWSTR description;
-            hr = error->GetErrorDescription(MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US), &description);
-            if (FAILED(hr))
-            {
-                Log::Error(L"Failed to retrieve BITS job error string (guid: {}) [{}]", guid, SystemError(hr));
-                continue;
-            }
-
-            Log::Error(L"Failed BITS job: {} (guid: {})", description, guid);
+            LogJobFailure(job);
         }
     }
 
@@ -496,8 +883,34 @@ HRESULT BITSAgent::Cancel()
 
 HRESULT BITSAgent::UnInitialize()
 {
+    HRESULT hr = S_OK;
+
+    // An anonymous SMB upload has no stored credential: once the session is closed, a job still known to BITS would
+    // reconnect as the job owner (the computer account for SYSTEM). Its jobs end while the session is up.
+    const bool anonymousSmb = m_config.bitsMode == OutputSpec::BITSMode::SMB && m_config.UserName.empty();
+    if (anonymousSmb && m_pbcm && !m_jobs.empty())
+    {
+        std::vector<GUID> ids;
+        for (const auto& job : m_jobs)
+        {
+            ids.push_back(job.m_id);
+        }
+
+        GUID pendingJob = {};
+        const BitsJobsClearing clearing = ClearBitsJobs(*m_pbcm, ids, kBitsJobsGoneTimeout, pendingJob);
+        if (!clearing.everyCancelSucceeded || clearing.jobsStillKnown != 0)
+        {
+            Log::Error(
+                L"BITSAgent could not end the anonymous SMB upload job {} before closing its session (cancel failed, "
+                L"or still known to BITS after {} s): it may reconnect as the account running DFIR-ORC",
+                pendingJob,
+                kBitsJobsGoneTimeout.count());
+            hr = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+        }
+    }
+
     m_connection.Close();
-    return S_OK;
+    return hr;
 }
 
 #pragma comment(lib, "winhttp.lib")
@@ -925,6 +1338,7 @@ HRESULT CNotifyInterface::JobTransferred(IBackgroundCopyJob* pJob)
     if (FAILED(hr))
     {
         Log::Error(L"Failed to complete BITS job '{}' for '{}' [{}]", m_strJobName, m_source, SystemError(hr));
+        m_failure->Record(hr, L"Failed to complete the BITS job (rename of the uploaded file)");
 
         if (HRESULT hrCancel = pJob->Cancel(); FAILED(hrCancel))
         {
@@ -987,12 +1401,14 @@ HRESULT CNotifyInterface::JobError(IBackgroundCopyJob* pJob, IBackgroundCopyErro
     if (FAILED(hr))
     {
         Log::Debug("Failed to retrieve BITS job error [{}]", SystemError(hr));
+        m_failure->Record(E_FAIL, L"Unknown job error");
 
         // BEWARE: this was a missing code and return statement. Before it continued to last 'return S_OK' without
         // any notification.
         auto notify = UploadNotification::MakeFailureNotification(
             m_request, UploadNotification::Type::UploadComplete, m_source, m_destination, E_FAIL, L"Unknown job error");
         Concurrency::send(m_pNotificationTarget, notify);
+        CancelFailedJob(*pJob, m_strJobName);
         return S_OK;
     }
 
@@ -1050,20 +1466,20 @@ HRESULT CNotifyInterface::JobError(IBackgroundCopyJob* pJob, IBackgroundCopyErro
             Log::Debug("Failed to retrieve error description [{}]", hr);
         }
 
-        // Do something with the job name and description.
-        auto notify = UploadNotification::MakeFailureNotification(
-            m_request,
-            UploadNotification::Type::UploadComplete,
-            m_source,
-            m_destination,
-            ErrorCode,
-            pszErrorDescription ? pszErrorDescription : L"Unknown error");
-        Concurrency::send(m_pNotificationTarget, notify);
-
+        const std::wstring description = pszErrorDescription ? pszErrorDescription : L"Unknown error";
         if (pszErrorDescription)
         {
             CoTaskMemFree(pszErrorDescription);
         }
+
+        // Recorded before the cancel: the job then ends CANCELLED, which IsComplete reports as this failure
+        m_failure->Record(ErrorCode, description);
+
+        auto notify = UploadNotification::MakeFailureNotification(
+            m_request, UploadNotification::Type::UploadComplete, m_source, m_destination, ErrorCode, description);
+        Concurrency::send(m_pNotificationTarget, notify);
+
+        CancelFailedJob(*pJob, m_strJobName);
     }
 
     // If you do not return S_OK, BITS continues to call this callback.

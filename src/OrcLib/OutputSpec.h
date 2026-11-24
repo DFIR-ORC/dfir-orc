@@ -72,6 +72,10 @@ public:
 
         std::optional<bool> bitsDeleteSmbShare = false;
 
+        // BITS only. Off: a new run cancels the BITS upload jobs of former runs (those carrying ORC's description)
+        // and deletes the credentials ORC stored for them, before its own upload. On: both are left in place.
+        bool bitsKeepFormerJobs = false;
+
         // Retry policy, method-agnostic. Extra attempts at THIS destination, each with a fresh agent, before
         // the next <upload> entry is tried (see Main::CompleteUpload). 0 keeps the historical behaviour of
         // exactly one attempt per entry.

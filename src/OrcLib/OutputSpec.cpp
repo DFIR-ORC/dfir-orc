@@ -1412,6 +1412,18 @@ void OutputSpec::Upload::ParseUploadCommon(const ConfigItem& item)
         }
     }
 
+    if (::HasValue(item, CONFIG_UPLOAD_KEEP_FORMER_JOBS))
+    {
+        if (Method != UploadMethod::BITS)
+        {
+            Log::Warn(L"Option 'keep_former_jobs' is only supported with the BITS method");
+        }
+        else
+        {
+            ReadBoolAttribute(item, CONFIG_UPLOAD_KEEP_FORMER_JOBS, bitsKeepFormerJobs);
+        }
+    }
+
     if (::HasValue(item, CONFIG_UPLOAD_FILTER_INC))
     {
         FilterInclude = SplitFilterPatterns((const std::wstring&)item.SubItems[CONFIG_UPLOAD_FILTER_INC]);
