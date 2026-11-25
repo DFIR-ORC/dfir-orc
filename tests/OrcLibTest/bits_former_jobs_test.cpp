@@ -107,6 +107,22 @@ public:
         Assert::IsFalse(ShouldClearFormerBitsJobs(true, true));
     }
 
+    // An anonymous upload over SMB was refused at SetCredentials (no 'user') while its null session was open
+    TEST_METHOD(JobCredentialsAreSetUnlessAnonymous)
+    {
+        using Scheme = OutputSpec::UploadAuthScheme;
+        using Mode = OutputSpec::BITSMode;
+
+        Assert::IsTrue(ShouldSetBitsJobCredentials(Scheme::Negotiate, Mode::HTTP, false), L"HTTP fails closed");
+        Assert::IsTrue(ShouldSetBitsJobCredentials(Scheme::NTLM, Mode::HTTPS, true));
+        Assert::IsTrue(ShouldSetBitsJobCredentials(Scheme::Negotiate, Mode::SMB, true));
+
+        Assert::IsFalse(ShouldSetBitsJobCredentials(Scheme::Negotiate, Mode::SMB, false), L"SMB null session");
+        Assert::IsFalse(ShouldSetBitsJobCredentials(Scheme::Kerberos, Mode::SMB, false));
+        Assert::IsFalse(ShouldSetBitsJobCredentials(Scheme::Anonymous, Mode::HTTP, false));
+        Assert::IsFalse(ShouldSetBitsJobCredentials(Scheme::Anonymous, Mode::SMB, true));
+    }
+
     TEST_METHOD(BoundsAreSane)
     {
         Assert::IsTrue(kBitsJobsGoneTimeout == std::chrono::seconds(60));

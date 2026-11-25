@@ -557,6 +557,16 @@ bool Orc::ShouldClearFormerBitsJobs(bool keepFormerJobs, bool alreadyDecided)
     return !keepFormerJobs && !alreadyDecided;
 }
 
+bool Orc::ShouldSetBitsJobCredentials(OutputSpec::UploadAuthScheme scheme, OutputSpec::BITSMode mode, bool hasUser)
+{
+    if (scheme == OutputSpec::UploadAuthScheme::Anonymous)
+    {
+        return false;
+    }
+
+    return mode != OutputSpec::BITSMode::SMB || hasUser;
+}
+
 HRESULT BITSAgent::Initialize()
 {
     HRESULT hr = E_FAIL;
@@ -710,7 +720,7 @@ BITSAgent::UploadFile(
     }
 
     // Fail closed: a job without its credentials would answer a server challenge with the identity of its owner
-    if (m_config.AuthScheme != OutputSpec::UploadAuthScheme::Anonymous)
+    if (ShouldSetBitsJobCredentials(m_config.AuthScheme, m_config.bitsMode, !m_config.UserName.empty()))
     {
         hr = SetJobCredentials(*job2, m_config.AuthScheme, m_config.UserName, m_config.Password);
         if (FAILED(hr))
