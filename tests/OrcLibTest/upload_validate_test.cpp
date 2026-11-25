@@ -2235,8 +2235,8 @@ public:
     }
 };
 
-// A BITS upload over a file:// server keeps its SMB session, opened with the configured account, only while DFIR-ORC
-// runs: in async mode ORC exits while BITS still transfers and renames, which would then run as ORC's own identity
+// A BITS job over a file:// server outlives DFIR-ORC in async mode: accepted with 'user' and 'password', whose stored
+// credential BITS then uses, refused without them, where it would reconnect as the account running ORC
 TEST_CLASS(UploadBitsSmbModeValidateTest)
 {
 private:
@@ -2250,6 +2250,14 @@ private:
         u.RootPath = L"\\share";
         u.UserName = L"ORCTEST\\orcupload";
         u.Password = L"secret";
+        return u;
+    }
+
+    static OutputSpec::Upload MakeAnonymousBitsSmbUpload(OutputSpec::UploadMode mode)
+    {
+        OutputSpec::Upload u = MakeBitsSmbUpload(mode);
+        u.UserName.clear();
+        u.Password.clear();
         return u;
     }
 
@@ -2296,25 +2304,45 @@ private:
         return upload.Configure(root.SubItems[0]);
     }
 
-public:
-    TEST_METHOD(AsyncWithFileServerRefused)
+    static std::string MakeUploadXml(const std::string& mode, const std::string& credentials)
     {
-        const auto u = MakeBitsSmbUpload(OutputSpec::UploadMode::Asynchronous);
-
-        const auto v = u.Validate();
-        Assert::IsTrue(v.verdict == OutputSpec::Upload::Verdict::Refuse, L"BITS async over file:// must be refused");
-        Assert::IsTrue(v.message.find(L"async") != std::wstring::npos, v.message.c_str());
+        return "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+               "<dfir-orc>\n"
+               "  <upload method=\"bits\" mode=\"" + mode + "\" server=\"file://nas/drop$\" " + credentials + "/>\n"
+               "</dfir-orc>\n";
     }
 
-    TEST_METHOD(SyncWithFileServerAccepted)
+public:
+    TEST_METHOD(AsyncWithFileServerAndCredentialsAccepted)
     {
-        const auto u = MakeBitsSmbUpload(OutputSpec::UploadMode::Synchronous);
+        const auto u = MakeBitsSmbUpload(OutputSpec::UploadMode::Asynchronous);
 
         const auto v = u.Validate();
         Assert::IsTrue(v.verdict != OutputSpec::Upload::Verdict::Refuse, v.message.c_str());
     }
 
-    // Over HTTP(S) there is no SMB session to close: async keeps working as before
+    TEST_METHOD(AsyncWithFileServerWithoutCredentialsRefused)
+    {
+        const auto u = MakeAnonymousBitsSmbUpload(OutputSpec::UploadMode::Asynchronous);
+
+        const auto v = u.Validate();
+        Assert::IsTrue(
+            v.verdict == OutputSpec::Upload::Verdict::Refuse, L"anonymous BITS async over file:// must be refused");
+        Assert::IsTrue(v.message.find(L"async") != std::wstring::npos, v.message.c_str());
+        Assert::IsTrue(v.message.find(L"'user'") != std::wstring::npos, v.message.c_str());
+    }
+
+    TEST_METHOD(SyncWithFileServerAccepted)
+    {
+        Assert::IsTrue(
+            MakeBitsSmbUpload(OutputSpec::UploadMode::Synchronous).Validate().verdict
+            != OutputSpec::Upload::Verdict::Refuse);
+        Assert::IsTrue(
+            MakeAnonymousBitsSmbUpload(OutputSpec::UploadMode::Synchronous).Validate().verdict
+            != OutputSpec::Upload::Verdict::Refuse);
+    }
+
+    // Over HTTP(S) the credential is carried by the job: async keeps working as before
     TEST_METHOD(AsyncWithHttpsServerUnaffected)
     {
         auto u = MakeBitsHttpUpload(OutputSpec::BITSMode::HTTPS);
@@ -2330,42 +2358,33 @@ public:
     // CopyFileAgent never reads Mode: the copy runs in-process, so the rule is BITS-only
     TEST_METHOD(FileCopyAsyncUnaffected)
     {
-        auto u = MakeBitsSmbUpload(OutputSpec::UploadMode::Asynchronous);
+        auto u = MakeAnonymousBitsSmbUpload(OutputSpec::UploadMode::Asynchronous);
         u.Method = OutputSpec::UploadMethod::FileCopy;
 
         const auto v = u.Validate();
         Assert::IsTrue(v.verdict != OutputSpec::Upload::Verdict::Refuse, v.message.c_str());
     }
 
-    // The configuration as written: mode="async" with a file:// server is refused, mode="sync" is not
+    // The configuration as written: async with credentials and sync are accepted, async without them refused
     TEST_METHOD(AsyncWithFileServerFromXml)
     {
-        OutputSpec::Upload asyncUpload;
+        OutputSpec::Upload withCredentials;
+        Assert::IsTrue(SUCCEEDED(ReadInlineUpload(MakeUploadXml("async", "user=\"u\" password=\"p\""), withCredentials)));
+        Assert::IsTrue(withCredentials.bitsMode == OutputSpec::BITSMode::SMB, L"a file:// server is BITS over SMB");
+        const auto accepted = withCredentials.Validate();
+        Assert::IsTrue(accepted.verdict != OutputSpec::Upload::Verdict::Refuse, accepted.message.c_str());
+
+        OutputSpec::Upload anonymous;
+        Assert::IsTrue(SUCCEEDED(ReadInlineUpload(MakeUploadXml("async", ""), anonymous)));
+        const auto refused = anonymous.Validate();
         Assert::IsTrue(
-            SUCCEEDED(ReadInlineUpload(
-                "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
-                "<dfir-orc>\n"
-                "  <upload method=\"bits\" mode=\"async\" server=\"file://nas/drop$\" user=\"u\" password=\"p\" />\n"
-                "</dfir-orc>\n",
-                asyncUpload)),
-            L"the async fixture must parse");
-        Assert::IsTrue(asyncUpload.bitsMode == OutputSpec::BITSMode::SMB, L"a file:// server is BITS over SMB");
-        const auto refused = asyncUpload.Validate();
-        Assert::IsTrue(
-            refused.verdict == OutputSpec::Upload::Verdict::Refuse, L"BITS async over file:// must be refused");
+            refused.verdict == OutputSpec::Upload::Verdict::Refuse, L"anonymous BITS async over file:// must be refused");
         Assert::IsTrue(refused.message.find(L"async") != std::wstring::npos, refused.message.c_str());
 
         OutputSpec::Upload syncUpload;
-        Assert::IsTrue(
-            SUCCEEDED(ReadInlineUpload(
-                "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
-                "<dfir-orc>\n"
-                "  <upload method=\"bits\" mode=\"sync\" server=\"file://nas/drop$\" user=\"u\" password=\"p\" />\n"
-                "</dfir-orc>\n",
-                syncUpload)),
-            L"the sync fixture must parse");
-        const auto accepted = syncUpload.Validate();
-        Assert::IsTrue(accepted.verdict != OutputSpec::Upload::Verdict::Refuse, accepted.message.c_str());
+        Assert::IsTrue(SUCCEEDED(ReadInlineUpload(MakeUploadXml("sync", ""), syncUpload)));
+        const auto syncVerdict = syncUpload.Validate();
+        Assert::IsTrue(syncVerdict.verdict != OutputSpec::Upload::Verdict::Refuse, syncVerdict.message.c_str());
     }
 };
 

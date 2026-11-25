@@ -2441,9 +2441,10 @@ Validation ValidateSmbCredentials(const Upload& upload)
     return {Verdict::Ok, {}};
 }
 
-// The SMB session of a BITS upload over a file:// server, opened with the configured account, lives only as long as
-// DFIR-ORC: in async mode ORC exits while BITS still transfers and renames, and BITS would finish as ORC's own
-// identity (the computer account for SYSTEM on a domain-joined host).
+// A BITS job over a file:// server outlives DFIR-ORC in async mode. With 'user' and 'password' BITS then reconnects
+// with the credential stored in the Credential Manager (see BITSAgent::Initialize). Without them there is nothing to
+// store (the session ORC opens is anonymous), and the job would reconnect as the account running ORC (the computer
+// account for SYSTEM on a domain-joined host).
 Validation ValidateBitsSmbMode(const Upload& upload)
 {
     const bool isBitsSmb = upload.Method == UploadMethod::BITS && upload.bitsMode == BITSMode::SMB;
@@ -2452,11 +2453,16 @@ Validation ValidateBitsSmbMode(const Upload& upload)
         return {Verdict::Ok, {}};
     }
 
+    if (!upload.UserName.empty() && !upload.Password.empty())
+    {
+        return {Verdict::Ok, {}};
+    }
+
     return {
         Verdict::Refuse,
-        L"mode=\"async\" cannot be combined with a file:// server for a BITS upload: the SMB session opened with the "
-        L"configured credentials is closed when DFIR-ORC exits while BITS still transfers and renames, and the rest "
-        L"would run as ORC's own identity; use mode=\"sync\""};
+        L"mode=\"async\" with a file:// server for a BITS upload requires a 'user' and a 'password': the job finishes "
+        L"after DFIR-ORC exits, and without a stored credential it would reconnect as the account running DFIR-ORC; "
+        L"configure 'user' and 'password', or use mode=\"sync\""};
 }
 
 // A BITS upload over HTTP(S) answers a server challenge only with the configured account: without one, BITS would
@@ -2739,7 +2745,7 @@ Orc::OutputSpec::Upload::Validation Orc::OutputSpec::Upload::Validate() const
         return v;
     }
 
-    // Refused despite the TODO above: an async BITS upload over SMB would finish as ORC's own identity
+    // Refused despite the TODO above: an anonymous async BITS upload over SMB would finish as ORC's own identity
     if (auto v = ValidateBitsSmbMode(*this); v.verdict != Verdict::Ok)
     {
         return v;

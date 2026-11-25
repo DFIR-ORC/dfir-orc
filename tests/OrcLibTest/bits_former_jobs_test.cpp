@@ -258,7 +258,7 @@ public:
         Assert::IsFalse(upload.bitsKeepFormerJobs);
     }
 
-    // The option changes nothing Validate checks: an SMB sync upload stays accepted, async stays refused
+    // The option changes nothing Validate checks: an anonymous SMB upload stays accepted in sync, refused in async
     TEST_METHOD(ValidateIsUnchanged)
     {
         OutputSpec::Upload upload;
