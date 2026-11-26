@@ -60,6 +60,14 @@ bool IsOrcStoredCredential(DWORD type, const wchar_t* comment);
 // Whether the entry for the target may be written: none exists (nullopt), or the existing one is ORC's
 bool MayReplaceStoredCredential(const std::optional<bool>& existingIsOrc);
 
+// Whether "Network access: Do not allow storage of passwords and credentials for network authentication" is enabled
+// (Lsa\DisableDomainCreds, read only): StoreSmbCredential then always fails with ERROR_NO_SUCH_LOGON_SESSION. A value
+// that cannot be read counts as not enabled: the store is then tried, and its failure refuses the upload as before.
+bool IsNetworkCredentialStorageDisabled();
+
+// The reading of Lsa\DisableDomainCreds: a REG_DWORD other than 0. Pure, for the unit tests.
+bool IsDisableDomainCredsEnabled(DWORD type, DWORD size, DWORD value);
+
 }  // namespace Orc
 
 #pragma managed(pop)

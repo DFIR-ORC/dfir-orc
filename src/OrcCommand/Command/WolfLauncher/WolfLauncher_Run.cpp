@@ -35,6 +35,8 @@
 #include "ArchiveCreate.h"
 #include "BinaryBuffer.h"
 #include "UploadOutcome.h"
+#include "BITSAgent.h"
+#include "Network/Smb/SmbStoredCredential.h"
 
 #include "Utils/Guard.h"
 #include "Utils/TypeTraits.h"
@@ -938,6 +940,64 @@ void WaitBeforeRetry(std::chrono::seconds delay, const std::wstring& label, uint
     Sleep(seconds * 1000);
 }
 
+// A BITS upload over SMB with 'user' and 'password' needs a stored share credential, so that its job resumes as that
+// account, never as the computer account, once DFIR-ORC is gone (#133). On a host whose policy forbids storing it,
+// that upload was refused: it becomes a synchronous copy by DFIR-ORC itself under the same account, and nothing of it
+// outlives the run. Decided once, before the first agent, so that every later step (retries, async bookkeeping,
+// delete_when_done) sees the entry that really runs.
+void ApplySmbCopyFallback(std::vector<OutputSpec::UploadDestination>& destinations, const Wolf::Journal& journal)
+{
+    std::optional<bool> storageDisabled;
+    for (auto& destination : destinations)
+    {
+        for (size_t i = 0; i < destination.Chain.size(); ++i)
+        {
+            std::shared_ptr<OutputSpec::Upload>& entry = destination.Chain[i];
+            if (!entry || !UsesStoredSmbCredential(*entry))
+            {
+                continue;
+            }
+
+            if (!storageDisabled.has_value())
+            {
+                storageDisabled = IsNetworkCredentialStorageDisabled();
+            }
+
+            if (!*storageDisabled)
+            {
+                return;
+            }
+
+            const std::wstring label = UploadLabel(destination.Name, i, destination.Chain.size());
+            Log::Warn(
+                L"UPLOAD: {}: this host does not allow storing network credentials (policy \"Network access: Do not "
+                L"allow storage of passwords and credentials for network authentication\"), so a BITS job could not "
+                L"resume as '{}'; uploading with a synchronous copy by DFIR-ORC instead",
+                label,
+                entry->UserName);
+            journal.Print(
+                destination.Name,
+                L"Upload",
+                Log::Level::Warning,
+                L"Network credentials cannot be stored on this host (policy \"Do not allow storage of passwords and "
+                L"credentials for network authentication\"): {} is a synchronous copy as '{}', not a BITS job",
+                label,
+                entry->UserName);
+
+            // No BITS agent runs for this entry, but jobs of former runs may still wait to resume
+            if (HRESULT hr = ClearFormerBitsJobs(entry->bitsKeepFormerJobs); FAILED(hr))
+            {
+                Log::Warn(
+                    L"UPLOAD: {}: the upload jobs of former runs could not be cleared, the copy goes on [{}]",
+                    label,
+                    SystemError(hr));
+            }
+
+            entry = std::make_shared<OutputSpec::Upload>(MakeSmbCopyFallback(*entry));
+        }
+    }
+}
+
 }  // namespace
 
 namespace Orc {
@@ -1795,6 +1855,8 @@ Orc::Result<void> Main::CreateAndUploadOutcome()
 HRESULT Main::Run_Execute()
 {
     HRESULT hr = E_FAIL;
+
+    ApplySmbCopyFallback(config.Output.UploadDestinations, m_journal);
 
     if (!config.Output.UploadDestinations.empty() && !config.Output.UploadDestinations.front().Chain.empty())
     {

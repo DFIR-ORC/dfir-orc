@@ -158,6 +158,18 @@ bool ShouldClearFormerBitsJobs(bool keepFormerJobs, bool alreadyDecided);
 // the identity is the session opened in Initialize, so an upload without 'user' (null session) sets none.
 bool ShouldSetBitsJobCredentials(OutputSpec::UploadAuthScheme scheme, OutputSpec::BITSMode mode, bool hasUser);
 
+// Whether an upload relies on a stored share credential: BITS over SMB with a 'user'. Its job resumes after DFIR-ORC
+// is gone only through that entry, never as the computer account.
+bool UsesStoredSmbCredential(const OutputSpec::Upload& upload);
+
+// What replaces such an upload on a host that forbids storing the credential: the same entry as a synchronous copy by
+// DFIR-ORC itself (method "filecopy") under the same account, so nothing of it outlives the run.
+OutputSpec::Upload MakeSmbCopyFallback(const OutputSpec::Upload& upload);
+
+// Clears the upload jobs of former runs and their stored credentials as the first BITS agent of a run does (once per
+// process, unless 'keep_former_jobs'), for a run whose uploads create no BITS agent.
+HRESULT ClearFormerBitsJobs(bool keepFormerJobs);
+
 }  // namespace Orc
 
 #pragma managed(pop)

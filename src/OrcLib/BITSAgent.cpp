@@ -492,6 +492,60 @@ void LogJobFailure(const BITSJob& job)
     Log::Error(L"Failed BITS job: {} (guid: {})", description.get(), job.m_id);
 }
 
+HRESULT CreateBitsManager(Guard::ComPtr<IBackgroundCopyManager>& manager)
+{
+    HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    if (FAILED(hr))
+    {
+        Log::Error(L"BITSAgent failed CoInitializeEx [{}]", SystemError(hr));
+        return hr;
+    }
+
+    hr = CoCreateInstance(
+        CLSID_BackgroundCopyManager2_5, NULL, CLSCTX_LOCAL_SERVER, __uuidof(IBackgroundCopyManager), (void**)&manager);
+    if (SUCCEEDED(hr))
+    {
+        return S_OK;
+    }
+
+    if (hr != REGDB_E_CLASSNOTREG)
+    {
+        Log::Error(L"BITSAgent failed to create instance of background copy manager 2.5 [{}]", SystemError(hr));
+        return hr;
+    }
+
+    // if BITS 2.5 is not registered, we fall back to BITS 2.0 which should mostly be OK
+    hr = CoCreateInstance(
+        CLSID_BackgroundCopyManager2_0, NULL, CLSCTX_LOCAL_SERVER, __uuidof(IBackgroundCopyManager), (void**)&manager);
+    if (FAILED(hr))
+    {
+        Log::Error(L"BITSAgent failed to create instance of background copy manager 2.0 [{}]", SystemError(hr));
+        return hr;
+    }
+
+    return S_OK;
+}
+
+// Before anything touches the network: the jobs of former runs and their stored credentials, once per process
+HRESULT ClearFormerRunsOnce(IBackgroundCopyManager& manager, bool keepFormerJobs)
+{
+    std::lock_guard<std::mutex> lock(g_formerJobsLock);
+    if (ShouldClearFormerBitsJobs(keepFormerJobs, g_formerJobsDecided))
+    {
+        if (HRESULT hr = ClearFormerRuns(manager); FAILED(hr))
+        {
+            return hr;
+        }
+    }
+    else if (keepFormerJobs && !g_formerJobsDecided)
+    {
+        Log::Warn(L"BITSAgent: 'keep_former_jobs' leaves the upload jobs and stored credentials of former runs");
+    }
+
+    g_formerJobsDecided = true;
+    return S_OK;
+}
+
 }  // namespace
 
 void BitsJobFailure::Record(HRESULT error, const std::wstring& description)
@@ -567,6 +621,31 @@ bool Orc::ShouldSetBitsJobCredentials(OutputSpec::UploadAuthScheme scheme, Outpu
     return mode != OutputSpec::BITSMode::SMB || hasUser;
 }
 
+bool Orc::UsesStoredSmbCredential(const OutputSpec::Upload& upload)
+{
+    return upload.Method == OutputSpec::UploadMethod::BITS && upload.bitsMode == OutputSpec::BITSMode::SMB
+        && !upload.UserName.empty();
+}
+
+OutputSpec::Upload Orc::MakeSmbCopyFallback(const OutputSpec::Upload& upload)
+{
+    OutputSpec::Upload copy = upload;
+    copy.Method = OutputSpec::UploadMethod::FileCopy;
+    copy.Mode = OutputSpec::UploadMode::Synchronous;
+    return copy;
+}
+
+HRESULT Orc::ClearFormerBitsJobs(bool keepFormerJobs)
+{
+    Guard::ComPtr<IBackgroundCopyManager> manager;
+    if (HRESULT hr = CreateBitsManager(manager); FAILED(hr))
+    {
+        return hr;
+    }
+
+    return ClearFormerRunsOnce(*manager, keepFormerJobs);
+}
+
 HRESULT BITSAgent::Initialize()
 {
     HRESULT hr = E_FAIL;
@@ -577,63 +656,14 @@ HRESULT BITSAgent::Initialize()
         return E_UNEXPECTED;
     }
 
-    // Specify the appropriate COM threading model for your application.
-    hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
-
-    if (SUCCEEDED(hr))
+    if (hr = CreateBitsManager(m_pbcm); FAILED(hr))
     {
-        hr = CoCreateInstance(
-            CLSID_BackgroundCopyManager2_5,
-            NULL,
-            CLSCTX_LOCAL_SERVER,
-            __uuidof(IBackgroundCopyManager),
-            (void**)&m_pbcm);
-        if (FAILED(hr))
-        {
-            if (hr == REGDB_E_CLASSNOTREG)
-            {
-                // if BITS 2.5 is not registered, we fall back to BITS 2.0 which should mostly be OK
-                hr = CoCreateInstance(
-                    CLSID_BackgroundCopyManager2_0,
-                    NULL,
-                    CLSCTX_LOCAL_SERVER,
-                    __uuidof(IBackgroundCopyManager),
-                    (void**)&m_pbcm);
-                if (FAILED(hr))
-                {
-                    Log::Error(L"BITSAgent failed to create instance of background copy manager 2.0");
-                    return hr;
-                }
-            }
-            else
-            {
-                Log::Error(L"BITSAgent failed to create instance of background copy manager 2.5 [{}]", SystemError(hr));
-                return hr;
-            }
-        }
-    }
-    else
-    {
-        Log::Error(L"BITSAgent failed CoInitializeEx [{}]", SystemError(hr));
         return hr;
     }
 
-    // Before anything touches the network: the jobs of former runs and their stored credentials, once per process
+    if (hr = ClearFormerRunsOnce(*m_pbcm, m_config.bitsKeepFormerJobs); FAILED(hr))
     {
-        std::lock_guard<std::mutex> lock(g_formerJobsLock);
-        if (ShouldClearFormerBitsJobs(m_config.bitsKeepFormerJobs, g_formerJobsDecided))
-        {
-            if (hr = ClearFormerRuns(*m_pbcm); FAILED(hr))
-            {
-                return hr;
-            }
-        }
-        else if (m_config.bitsKeepFormerJobs && !g_formerJobsDecided)
-        {
-            Log::Warn(L"BITSAgent: 'keep_former_jobs' leaves the upload jobs and stored credentials of former runs");
-        }
-
-        g_formerJobsDecided = true;
+        return hr;
     }
 
     if (m_config.bitsMode != OutputSpec::BITSMode::SMB)

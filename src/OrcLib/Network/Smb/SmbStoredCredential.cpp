@@ -16,6 +16,7 @@
 
 #include "Log/Log.h"
 #include "Text/Fmt/std_error_code.h"
+#include "Utils/Guard.h"
 
 // CredReadW, CredWriteW, CredEnumerateW, CredDeleteW and CredFree come from advapi32.dll since Windows XP
 #pragma comment(lib, "advapi32.lib")
@@ -115,6 +116,41 @@ bool Orc::IsOrcStoredCredential(DWORD type, const wchar_t* comment)
 bool Orc::MayReplaceStoredCredential(const std::optional<bool>& existingIsOrc)
 {
     return !existingIsOrc.has_value() || *existingIsOrc;
+}
+
+bool Orc::IsDisableDomainCredsEnabled(DWORD type, DWORD size, DWORD value)
+{
+    return type == REG_DWORD && size == sizeof(DWORD) && value != 0;
+}
+
+bool Orc::IsNetworkCredentialStorageDisabled()
+{
+    Guard::RegistryHandle key;
+    LSTATUS status =
+        RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Lsa", 0, KEY_QUERY_VALUE, &key.value());
+    if (status != ERROR_SUCCESS)
+    {
+        Log::Debug(L"Cannot open the Lsa key to read DisableDomainCreds [{}]", Win32Error(status));
+        return false;
+    }
+
+    // RegQueryValueExW, not RegGetValueW: the latter is missing from 32-bit XP
+    DWORD type = 0;
+    DWORD value = 0;
+    DWORD size = sizeof(value);
+    status =
+        RegQueryValueExW(key.value(), L"DisableDomainCreds", nullptr, &type, reinterpret_cast<LPBYTE>(&value), &size);
+    if (status != ERROR_SUCCESS)
+    {
+        if (status != ERROR_FILE_NOT_FOUND)
+        {
+            Log::Debug(L"Cannot read Lsa\\DisableDomainCreds [{}]", Win32Error(status));
+        }
+
+        return false;
+    }
+
+    return IsDisableDomainCredsEnabled(type, size, value);
 }
 
 Result<void> Orc::StoreSmbCredential(const std::wstring& target, const std::wstring& user, const std::wstring& password)

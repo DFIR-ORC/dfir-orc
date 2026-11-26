@@ -287,4 +287,66 @@ public:
     }
 };
 
+// #133: on a host that forbids storing network credentials, a BITS upload over SMB with an account becomes a
+// synchronous copy by DFIR-ORC (nothing outlives the run); no other upload is touched
+TEST_CLASS(SmbCopyFallbackTest)
+{
+public:
+    static OutputSpec::Upload BitsSmbWithAccount()
+    {
+        OutputSpec::Upload upload;
+        upload.Method = OutputSpec::UploadMethod::BITS;
+        upload.bitsMode = OutputSpec::BITSMode::SMB;
+        upload.Mode = OutputSpec::UploadMode::Asynchronous;
+        upload.ServerName = L"192.168.100.109";
+        upload.RootPath = L"\\orcauth";
+        upload.UserName = L"ORCTEST\\orcupload";
+        upload.Password = L"secret";
+        return upload;
+    }
+
+    TEST_METHOD(OnlyBitsOverSmbWithAnAccountUsesTheStoredCredential)
+    {
+        Assert::IsTrue(UsesStoredSmbCredential(BitsSmbWithAccount()));
+
+        OutputSpec::Upload anonymous = BitsSmbWithAccount();
+        anonymous.UserName.clear();
+        anonymous.Password.clear();
+        Assert::IsFalse(UsesStoredSmbCredential(anonymous));
+
+        OutputSpec::Upload https = BitsSmbWithAccount();
+        https.bitsMode = OutputSpec::BITSMode::HTTPS;
+        Assert::IsFalse(UsesStoredSmbCredential(https));
+
+        OutputSpec::Upload copy = BitsSmbWithAccount();
+        copy.Method = OutputSpec::UploadMethod::FileCopy;
+        Assert::IsFalse(UsesStoredSmbCredential(copy));
+    }
+
+    // Same server, path and account, but a synchronous copy: the async request cannot be kept without a BITS job
+    TEST_METHOD(TheFallbackIsASynchronousCopyOfTheSameEntry)
+    {
+        const OutputSpec::Upload configured = BitsSmbWithAccount();
+        const OutputSpec::Upload fallback = MakeSmbCopyFallback(configured);
+
+        Assert::IsTrue(fallback.Method == OutputSpec::UploadMethod::FileCopy);
+        Assert::IsTrue(fallback.Mode == OutputSpec::UploadMode::Synchronous);
+        Assert::AreEqual(configured.ServerName, fallback.ServerName);
+        Assert::AreEqual(configured.RootPath, fallback.RootPath);
+        Assert::AreEqual(configured.UserName, fallback.UserName);
+        Assert::AreEqual(configured.Password, fallback.Password);
+        Assert::IsFalse(UsesStoredSmbCredential(fallback));
+        Assert::IsTrue(fallback.Validate().verdict != OutputSpec::Upload::Verdict::Refuse);
+    }
+
+    // Only a REG_DWORD other than 0 turns the policy on; anything malformed is read as "not set"
+    TEST_METHOD(DisableDomainCredsIsANonZeroDword)
+    {
+        Assert::IsTrue(IsDisableDomainCredsEnabled(REG_DWORD, sizeof(DWORD), 1));
+        Assert::IsFalse(IsDisableDomainCredsEnabled(REG_DWORD, sizeof(DWORD), 0));
+        Assert::IsFalse(IsDisableDomainCredsEnabled(REG_SZ, sizeof(DWORD), 1));
+        Assert::IsFalse(IsDisableDomainCredsEnabled(REG_DWORD, 2, 1));
+    }
+};
+
 }  // namespace Orc::Test
