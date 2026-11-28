@@ -570,10 +570,11 @@ HRESULT PEInfo::OpenAllHash(Intentions localIntentions)
         ec = ::HashPeData(cache, pe_algs, *details);
     }
 
+    // A malformed PE only leaves the PE hashes empty: returning its error would also discard the file hashes above,
+    // as their column would fail to write (10.4.0 returned the positive std::errc value, which read as a success)
     if (ec)
     {
         Log::Error(L"Failed to compute PE hashes of '{}' [{}]", m_FileInfo.m_szFullName, ec);
-        return ToHRESULT(ec);
     }
 
     return hashError;
