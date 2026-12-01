@@ -407,6 +407,34 @@ void WarnOnSmbUploadIdentity(const std::wstring& path, const std::vector<OutputS
     }
 }
 
+// Warns, for each AWSv4 REST <upload>, about a 'user' or a 'password' (attribute or 'uri') it carries.
+//
+// The AWSv4 authenticator signs with the aws keys alone and never reads them, so they are dropped silently: the
+// operator may believe they matter, and a password left in the configuration still ships with the collector.
+// Advisory only: the upload works as configured.
+void WarnOnAwsV4UploadCredentials(const std::wstring& path, const std::vector<OutputSpec::Upload>& uploads)
+{
+    for (size_t i = 0; i < uploads.size(); ++i)
+    {
+        const OutputSpec::Upload& upload = uploads[i];
+        if (upload.Method != OutputSpec::UploadMethod::REST || upload.AuthScheme != OutputSpec::UploadAuthScheme::AWSv4)
+        {
+            continue;
+        }
+
+        if (upload.UserName.empty() && upload.Password.empty())
+        {
+            continue;
+        }
+
+        Log::Warn(
+            L"ToolEmbed: '{}': <upload> #{} sets a 'user' or a 'password' with authscheme=\"AWSv4\": they are "
+            L"ignored, the requests are signed with 'access_key' and 'secret_key'. Remove them",
+            path,
+            i + 1);
+    }
+}
+
 // Validates the embedded WolfLauncher configuration. Refuses (Critical) a WOLFLAUNCHER_CONFIG resource
 // that does not parse against the schema, and any <upload> section that is insecure without the
 // required flag - so an invalid or dangerous binary cannot be produced - and warns on advisory issues
@@ -557,6 +585,7 @@ HRESULT ValidateEmbeddedUploadSecurity(const std::vector<EmbeddedResource::Embed
         // counts here.
         WarnOnPlaintextUpload(path, schema, uploads);
         WarnOnSmbUploadIdentity(path, uploads);
+        WarnOnAwsV4UploadCredentials(path, uploads);
     }
 
     if (refused)

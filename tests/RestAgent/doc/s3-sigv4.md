@@ -35,6 +35,7 @@ into a `403` that names nothing useful, which is the hardest SigV4 failure to di
 `authscheme="AWSv4"` combined with a literal `Authorization` header, or with any of the headers the
 signer itself sets (`Host`, `x-amz-date`, `x-amz-content-sha256`, `x-amz-security-token`), is refused
 at embed time rather than producing a request whose meaning depends on header ordering.
+`user` and `password` (attributes or `uri`) are not used by `AWSv4`: ToolEmbed warns when they are set.
 
 ## Credentials are not environment-expanded: keep the real key out of the fixture
 
