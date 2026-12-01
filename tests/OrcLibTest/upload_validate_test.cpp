@@ -2091,7 +2091,7 @@ public:
 };
 
 // A BITS upload over HTTP(S) without credentials would answer a server challenge with ORC's own identity: refused
-// unless authscheme="Anonymous"
+// unless the scheme is Anonymous, explicitly or by default (no 'user', 'password' nor 'authscheme')
 TEST_CLASS(UploadBitsHttpValidateTest)
 {
 private:
@@ -2170,8 +2170,8 @@ public:
         Assert::IsTrue(v.message.find(L"'user'") != std::wstring::npos, v.message.c_str());
     }
 
-    // The configuration as written: with no 'authscheme' a BITS upload defaults to Negotiate, so it is refused
-    // without credentials, and authscheme="Anonymous" is the explicit way to upload without them
+    // The configuration as written: with no 'authscheme' and no credentials a BITS upload is anonymous, so it is not
+    // refused, like an explicit authscheme="Anonymous"
     TEST_METHOD(BitsHttpDefaultSchemeFromXml)
     {
         OutputSpec::Upload defaulted;
@@ -2183,10 +2183,12 @@ public:
                 "</dfir-orc>\n",
                 defaulted)),
             L"the default-scheme fixture must parse");
-        Assert::IsTrue(defaulted.AuthScheme == OutputSpec::UploadAuthScheme::Negotiate, L"BITS defaults to Negotiate");
         Assert::IsTrue(
-            defaulted.Validate().verdict == OutputSpec::Upload::Verdict::Refuse,
-            L"BITS HTTP with the default scheme and no credentials must be refused");
+            defaulted.AuthScheme == OutputSpec::UploadAuthScheme::Anonymous,
+            L"BITS without credentials defaults to Anonymous");
+        const auto defaultedVerdict = defaulted.Validate();
+        Assert::IsTrue(
+            defaultedVerdict.verdict != OutputSpec::Upload::Verdict::Refuse, defaultedVerdict.message.c_str());
 
         OutputSpec::Upload anonymous;
         Assert::IsTrue(
@@ -2231,6 +2233,272 @@ public:
         u.Password = L"secret";
 
         const auto v = u.Validate();
+        Assert::IsTrue(v.verdict == OutputSpec::Upload::Verdict::Ok, v.message.c_str());
+    }
+
+    // An explicit non-anonymous scheme without credentials is still refused: only the absent attribute is anonymous
+    TEST_METHOD(BitsHttpExplicitNegotiateWithoutCredentialsFromXmlRefused)
+    {
+        OutputSpec::Upload u;
+        Assert::IsTrue(
+            SUCCEEDED(ReadInlineUpload(
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+                "<dfir-orc>\n"
+                "  <upload method=\"bits\" server=\"https://nas/\" authscheme=\"Negotiate\" />\n"
+                "</dfir-orc>\n",
+                u)),
+            L"the explicit-scheme fixture must parse");
+        Assert::IsTrue(u.AuthScheme == OutputSpec::UploadAuthScheme::Negotiate, L"the explicit scheme is kept");
+
+        const auto v = u.Validate();
+        Assert::IsTrue(v.verdict == OutputSpec::Upload::Verdict::Refuse, L"explicit Negotiate without credentials");
+        Assert::IsTrue(v.message.find(L"Negotiate") != std::wstring::npos, v.message.c_str());
+        Assert::IsTrue(v.message.find(L"'user'") != std::wstring::npos, v.message.c_str());
+    }
+
+    // Half of the credentials defaults to Negotiate and stays refused, whichever half is given
+    TEST_METHOD(BitsHttpHalfCredentialsFromXmlRefused)
+    {
+        for (const char* credentials : {"user=\"u\"", "password=\"p\""})
+        {
+            OutputSpec::Upload u;
+            Assert::IsTrue(
+                SUCCEEDED(ReadInlineUpload(
+                    std::string("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+                                "<dfir-orc>\n"
+                                "  <upload method=\"bits\" server=\"https://nas/\" ")
+                        + credentials + " />\n</dfir-orc>\n",
+                    u)),
+                L"the half-credentials fixture must parse");
+            Assert::IsTrue(u.AuthScheme == OutputSpec::UploadAuthScheme::Negotiate, L"half credentials mean Negotiate");
+
+            const auto v = u.Validate();
+            Assert::IsTrue(v.verdict == OutputSpec::Upload::Verdict::Refuse, L"half credentials are refused");
+            Assert::IsTrue(v.message.find(L"together") != std::wstring::npos, v.message.c_str());
+        }
+    }
+};
+
+// Without an 'authscheme' attribute, BITS and FileCopy follow the credentials: Anonymous without 'user' and 'password',
+// Negotiate as soon as one is set. REST never guesses: Anonymous, and a 'user' or a 'password' then needs an explicit
+// 'authscheme' or the upload is refused. An explicit 'authscheme' is kept as written.
+TEST_CLASS(UploadDefaultAuthSchemeTest)
+{
+private:
+    // Parse an inline <upload> the way the config engine does, without a fixture on disk.
+    static HRESULT ReadInlineUpload(const std::string& xmlUtf8, OutputSpec::Upload& upload)
+    {
+        ConfigItem root;
+        root.strName = L"dfir-orc";
+        root.Flags = ConfigItem::MANDATORY;
+        root.dwIndex = 0L;
+        root.Status = ConfigItem::MISSING;
+
+        HRESULT hr = Orc::Config::Common::upload(root, 0);
+        if (FAILED(hr))
+        {
+            return hr;
+        }
+
+        auto stream = std::make_shared<MemoryStream>();
+        hr = stream->OpenForReadOnly(const_cast<char*>(xmlUtf8.data()), xmlUtf8.size());
+        if (FAILED(hr))
+        {
+            return hr;
+        }
+
+        ConfigFileReader reader;
+        hr = reader.ReadConfig(stream, root);
+        if (FAILED(hr))
+        {
+            return hr;
+        }
+
+        return upload.Configure(root.SubItems[0]);
+    }
+
+    // The <upload> attributes of each method and transport: REST, BITS over HTTPS, BITS over file://, FileCopy
+    static constexpr const char* kTargets[] = {
+        "method=\"rest\" server=\"https://nas\"",
+        "method=\"bits\" server=\"https://nas\"",
+        "method=\"bits\" server=\"file://nas\" path=\"\\drop\"",
+        "method=\"filecopy\" server=\"file://nas\" path=\"\\drop\""};
+
+    static OutputSpec::Upload ReadUpload(const std::string& attributes)
+    {
+        const std::string xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<dfir-orc>\n  <upload " + attributes
+            + " />\n</dfir-orc>\n";
+
+        OutputSpec::Upload upload;
+        const HRESULT hr = ReadInlineUpload(xml, upload);
+        Assert::IsTrue(SUCCEEDED(hr), L"the inline <upload> must parse");
+        return upload;
+    }
+
+    // A body step, so that only the auth rules decide the verdict of a REST upload
+    static void AddBodyStep(OutputSpec::Upload& u)
+    {
+        RESTStep body;
+        body.method = L"PUT";
+        body.path = L"/{upload.filename}";
+        body.hasBody = true;
+        u.rest.RestSteps.push_back(std::move(body));
+    }
+
+    // A REST upload as written, validated with a body step
+    static OutputSpec::Upload::Validation ValidateRestUpload(const std::string& authAttributes)
+    {
+        OutputSpec::Upload u = ReadUpload("method=\"rest\" server=\"https://nas\" " + authAttributes);
+        AddBodyStep(u);
+        return u.Validate();
+    }
+
+    // Asserts a REST upload is refused for a credential without an explicit scheme, naming 'authscheme'
+    static void AssertRefusedForMissingAuthScheme(const OutputSpec::Upload::Validation& v, const wchar_t* what)
+    {
+        Assert::IsTrue(v.verdict == OutputSpec::Upload::Verdict::Refuse, what);
+        Assert::IsTrue(v.message.find(L"'authscheme'") != std::wstring::npos, v.message.c_str());
+    }
+
+public:
+    TEST_METHOD(DefaultFollowsTheCredentialsExceptForRest)
+    {
+        using Scheme = OutputSpec::UploadAuthScheme;
+        using Method = OutputSpec::UploadMethod;
+        for (const Method method : {Method::BITS, Method::FileCopy})
+        {
+            Assert::IsTrue(DefaultUploadAuthScheme(method, false, false) == Scheme::Anonymous, L"no credential");
+            Assert::IsTrue(DefaultUploadAuthScheme(method, true, true) == Scheme::Negotiate, L"user and password");
+            Assert::IsTrue(DefaultUploadAuthScheme(method, true, false) == Scheme::Negotiate, L"user alone");
+            Assert::IsTrue(DefaultUploadAuthScheme(method, false, true) == Scheme::Negotiate, L"password alone");
+        }
+
+        Assert::IsTrue(DefaultUploadAuthScheme(Method::REST, false, false) == Scheme::Anonymous, L"REST, none");
+        Assert::IsTrue(DefaultUploadAuthScheme(Method::REST, true, true) == Scheme::Anonymous, L"REST, both");
+        Assert::IsTrue(DefaultUploadAuthScheme(Method::REST, true, false) == Scheme::Anonymous, L"REST, user");
+        Assert::IsTrue(DefaultUploadAuthScheme(Method::REST, false, true) == Scheme::Anonymous, L"REST, password");
+    }
+
+    TEST_METHOD(WithoutCredentialsIsAnonymousOnEveryMethod)
+    {
+        for (const char* target : kTargets)
+        {
+            const OutputSpec::Upload u = ReadUpload(target);
+            Assert::IsTrue(u.AuthScheme == OutputSpec::UploadAuthScheme::Anonymous, L"no credential: Anonymous");
+        }
+    }
+
+    // BITS over HTTPS, BITS over file:// and FileCopy: a credential without 'authscheme' means Negotiate
+    TEST_METHOD(WithCredentialsIsNegotiateExceptForRest)
+    {
+        for (const char* credentials : {"user=\"u\" password=\"p\"", "user=\"u\"", "password=\"p\""})
+        {
+            for (const char* target : kTargets)
+            {
+                const OutputSpec::Upload u = ReadUpload(std::string(target) + " " + credentials);
+                const OutputSpec::UploadAuthScheme expected = u.Method == OutputSpec::UploadMethod::REST
+                    ? OutputSpec::UploadAuthScheme::Anonymous
+                    : OutputSpec::UploadAuthScheme::Negotiate;
+                Assert::IsTrue(u.AuthScheme == expected, L"Negotiate, or Anonymous (then refused) for REST");
+            }
+        }
+    }
+
+    TEST_METHOD(RestWithoutCredentialsNorAuthSchemeAccepted)
+    {
+        const auto v = ValidateRestUpload("");
+        Assert::IsTrue(v.verdict == OutputSpec::Upload::Verdict::Ok, v.message.c_str());
+    }
+
+    // REST does not guess a scheme: Basic would send the password to whoever answers, Negotiate fails against most
+    // non-Windows servers
+    TEST_METHOD(RestUserAndPasswordWithoutAuthSchemeRefused)
+    {
+        AssertRefusedForMissingAuthScheme(ValidateRestUpload("user=\"u\" password=\"p\""), L"REST user and password");
+    }
+
+    TEST_METHOD(RestUserOnlyWithoutAuthSchemeRefused)
+    {
+        AssertRefusedForMissingAuthScheme(ValidateRestUpload("user=\"u\""), L"REST 'user' alone");
+    }
+
+    TEST_METHOD(RestPasswordOnlyWithoutAuthSchemeRefused)
+    {
+        AssertRefusedForMissingAuthScheme(ValidateRestUpload("password=\"p\""), L"REST 'password' alone");
+    }
+
+    // The credentials of a 'uri' count like the 'user'/'password' attributes
+    TEST_METHOD(RestUriCredentialsWithoutAuthSchemeRefused)
+    {
+        OutputSpec::Upload u = ReadUpload("method=\"rest\" uri=\"https://u:p@nas/drop\"");
+        Assert::IsTrue(!u.UserName.empty() && !u.Password.empty(), L"the uri credentials are read");
+
+        AddBodyStep(u);
+        AssertRefusedForMissingAuthScheme(u.Validate(), L"REST uri credentials");
+    }
+
+    // An explicit Anonymous would drop the credentials: refused like the AWS keys under another scheme
+    TEST_METHOD(RestExplicitAnonymousWithCredentialsRefused)
+    {
+        AssertRefusedForMissingAuthScheme(
+            ValidateRestUpload("authscheme=\"Anonymous\" user=\"u\" password=\"p\""), L"REST explicit Anonymous");
+    }
+
+    // A token in a literal Authorization header is not a 'user'/'password': no scheme needed
+    TEST_METHOD(RestBearerHeaderWithoutCredentialsAccepted)
+    {
+        OutputSpec::Upload u = ReadUpload("method=\"rest\" server=\"https://nas\"");
+        u.rest.HttpHeaders.push_back(L"Authorization: Bearer token");
+
+        AddBodyStep(u);
+        const auto v = u.Validate();
+        Assert::IsTrue(v.verdict == OutputSpec::Upload::Verdict::Ok, v.message.c_str());
+    }
+
+    TEST_METHOD(ExplicitSchemeIsKept)
+    {
+        for (const char* target : kTargets)
+        {
+            const OutputSpec::Upload ntlm = ReadUpload(std::string(target) + " authscheme=\"NTLM\"");
+            Assert::IsTrue(ntlm.AuthScheme == OutputSpec::UploadAuthScheme::NTLM, L"explicit NTLM without credentials");
+
+            const OutputSpec::Upload anonymous =
+                ReadUpload(std::string(target) + " authscheme=\"Anonymous\" user=\"u\" password=\"p\"");
+            Assert::IsTrue(
+                anonymous.AuthScheme == OutputSpec::UploadAuthScheme::Anonymous,
+                L"explicit Anonymous with credentials");
+
+            const OutputSpec::Upload basic =
+                ReadUpload(std::string(target) + " authscheme=\"Basic\" user=\"u\" password=\"p\"");
+            Assert::IsTrue(basic.AuthScheme == OutputSpec::UploadAuthScheme::Basic, L"explicit Basic is not Negotiate");
+        }
+    }
+
+    // REST with an explicit Negotiate presents 'user' and 'password' through an integrated authenticator
+    TEST_METHOD(RestExplicitNegotiateBuildsAnIntegratedAuthenticator)
+    {
+        const std::string attributes = "authscheme=\"Negotiate\" user=\"u\" password=\"p\"";
+        const auto v = ValidateRestUpload(attributes);
+        Assert::IsTrue(v.verdict == OutputSpec::Upload::Verdict::Ok, v.message.c_str());
+
+        const OutputSpec::Upload u = ReadUpload("method=\"rest\" server=\"https://nas\" " + attributes);
+        const HttpClientConfig config = BuildHttpClientConfig(u);
+        Assert::IsTrue(config.serverScheme == HttpAuthScheme::Negotiate, L"the transport is asked for Negotiate");
+        Assert::IsTrue(MakeServerAuthenticator(config) != nullptr, L"the credentials are presented");
+    }
+
+    // An integrated scheme with a 'user' alone would sign in with an empty password: refused like BITS and SMB
+    TEST_METHOD(RestUserOnlyWithNtlmRefused)
+    {
+        const auto v = ValidateRestUpload("user=\"u\" authscheme=\"NTLM\"");
+        Assert::IsTrue(v.verdict == OutputSpec::Upload::Verdict::Refuse, L"REST NTLM with 'user' alone refused");
+        Assert::IsTrue(v.message.find(L"together") != std::wstring::npos, v.message.c_str());
+    }
+
+    // Basic with a user and no password stays accepted: an API token can be sent as the user name
+    TEST_METHOD(RestBasicUserOnlyAccepted)
+    {
+        const auto v = ValidateRestUpload("user=\"u\" authscheme=\"Basic\"");
         Assert::IsTrue(v.verdict == OutputSpec::Upload::Verdict::Ok, v.message.c_str());
     }
 };

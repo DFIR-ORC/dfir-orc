@@ -376,6 +376,11 @@ std::vector<std::wstring> SplitServerCertPins(const std::wstring& value);
 // meaning that variable is not set on this host. URI percent-escapes ("%20") are not references.
 bool HasUnexpandedEnvReference(const std::wstring& value);
 
+// The scheme of an <upload> without an 'authscheme' attribute. REST: always Anonymous, the scheme is not guessed and
+// Upload::Validate refuses a 'user' or a 'password' left with it. BITS and FileCopy: Anonymous without 'user' and
+// 'password', Negotiate as soon as one is set. A password is never sent in clear by default.
+OutputSpec::UploadAuthScheme DefaultUploadAuthScheme(OutputSpec::UploadMethod method, bool hasUser, bool hasPassword);
+
 }  // namespace Orc
 
 #pragma managed(pop)

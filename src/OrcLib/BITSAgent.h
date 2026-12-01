@@ -154,7 +154,8 @@ bool MayRemoveOwnStoredCredential(bool listingSucceeded, size_t orcJobsStillKnow
 bool ShouldClearFormerBitsJobs(bool keepFormerJobs, bool alreadyDecided);
 
 // Whether a BITS job gets the configured credentials (SetCredentials, refused without a 'user'). Over HTTP(S) always,
-// unless authscheme="Anonymous": without them BITS answers a challenge as the job owner. Over SMB BITS ignores them,
+// unless the scheme is Anonymous (also the default without 'user' and 'password'): without them BITS answers a
+// challenge as the job owner. Over SMB BITS ignores them,
 // the identity is the session opened in Initialize, so an upload without 'user' (null session) sets none.
 bool ShouldSetBitsJobCredentials(OutputSpec::UploadAuthScheme scheme, OutputSpec::BITSMode mode, bool hasUser);
 

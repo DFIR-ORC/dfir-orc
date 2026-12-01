@@ -1320,6 +1320,23 @@ void OutputSpec::Upload::NormalizeRootPath(const std::wstring& root)
     }
 }
 
+OutputSpec::UploadAuthScheme
+Orc::DefaultUploadAuthScheme(OutputSpec::UploadMethod method, bool hasUser, bool hasPassword)
+{
+    // REST: the scheme is never guessed, Validate() refuses credentials left with this default
+    if (method == OutputSpec::UploadMethod::REST)
+    {
+        return OutputSpec::UploadAuthScheme::Anonymous;
+    }
+
+    if (!hasUser && !hasPassword)
+    {
+        return OutputSpec::UploadAuthScheme::Anonymous;
+    }
+
+    return OutputSpec::UploadAuthScheme::Negotiate;
+}
+
 std::vector<std::wstring> Orc::SplitFilterPatterns(const std::wstring& value)
 {
     std::vector<std::wstring> raw;
@@ -1366,11 +1383,11 @@ void OutputSpec::Upload::ParseUploadCommon(const ConfigItem& item)
         }
     }
 
-    // REST never performs Windows-integrated auth, so default it to Anonymous: that makes an
-    // explicit NTLM/Kerberos/Negotiate distinguishable from the absence of an authscheme, so
-    // Validate() can fail it closed. Other methods (BITS) keep their long-standing Negotiate default.
-    AuthScheme = (Method == OutputSpec::UploadMethod::REST) ? OutputSpec::UploadAuthScheme::Anonymous
-                                                            : OutputSpec::UploadAuthScheme::Negotiate;
+    // Without 'authscheme' the default is Anonymous for REST, where Validate() then refuses any credential so the
+    // operator picks the scheme. For BITS and FileCopy it follows the credentials, read by ParseUploadTarget before
+    // this point: Anonymous without them, Negotiate with them, so they are presented instead of being dropped.
+    // Either way an explicit integrated scheme without credentials stays distinguishable and is refused.
+    AuthScheme = DefaultUploadAuthScheme(Method, !UserName.empty(), !Password.empty());
     if (::HasValue(item, CONFIG_UPLOAD_AUTHSCHEME))
     {
         if (equalCaseInsensitive(item.SubItems[CONFIG_UPLOAD_AUTHSCHEME], L"Anonymous"sv))
@@ -2387,18 +2404,34 @@ Validation ValidateRestAuth(const Upload& upload)
         return {Verdict::Refuse, L"'access_key'/'secret_key'/'session_token' require authscheme=\"AWSv4\""};
     }
 
+    // REST does not guess the scheme of a credential: Basic would send the password to whoever answers,
+    // Negotiate fails against most non-Windows servers. Without 'authscheme' the scheme is Anonymous
+    // (DefaultUploadAuthScheme), so this refuses a credential the operator gave no scheme for, and an
+    // explicit authscheme="Anonymous" that would drop it, for the same reason as the AWS keys above.
+    if (isRest && upload.AuthScheme == UploadAuthScheme::Anonymous
+        && (!upload.UserName.empty() || !upload.Password.empty()))
+    {
+        return {
+            Verdict::Refuse,
+            L"A REST upload with a 'user' or a 'password' requires an explicit 'authscheme': \"Basic\", \"NTLM\", "
+            L"\"Kerberos\" or \"Negotiate\" (it is not guessed, and \"Anonymous\" would drop them)"};
+    }
+
     // REST auth (fail-closed). REST does standard header-based HTTP auth: authscheme="Basic" (the agent
     // sends a preemptive Authorization: Basic header built from user/password), a token in a literal
     // <header>, or the Windows-integrated schemes (NTLM/Kerberos/Negotiate). The integrated schemes are
     // explicit-credential only - the agent forces WinHTTP auto-logon to HIGH, so the logged-on
     // machine/SYSTEM account is never used and cannot be relayed; they need a 'user'/'password' just
-    // like Basic. Refuse a credential-less integrated config here, at embed time, rather than letting
-    // it fail closed at runtime.
-    if (isRest && upload.UserName.empty()
+    // like Basic. Refuse a config missing either of them here, at embed time, rather than signing in
+    // with an empty password or failing closed at runtime, as BITS HTTP(S) and SMB refuse half of the
+    // credentials.
+    if (isRest && (upload.UserName.empty() || upload.Password.empty())
         && (upload.AuthScheme == UploadAuthScheme::NTLM || upload.AuthScheme == UploadAuthScheme::Kerberos
             || upload.AuthScheme == UploadAuthScheme::Negotiate))
     {
-        return {Verdict::Refuse, L"Windows-integrated auth (NTLM/Kerberos/Negotiate) requires a 'user' and 'password'"};
+        return {
+            Verdict::Refuse,
+            L"Windows-integrated auth (NTLM/Kerberos/Negotiate) requires a 'user' and a 'password' together"};
     }
 
     if (isRest && upload.AuthScheme == UploadAuthScheme::Basic && upload.UserName.empty())
@@ -2466,7 +2499,9 @@ Validation ValidateBitsSmbMode(const Upload& upload)
 }
 
 // A BITS upload over HTTP(S) answers a server challenge only with the configured account: without one, BITS would
-// answer it with the identity of the job owner (the computer account for SYSTEM on a domain-joined host).
+// answer it with the identity of the job owner (the computer account for SYSTEM on a domain-joined host). Without
+// 'user', 'password' and 'authscheme' the scheme is Anonymous (DefaultUploadAuthScheme), so what is refused here
+// is a non-anonymous scheme given explicitly without credentials, or half of the credentials.
 Validation ValidateBitsHttpCredentials(const Upload& upload)
 {
     const bool isBitsHttp = upload.Method == UploadMethod::BITS
@@ -2482,12 +2517,21 @@ Validation ValidateBitsHttpCredentials(const Upload& upload)
         return {Verdict::Refuse, L"authscheme=\"AWSv4\" only applies to REST uploads (method=\"REST\")"};
     }
 
-    if (upload.UserName.empty() || upload.Password.empty())
+    if (upload.UserName.empty() != upload.Password.empty())
     {
         return {
             Verdict::Refuse,
-            L"A BITS upload over HTTP(S) requires a 'user' and a 'password' unless authscheme=\"Anonymous\": it "
-            L"never signs in as the computer or the user running ORC"};
+            L"A BITS upload over HTTP(S) takes a 'user' and a 'password' together, or neither for an anonymous "
+            L"upload: it never signs in as the computer or the user running ORC"};
+    }
+
+    if (upload.UserName.empty())
+    {
+        return {
+            Verdict::Refuse,
+            L"A BITS upload over HTTP(S) with authscheme=\"" + ToString(upload.AuthScheme)
+                + L"\" requires a 'user' and a 'password': it never signs in as the computer or the user running "
+                  L"ORC. For an anonymous upload, remove 'authscheme' or set it to \"Anonymous\""};
     }
 
     return {Verdict::Ok, {}};
