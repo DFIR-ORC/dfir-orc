@@ -2503,8 +2503,9 @@ public:
     }
 };
 
-// A BITS job over a file:// server outlives DFIR-ORC in async mode: accepted with 'user' and 'password', whose stored
-// credential BITS then uses, refused without them, where it would reconnect as the account running ORC
+// A BITS job over a file:// server outlives DFIR-ORC in async mode: kept async with 'user' and 'password', whose stored
+// credential BITS then uses, run synchronously without them (#158), where it would reconnect as the account running
+// ORC. Half of the credentials stays refused; HTTP(S) and FileCopy are not touched.
 TEST_CLASS(UploadBitsSmbModeValidateTest)
 {
 private:
@@ -2574,40 +2575,83 @@ private:
 
     static std::string MakeUploadXml(const std::string& mode, const std::string& credentials)
     {
+        return MakeUploadXml("bits", "file://nas/drop$", mode, credentials);
+    }
+
+    static std::string MakeUploadXml(
+        const std::string& method, const std::string& server, const std::string& mode, const std::string& credentials)
+    {
         return "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
                "<dfir-orc>\n"
-               "  <upload method=\"bits\" mode=\"" + mode + "\" server=\"file://nas/drop$\" " + credentials + "/>\n"
+               "  <upload method=\"" + method + "\" mode=\"" + mode + "\" server=\"" + server + "\" " + credentials
+            + "/>\n"
                "</dfir-orc>\n";
     }
 
 public:
-    TEST_METHOD(AsyncWithFileServerAndCredentialsAccepted)
+    TEST_METHOD(AsyncWithFileServerAndCredentialsStaysAsync)
     {
-        const auto u = MakeBitsSmbUpload(OutputSpec::UploadMode::Asynchronous);
+        auto u = MakeBitsSmbUpload(OutputSpec::UploadMode::Asynchronous);
+
+        Assert::IsFalse(IsBitsSmbAsyncWithoutCredentials(u));
+        Assert::IsFalse(ApplyBitsSmbSyncMode(u));
+        Assert::IsTrue(u.Mode == OutputSpec::UploadMode::Asynchronous, L"the stored credential keeps it async");
+        Assert::IsFalse(u.bitsSmbAsyncRunsSync);
 
         const auto v = u.Validate();
         Assert::IsTrue(v.verdict != OutputSpec::Upload::Verdict::Refuse, v.message.c_str());
     }
 
-    TEST_METHOD(AsyncWithFileServerWithoutCredentialsRefused)
+    // The switch Configure applies: accepted, and synchronous
+    TEST_METHOD(AsyncWithFileServerWithoutCredentialsRunsSync)
+    {
+        auto u = MakeAnonymousBitsSmbUpload(OutputSpec::UploadMode::Asynchronous);
+
+        Assert::IsTrue(IsBitsSmbAsyncWithoutCredentials(u));
+        Assert::IsTrue(ApplyBitsSmbSyncMode(u));
+        Assert::IsTrue(u.Mode == OutputSpec::UploadMode::Synchronous, L"must run synchronously");
+        Assert::IsTrue(u.bitsSmbAsyncRunsSync, L"the configured async must stay known for the warnings");
+        Assert::IsFalse(IsBitsSmbAsyncWithoutCredentials(u));
+
+        const auto v = u.Validate();
+        Assert::IsTrue(v.verdict != OutputSpec::Upload::Verdict::Refuse, v.message.c_str());
+    }
+
+    // Fail closed: an Upload that reaches the agent gate still async, without the switch, is refused
+    TEST_METHOD(AsyncWithFileServerWithoutCredentialsNotSwitchedRefused)
     {
         const auto u = MakeAnonymousBitsSmbUpload(OutputSpec::UploadMode::Asynchronous);
 
         const auto v = u.Validate();
         Assert::IsTrue(
-            v.verdict == OutputSpec::Upload::Verdict::Refuse, L"anonymous BITS async over file:// must be refused");
+            v.verdict == OutputSpec::Upload::Verdict::Refuse, L"anonymous BITS async over file:// must not run async");
         Assert::IsTrue(v.message.find(L"async") != std::wstring::npos, v.message.c_str());
-        Assert::IsTrue(v.message.find(L"'user'") != std::wstring::npos, v.message.c_str());
+    }
+
+    TEST_METHOD(AsyncWithFileServerAndHalfCredentialsRefused)
+    {
+        auto userOnly = MakeBitsSmbUpload(OutputSpec::UploadMode::Asynchronous);
+        userOnly.Password.clear();
+        Assert::IsFalse(ApplyBitsSmbSyncMode(userOnly));
+        Assert::IsTrue(userOnly.Mode == OutputSpec::UploadMode::Asynchronous);
+        Assert::IsTrue(userOnly.Validate().verdict == OutputSpec::Upload::Verdict::Refuse);
+
+        auto passwordOnly = MakeBitsSmbUpload(OutputSpec::UploadMode::Asynchronous);
+        passwordOnly.UserName.clear();
+        Assert::IsFalse(ApplyBitsSmbSyncMode(passwordOnly));
+        Assert::IsTrue(passwordOnly.Validate().verdict == OutputSpec::Upload::Verdict::Refuse);
     }
 
     TEST_METHOD(SyncWithFileServerAccepted)
     {
+        auto anonymous = MakeAnonymousBitsSmbUpload(OutputSpec::UploadMode::Synchronous);
+        Assert::IsFalse(ApplyBitsSmbSyncMode(anonymous));
+        Assert::IsFalse(anonymous.bitsSmbAsyncRunsSync, L"a sync upload was not switched");
+
         Assert::IsTrue(
             MakeBitsSmbUpload(OutputSpec::UploadMode::Synchronous).Validate().verdict
             != OutputSpec::Upload::Verdict::Refuse);
-        Assert::IsTrue(
-            MakeAnonymousBitsSmbUpload(OutputSpec::UploadMode::Synchronous).Validate().verdict
-            != OutputSpec::Upload::Verdict::Refuse);
+        Assert::IsTrue(anonymous.Validate().verdict != OutputSpec::Upload::Verdict::Refuse);
     }
 
     // Over HTTP(S) the credential is carried by the job: async keeps working as before
@@ -2623,36 +2667,81 @@ public:
         Assert::IsTrue(v.verdict != OutputSpec::Upload::Verdict::Refuse, v.message.c_str());
     }
 
-    // CopyFileAgent never reads Mode: the copy runs in-process, so the rule is BITS-only
-    TEST_METHOD(FileCopyAsyncUnaffected)
+    // An anonymous BITS job over HTTPS answers no challenge: it stays async
+    TEST_METHOD(AnonymousAsyncWithHttpsServerStaysAsync)
     {
-        auto u = MakeAnonymousBitsSmbUpload(OutputSpec::UploadMode::Asynchronous);
-        u.Method = OutputSpec::UploadMethod::FileCopy;
+        auto u = MakeBitsHttpUpload(OutputSpec::BITSMode::HTTPS);
+        u.Mode = OutputSpec::UploadMode::Asynchronous;
+        u.AuthScheme = OutputSpec::UploadAuthScheme::Anonymous;
+
+        Assert::IsFalse(IsBitsSmbAsyncWithoutCredentials(u));
+        Assert::IsFalse(ApplyBitsSmbSyncMode(u));
+        Assert::IsTrue(u.Mode == OutputSpec::UploadMode::Asynchronous);
 
         const auto v = u.Validate();
         Assert::IsTrue(v.verdict != OutputSpec::Upload::Verdict::Refuse, v.message.c_str());
     }
 
-    // The configuration as written: async with credentials and sync are accepted, async without them refused
+    // The rule is BITS-only: a FileCopy entry keeps the mode it was given
+    TEST_METHOD(FileCopyAsyncUnaffected)
+    {
+        auto u = MakeAnonymousBitsSmbUpload(OutputSpec::UploadMode::Asynchronous);
+        u.Method = OutputSpec::UploadMethod::FileCopy;
+
+        Assert::IsFalse(IsBitsSmbAsyncWithoutCredentials(u));
+        Assert::IsFalse(ApplyBitsSmbSyncMode(u));
+        Assert::IsTrue(u.Mode == OutputSpec::UploadMode::Asynchronous);
+        Assert::IsFalse(u.bitsSmbAsyncRunsSync);
+
+        const auto v = u.Validate();
+        Assert::IsTrue(v.verdict != OutputSpec::Upload::Verdict::Refuse, v.message.c_str());
+    }
+
+    // The configuration as written: Configure switches only BITS file:// async without credentials
     TEST_METHOD(AsyncWithFileServerFromXml)
     {
         OutputSpec::Upload withCredentials;
         Assert::IsTrue(SUCCEEDED(ReadInlineUpload(MakeUploadXml("async", "user=\"u\" password=\"p\""), withCredentials)));
         Assert::IsTrue(withCredentials.bitsMode == OutputSpec::BITSMode::SMB, L"a file:// server is BITS over SMB");
+        Assert::IsTrue(withCredentials.Mode == OutputSpec::UploadMode::Asynchronous);
+        Assert::IsFalse(withCredentials.bitsSmbAsyncRunsSync);
         const auto accepted = withCredentials.Validate();
         Assert::IsTrue(accepted.verdict != OutputSpec::Upload::Verdict::Refuse, accepted.message.c_str());
 
         OutputSpec::Upload anonymous;
         Assert::IsTrue(SUCCEEDED(ReadInlineUpload(MakeUploadXml("async", ""), anonymous)));
-        const auto refused = anonymous.Validate();
-        Assert::IsTrue(
-            refused.verdict == OutputSpec::Upload::Verdict::Refuse, L"anonymous BITS async over file:// must be refused");
-        Assert::IsTrue(refused.message.find(L"async") != std::wstring::npos, refused.message.c_str());
+        Assert::IsTrue(anonymous.Mode == OutputSpec::UploadMode::Synchronous, L"must run synchronously");
+        Assert::IsTrue(anonymous.bitsSmbAsyncRunsSync, L"the configured async must stay known for the warnings");
+        const auto switched = anonymous.Validate();
+        Assert::IsTrue(switched.verdict != OutputSpec::Upload::Verdict::Refuse, switched.message.c_str());
+
+        OutputSpec::Upload userOnly;
+        Assert::IsTrue(SUCCEEDED(ReadInlineUpload(MakeUploadXml("async", "user=\"u\""), userOnly)));
+        Assert::IsFalse(userOnly.bitsSmbAsyncRunsSync);
+        Assert::IsTrue(userOnly.Validate().verdict == OutputSpec::Upload::Verdict::Refuse);
 
         OutputSpec::Upload syncUpload;
         Assert::IsTrue(SUCCEEDED(ReadInlineUpload(MakeUploadXml("sync", ""), syncUpload)));
+        Assert::IsTrue(syncUpload.Mode == OutputSpec::UploadMode::Synchronous);
+        Assert::IsFalse(syncUpload.bitsSmbAsyncRunsSync);
         const auto syncVerdict = syncUpload.Validate();
         Assert::IsTrue(syncVerdict.verdict != OutputSpec::Upload::Verdict::Refuse, syncVerdict.message.c_str());
+    }
+
+    TEST_METHOD(AsyncOtherThanBitsFileServerFromXmlUnaffected)
+    {
+        OutputSpec::Upload https;
+        Assert::IsTrue(SUCCEEDED(ReadInlineUpload(MakeUploadXml("bits", "https://host.example", "async", ""), https)));
+        Assert::IsTrue(https.bitsMode == OutputSpec::BITSMode::HTTPS);
+        Assert::IsTrue(https.Mode == OutputSpec::UploadMode::Asynchronous, L"anonymous BITS over HTTPS stays async");
+        Assert::IsFalse(https.bitsSmbAsyncRunsSync);
+        const auto v = https.Validate();
+        Assert::IsTrue(v.verdict != OutputSpec::Upload::Verdict::Refuse, v.message.c_str());
+
+        OutputSpec::Upload fileCopy;
+        Assert::IsTrue(SUCCEEDED(ReadInlineUpload(MakeUploadXml("filecopy", "file://nas/drop$", "async", ""), fileCopy)));
+        Assert::IsTrue(fileCopy.Mode == OutputSpec::UploadMode::Asynchronous);
+        Assert::IsFalse(fileCopy.bitsSmbAsyncRunsSync);
     }
 };
 

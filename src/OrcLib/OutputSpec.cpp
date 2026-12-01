@@ -1083,6 +1083,11 @@ HRESULT OutputSpec::Upload::Configure(const ConfigItem& item)
     }
 
     ParseUploadCommon(item);
+
+    // Here, before anything reads Mode: no reader can see the async value of an upload that runs synchronously. The
+    // warning is left to the caller (ToolEmbed, WolfLauncher), which parses once and names the entry.
+    ApplyBitsSmbSyncMode(*this);
+
     ParseHttpAttributes(item);
     ParseRestSteps(item);
     ParseProxyAndSecurity(item);
@@ -1335,6 +1340,24 @@ Orc::DefaultUploadAuthScheme(OutputSpec::UploadMethod method, bool hasUser, bool
     }
 
     return OutputSpec::UploadAuthScheme::Negotiate;
+}
+
+bool Orc::IsBitsSmbAsyncWithoutCredentials(const OutputSpec::Upload& upload)
+{
+    return upload.Method == OutputSpec::UploadMethod::BITS && upload.bitsMode == OutputSpec::BITSMode::SMB
+        && upload.Mode == OutputSpec::UploadMode::Asynchronous && upload.UserName.empty() && upload.Password.empty();
+}
+
+bool Orc::ApplyBitsSmbSyncMode(OutputSpec::Upload& upload)
+{
+    if (!IsBitsSmbAsyncWithoutCredentials(upload))
+    {
+        return false;
+    }
+
+    upload.Mode = OutputSpec::UploadMode::Synchronous;
+    upload.bitsSmbAsyncRunsSync = true;
+    return true;
 }
 
 std::vector<std::wstring> Orc::SplitFilterPatterns(const std::wstring& value)
@@ -2477,25 +2500,20 @@ Validation ValidateSmbCredentials(const Upload& upload)
 // A BITS job over a file:// server outlives DFIR-ORC in async mode. With 'user' and 'password' BITS then reconnects
 // with the credential stored in the Credential Manager (see BITSAgent::Initialize). Without them there is nothing to
 // store (the session ORC opens is anonymous), and the job would reconnect as the account running ORC (the computer
-// account for SYSTEM on a domain-joined host).
+// account for SYSTEM on a domain-joined host). Configure runs such an upload synchronously (ApplyBitsSmbSyncMode), so
+// a configuration never reaches this refusal: it is the fail-closed backstop for an Upload built without Configure.
+// Half of the credentials is left to ValidateSmbCredentials.
 Validation ValidateBitsSmbMode(const Upload& upload)
 {
-    const bool isBitsSmb = upload.Method == UploadMethod::BITS && upload.bitsMode == BITSMode::SMB;
-    if (!isBitsSmb || upload.Mode != UploadMode::Asynchronous)
-    {
-        return {Verdict::Ok, {}};
-    }
-
-    if (!upload.UserName.empty() && !upload.Password.empty())
+    if (!IsBitsSmbAsyncWithoutCredentials(upload))
     {
         return {Verdict::Ok, {}};
     }
 
     return {
         Verdict::Refuse,
-        L"mode=\"async\" with a file:// server for a BITS upload requires a 'user' and a 'password': the job finishes "
-        L"after DFIR-ORC exits, and without a stored credential it would reconnect as the account running DFIR-ORC; "
-        L"configure 'user' and 'password', or use mode=\"sync\""};
+        L"A BITS upload to a file:// server cannot run with mode=\"async\" without a 'user' and a 'password': the job "
+        L"would finish after DFIR-ORC exits, as the account running DFIR-ORC"};
 }
 
 // A BITS upload over HTTP(S) answers a server challenge only with the configured account: without one, BITS would
@@ -2789,7 +2807,8 @@ Orc::OutputSpec::Upload::Validation Orc::OutputSpec::Upload::Validate() const
         return v;
     }
 
-    // Refused despite the TODO above: an anonymous async BITS upload over SMB would finish as ORC's own identity
+    // Refused despite the TODO above: an anonymous async BITS upload over SMB would finish as ORC's own identity.
+    // Configure makes it synchronous, so only an Upload that bypassed it gets here
     if (auto v = ValidateBitsSmbMode(*this); v.verdict != Verdict::Ok)
     {
         return v;

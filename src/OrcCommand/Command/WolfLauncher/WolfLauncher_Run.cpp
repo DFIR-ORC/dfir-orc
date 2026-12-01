@@ -998,6 +998,29 @@ void ApplySmbCopyFallback(std::vector<OutputSpec::UploadDestination>& destinatio
     }
 }
 
+// Configure already runs a BITS upload to a file:// server synchronously when it asked for mode="async" without
+// credentials (ApplyBitsSmbSyncMode). Said here, once per entry and per run, rather than at each parse or each file.
+void WarnOnBitsSmbAsyncRunsSync(const std::vector<OutputSpec::UploadDestination>& destinations)
+{
+    for (const auto& destination : destinations)
+    {
+        for (size_t i = 0; i < destination.Chain.size(); ++i)
+        {
+            const std::shared_ptr<OutputSpec::Upload>& entry = destination.Chain[i];
+            if (!entry || !entry->bitsSmbAsyncRunsSync)
+            {
+                continue;
+            }
+
+            Log::Warn(
+                L"UPLOAD: {}: mode=\"async\" with a file:// server needs a 'user' and a 'password', so this upload "
+                L"runs synchronously (DFIR-ORC waits for it): a BITS job left after DFIR-ORC exits would finish as "
+                L"the account running DFIR-ORC",
+                UploadLabel(destination.Name, i, destination.Chain.size()));
+        }
+    }
+}
+
 }  // namespace
 
 namespace Orc {
@@ -1856,6 +1879,7 @@ HRESULT Main::Run_Execute()
 {
     HRESULT hr = E_FAIL;
 
+    WarnOnBitsSmbAsyncRunsSync(config.Output.UploadDestinations);
     ApplySmbCopyFallback(config.Output.UploadDestinations, m_journal);
 
     if (!config.Output.UploadDestinations.empty() && !config.Output.UploadDestinations.front().Chain.empty())

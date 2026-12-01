@@ -76,6 +76,11 @@ public:
         // and deletes the credentials ORC stored for them, before its own upload. On: both are left in place.
         bool bitsKeepFormerJobs = false;
 
+        // Set by Configure when a BITS upload to a file:// server asked for mode="async" without 'user' and
+        // 'password': Mode then holds Synchronous (see ApplyBitsSmbSyncMode), and this keeps what was configured
+        // for the warnings of ToolEmbed and WolfLauncher.
+        bool bitsSmbAsyncRunsSync = false;
+
         // Retry policy, method-agnostic. Extra attempts at THIS destination, each with a fresh agent, before
         // the next <upload> entry is tried (see Main::CompleteUpload). 0 keeps the historical behaviour of
         // exactly one attempt per entry.
@@ -380,6 +385,16 @@ bool HasUnexpandedEnvReference(const std::wstring& value);
 // Upload::Validate refuses a 'user' or a 'password' left with it. BITS and FileCopy: Anonymous without 'user' and
 // 'password', Negotiate as soon as one is set. A password is never sent in clear by default.
 OutputSpec::UploadAuthScheme DefaultUploadAuthScheme(OutputSpec::UploadMethod method, bool hasUser, bool hasPassword);
+
+// Whether an upload is a BITS job to a file:// server in mode="async" with neither 'user' nor 'password'. Such a job
+// outlives DFIR-ORC and its null session, and then signs in as the account running DFIR-ORC (the computer account for
+// SYSTEM on a domain-joined host). Half of the credentials is not matched: Upload::Validate refuses it.
+bool IsBitsSmbAsyncWithoutCredentials(const OutputSpec::Upload& upload);
+
+// Runs such an upload synchronously: DFIR-ORC holds its null session until the job is acknowledged, so nothing of it
+// is left after the run. Sets Mode to Synchronous and bitsSmbAsyncRunsSync; returns whether it switched. Called by
+// Upload::Configure, so every reader of Mode sees the mode that really runs.
+bool ApplyBitsSmbSyncMode(OutputSpec::Upload& upload);
 
 }  // namespace Orc
 

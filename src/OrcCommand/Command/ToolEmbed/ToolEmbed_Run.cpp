@@ -407,6 +407,30 @@ void WarnOnSmbUploadIdentity(const std::wstring& path, const std::vector<OutputS
     }
 }
 
+// Warns, for each BITS <upload> to a file:// server that asked for mode="async" without credentials, that it runs
+// synchronously (Upload::Configure switched it, see ApplyBitsSmbSyncMode). The null-session warning of
+// WarnOnSmbUploadIdentity then holds for the run: only DFIR-ORC's anonymous session reaches the share.
+void WarnOnBitsSmbAsyncRunsSync(const std::wstring& path, const std::vector<OutputSpec::Upload>& uploads)
+{
+    for (size_t i = 0; i < uploads.size(); ++i)
+    {
+        const OutputSpec::Upload& upload = uploads[i];
+        if (!upload.bitsSmbAsyncRunsSync)
+        {
+            continue;
+        }
+
+        Log::Warn(
+            L"ToolEmbed: '{}': <upload> #{} asks for mode=\"async\" with BITS to the share '{}' without a 'user' and "
+            L"a 'password'. DFIR-ORC runs it synchronously instead and waits for it: a BITS job left running after "
+            L"DFIR-ORC exits would sign in as the account running DFIR-ORC (the computer account for SYSTEM on a "
+            L"domain-joined host). To keep it asynchronous, add 'user' and 'password'; otherwise write mode=\"sync\"",
+            path,
+            i + 1,
+            L"\\\\" + upload.ServerName + upload.RootPath);
+    }
+}
+
 // Warns, for each AWSv4 REST <upload>, about a 'user' or a 'password' (attribute or 'uri') it carries.
 //
 // The AWSv4 authenticator signs with the aws keys alone and never reads them, so they are dropped silently: the
@@ -584,6 +608,7 @@ HRESULT ValidateEmbeddedUploadSecurity(const std::vector<EmbeddedResource::Embed
         // Clear-text exposure is about what leaves the host at all, so every entry of every destination
         // counts here.
         WarnOnPlaintextUpload(path, schema, uploads);
+        WarnOnBitsSmbAsyncRunsSync(path, uploads);
         WarnOnSmbUploadIdentity(path, uploads);
         WarnOnAwsV4UploadCredentials(path, uploads);
     }
