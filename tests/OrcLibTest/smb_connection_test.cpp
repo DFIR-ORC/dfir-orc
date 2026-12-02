@@ -118,5 +118,99 @@ public:
             Assert::IsTrue(option[i] == 0);
         }
     }
+
+    // Issue 159: try -> 1219 -> borrow. The add succeeding on a fresh remote is owned, on top of an existing
+    // connection it is shared; 1219 borrows, credentials configured or not (the decision takes none)
+    TEST_METHOD(DecideSmbConnectionState)
+    {
+        constexpr DWORD kNtlmBlocked = 1937;  // ERROR_NTLM_BLOCKED, absent from the XP SDK
+
+        Assert::IsTrue(Orc::DecideSmbConnectionState(NO_ERROR, false) == SmbConnectionState::Owned);
+        Assert::IsTrue(Orc::DecideSmbConnectionState(NO_ERROR, true) == SmbConnectionState::Shared);
+        Assert::IsTrue(
+            Orc::DecideSmbConnectionState(ERROR_SESSION_CREDENTIAL_CONFLICT, false) == SmbConnectionState::Borrowed);
+        Assert::IsTrue(
+            Orc::DecideSmbConnectionState(ERROR_SESSION_CREDENTIAL_CONFLICT, true) == SmbConnectionState::Borrowed);
+
+        // Refused as before
+        Assert::IsTrue(Orc::DecideSmbConnectionState(ERROR_ACCESS_DENIED, false) == SmbConnectionState::None);
+        Assert::IsTrue(Orc::DecideSmbConnectionState(ERROR_INVALID_PASSWORD, true) == SmbConnectionState::None);
+        Assert::IsTrue(Orc::DecideSmbConnectionState(ERROR_LOGON_FAILURE, false) == SmbConnectionState::None);
+        Assert::IsTrue(Orc::DecideSmbConnectionState(ERROR_BAD_NETPATH, false) == SmbConnectionState::None);
+        Assert::IsTrue(Orc::DecideSmbConnectionState(kNtlmBlocked, false) == SmbConnectionState::None);
+    }
+
+    // Only what Open created is deleted: never a connection that existed before, never a borrowed one
+    TEST_METHOD(ShouldDeleteSmbConnectionOnClose)
+    {
+        Assert::IsTrue(Orc::ShouldDeleteSmbConnectionOnClose(SmbConnectionState::Owned));
+
+        Assert::IsFalse(Orc::ShouldDeleteSmbConnectionOnClose(SmbConnectionState::Shared));
+        Assert::IsFalse(Orc::ShouldDeleteSmbConnectionOnClose(SmbConnectionState::Borrowed));
+        Assert::IsFalse(Orc::ShouldDeleteSmbConnectionOnClose(SmbConnectionState::Conflict));
+        Assert::IsFalse(Orc::ShouldDeleteSmbConnectionOnClose(SmbConnectionState::None));
+    }
+
+    // The FileCopy errors that open the connection again before one more try
+    TEST_METHOD(IsSmbConnectionLostError)
+    {
+        for (DWORD error : {ERROR_BAD_NETPATH,
+                            ERROR_DEV_NOT_EXIST,
+                            ERROR_UNEXP_NET_ERR,
+                            ERROR_NETNAME_DELETED,
+                            ERROR_BAD_NET_NAME,
+                            ERROR_SEM_TIMEOUT,
+                            ERROR_VC_DISCONNECTED,
+                            ERROR_NETWORK_UNREACHABLE,
+                            ERROR_CONNECTION_ABORTED})
+        {
+            Assert::IsTrue(Orc::IsSmbConnectionLostError(error));
+        }
+
+        // The share refusing the account, a full disk or a bad file name are not a lost connection
+        for (DWORD error : {NO_ERROR,
+                            ERROR_ACCESS_DENIED,
+                            ERROR_NETWORK_ACCESS_DENIED,
+                            ERROR_DISK_FULL,
+                            ERROR_HANDLE_DISK_FULL,
+                            ERROR_FILE_NOT_FOUND,
+                            ERROR_PATH_NOT_FOUND,
+                            ERROR_SHARING_VIOLATION,
+                            ERROR_SESSION_CREDENTIAL_CONFLICT})
+        {
+            Assert::IsFalse(Orc::IsSmbConnectionLostError(error));
+        }
+    }
+
+    // After a borrow, the share refusing the account of the connection gets the explanatory error
+    TEST_METHOD(IsSmbAccessDeniedError)
+    {
+        Assert::IsTrue(Orc::IsSmbAccessDeniedError(ERROR_ACCESS_DENIED));
+        Assert::IsTrue(Orc::IsSmbAccessDeniedError(ERROR_NETWORK_ACCESS_DENIED));
+
+        Assert::IsFalse(Orc::IsSmbAccessDeniedError(NO_ERROR));
+        Assert::IsFalse(Orc::IsSmbAccessDeniedError(ERROR_NETNAME_DELETED));
+        Assert::IsFalse(Orc::IsSmbAccessDeniedError(ERROR_LOGON_FAILURE));
+    }
+
+    // An empty user is an unknown account, never guessed
+    TEST_METHOD(FormatSmbAccount)
+    {
+        Assert::AreEqual(std::wstring(L"ORCTEST\\orcupload"), Orc::FormatSmbAccount(L"ORCTEST", L"orcupload"));
+        Assert::AreEqual(std::wstring(L"orcupload"), Orc::FormatSmbAccount(L"", L"orcupload"));
+        Assert::AreEqual(std::wstring(), Orc::FormatSmbAccount(L"ORCTEST", L""));
+        Assert::AreEqual(std::wstring(), Orc::FormatSmbAccount(L"", L""));
+    }
+
+    TEST_METHOD(GetSmbServerName)
+    {
+        Assert::AreEqual(std::wstring(L"192.168.100.109"), Orc::GetSmbServerName(L"\\\\192.168.100.109\\orcauth"));
+        Assert::AreEqual(std::wstring(L"server"), Orc::GetSmbServerName(L"\\\\server\\share\\sub\\dir"));
+        Assert::AreEqual(std::wstring(L"server"), Orc::GetSmbServerName(L"\\\\server"));
+        Assert::AreEqual(std::wstring(), Orc::GetSmbServerName(L"\\server\\share"));
+        Assert::AreEqual(std::wstring(), Orc::GetSmbServerName(L"C:\\share"));
+        Assert::AreEqual(std::wstring(), Orc::GetSmbServerName(L"\\\\"));
+        Assert::AreEqual(std::wstring(), Orc::GetSmbServerName(L""));
+    }
 };
 }  // namespace Orc::Test

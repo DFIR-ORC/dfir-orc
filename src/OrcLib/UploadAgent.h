@@ -137,8 +137,20 @@ protected:
 // anyway would reach the share as this process (the computer account for SYSTEM on a domain-joined host), whose
 // Negotiate falls back to NTLM: a server refusing the configured account would receive a response it can relay.
 // 'authscheme="Kerberos"' also means Kerberos only: NTLM is blocked where Windows can.
+// When this logon session already has a connection to the server under another account (1219), the upload borrows
+// it, credentials configured or not, and warns that the files are written as that account (see SmbConnection). An
+// asynchronous BITS job with 'user' borrows it too: once that connection is gone, Windows signs the job in with the
+// credential BITSAgent stored, never with the identity running DFIR-ORC.
 HRESULT
 OpenUploadSmbConnection(const OutputSpec::Upload& config, std::wstring_view agentName, SmbConnection& connection);
+
+// The error of an upload refused because of a connection this session already has to the server under another
+// account: the cause, then 'reason', then what the operator can do
+void LogSmbConnectionConflict(
+    const OutputSpec::Upload& config,
+    std::wstring_view agentName,
+    std::wstring_view reason,
+    const std::error_code& ec);
 
 }  // namespace Orc
 

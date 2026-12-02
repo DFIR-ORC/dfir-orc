@@ -56,6 +56,30 @@ static DWORD WINAPI CopyProgressRoutine(
     return PROGRESS_CONTINUE;
 }
 
+namespace {
+
+// NO_ERROR, or the error of CopyFileEx
+DWORD CopyToShare(const std::wstring& source, const std::wstring& destination)
+{
+    BOOL bCancelled = FALSE;
+    if (!CopyFileEx(
+            source.c_str(),
+            destination.c_str(),
+            CopyProgressRoutine,
+            NULL,
+            &bCancelled,
+            COPY_FILE_ALLOW_DECRYPTED_DESTINATION))
+    {
+        const DWORD error = GetLastError();
+        Log::Debug(L"Failed CopyFileEx of '{}' to '{}' [{}]", source, destination, Win32Error(error));
+        return error;
+    }
+
+    return NO_ERROR;
+}
+
+}  // namespace
+
 HRESULT
 CopyFileAgent::UploadFile(
     const std::wstring& source,
@@ -67,18 +91,37 @@ CopyFileAgent::UploadFile(
 
     wstring strFullPath = GetRemoteFullPath(strRemoteName);
 
-    BOOL bCancelled = FALSE;
+    DWORD error = ::CopyToShare(source, strFullPath);
 
-    if (!CopyFileEx(
-            source.c_str(),
-            strFullPath.c_str(),
-            CopyProgressRoutine,
-            NULL,
-            &bCancelled,
-            COPY_FILE_ALLOW_DECRYPTED_DESTINATION))
+    // The borrowed connection went away: one more try through a connection opened again (SmbConnection::Open, its own
+    // connection first). Nothing touches the share in between: an access with no connection would make Windows sign
+    // in as the account running DFIR-ORC.
+    if (error != NO_ERROR && m_connection.IsBorrowed() && IsSmbConnectionLostError(error))
     {
-        hr = HRESULT_FROM_WIN32(GetLastError());
+        Log::Warn(
+            L"CopyFileAgent: the connection borrowed for '{}' failed, opening the connection again [{}]",
+            strFullPath,
+            Win32Error(error));
+
+        if (hr = OpenUploadSmbConnection(m_config, L"CopyFileAgent", m_connection); FAILED(hr))
+        {
+            Log::Error(L"Failed to copy '{}' to '{}' [{}]", source, strFullPath, Win32Error(error));
+            return hr;
+        }
+
+        error = ::CopyToShare(source, strFullPath);
+    }
+
+    if (error != NO_ERROR)
+    {
+        hr = HRESULT_FROM_WIN32(error);
         Log::Error(L"Failed to copy '{}' to '{}' [{}]", source, strFullPath, SystemError(hr));
+        if (m_connection.IsBorrowed() && IsSmbAccessDeniedError(error))
+        {
+            LogSmbConnectionConflict(
+                m_config, L"CopyFileAgent", L"the share refuses the account of that connection", Win32Error(error));
+        }
+
         return hr;
     }
 
