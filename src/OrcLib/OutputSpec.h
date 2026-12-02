@@ -81,6 +81,11 @@ public:
         // for the warnings of ToolEmbed and WolfLauncher.
         bool bitsSmbAsyncRunsSync = false;
 
+        // Set by Configure when a FileCopy upload asked for mode="async": a file copy has no asynchronous mode, so
+        // Mode then holds Synchronous (see ApplyFileCopySyncMode), and this keeps what was configured for the
+        // warnings of ToolEmbed and WolfLauncher.
+        bool fileCopyAsyncRunsSync = false;
+
         // Retry policy, method-agnostic. Extra attempts at THIS destination, each with a fresh agent, before
         // the next <upload> entry is tried (see Main::CompleteUpload). 0 keeps the historical behaviour of
         // exactly one attempt per entry.
@@ -395,6 +400,14 @@ bool IsBitsSmbAsyncWithoutCredentials(const OutputSpec::Upload& upload);
 // is left after the run. Sets Mode to Synchronous and bitsSmbAsyncRunsSync; returns whether it switched. Called by
 // Upload::Configure, so every reader of Mode sees the mode that really runs.
 bool ApplyBitsSmbSyncMode(OutputSpec::Upload& upload);
+
+// Whether an upload is a FileCopy in mode="async". CopyFileAgent copies in-process and refuses any mode but
+// synchronous, so such an entry, left as is, would upload nothing.
+bool IsFileCopyAsync(const OutputSpec::Upload& upload);
+
+// Runs such an upload synchronously, the only way a file copy runs. Sets Mode to Synchronous and
+// fileCopyAsyncRunsSync; returns whether it switched. Called by Upload::Configure, like ApplyBitsSmbSyncMode.
+bool ApplyFileCopySyncMode(OutputSpec::Upload& upload);
 
 }  // namespace Orc
 

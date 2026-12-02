@@ -1021,6 +1021,28 @@ void WarnOnBitsSmbAsyncRunsSync(const std::vector<OutputSpec::UploadDestination>
     }
 }
 
+// Configure already runs a FileCopy upload synchronously when it asked for mode="async" (ApplyFileCopySyncMode): a
+// file copy has no asynchronous mode. Said once per entry and per run, like WarnOnBitsSmbAsyncRunsSync.
+void WarnOnFileCopyAsyncRunsSync(const std::vector<OutputSpec::UploadDestination>& destinations)
+{
+    for (const auto& destination : destinations)
+    {
+        for (size_t i = 0; i < destination.Chain.size(); ++i)
+        {
+            const std::shared_ptr<OutputSpec::Upload>& entry = destination.Chain[i];
+            if (!entry || !entry->fileCopyAsyncRunsSync)
+            {
+                continue;
+            }
+
+            Log::Warn(
+                L"UPLOAD: {}: method=\"filecopy\" has no asynchronous mode, so this upload runs synchronously "
+                L"(DFIR-ORC waits for the copy) instead of mode=\"async\"",
+                UploadLabel(destination.Name, i, destination.Chain.size()));
+        }
+    }
+}
+
 }  // namespace
 
 namespace Orc {
@@ -1880,6 +1902,7 @@ HRESULT Main::Run_Execute()
     HRESULT hr = E_FAIL;
 
     WarnOnBitsSmbAsyncRunsSync(config.Output.UploadDestinations);
+    WarnOnFileCopyAsyncRunsSync(config.Output.UploadDestinations);
     ApplySmbCopyFallback(config.Output.UploadDestinations, m_journal);
 
     if (!config.Output.UploadDestinations.empty() && !config.Output.UploadDestinations.front().Chain.empty())

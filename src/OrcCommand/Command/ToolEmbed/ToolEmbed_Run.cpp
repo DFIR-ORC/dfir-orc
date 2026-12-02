@@ -431,6 +431,27 @@ void WarnOnBitsSmbAsyncRunsSync(const std::wstring& path, const std::vector<Outp
     }
 }
 
+// Warns, for each FileCopy <upload> that asked for mode="async", that it runs synchronously (Upload::Configure
+// switched it, see ApplyFileCopySyncMode): a file copy has no asynchronous mode.
+void WarnOnFileCopyAsyncRunsSync(const std::wstring& path, const std::vector<OutputSpec::Upload>& uploads)
+{
+    for (size_t i = 0; i < uploads.size(); ++i)
+    {
+        const OutputSpec::Upload& upload = uploads[i];
+        if (!upload.fileCopyAsyncRunsSync)
+        {
+            continue;
+        }
+
+        Log::Warn(
+            L"ToolEmbed: '{}': <upload> #{} asks for mode=\"async\" with method=\"filecopy\", which has no "
+            L"asynchronous mode. DFIR-ORC runs it synchronously instead and waits for the copy; write mode=\"sync\" "
+            L"to silence this warning",
+            path,
+            i + 1);
+    }
+}
+
 // Warns, for each AWSv4 REST <upload>, about a 'user' or a 'password' (attribute or 'uri') it carries.
 //
 // The AWSv4 authenticator signs with the aws keys alone and never reads them, so they are dropped silently: the
@@ -609,6 +630,7 @@ HRESULT ValidateEmbeddedUploadSecurity(const std::vector<EmbeddedResource::Embed
         // counts here.
         WarnOnPlaintextUpload(path, schema, uploads);
         WarnOnBitsSmbAsyncRunsSync(path, uploads);
+        WarnOnFileCopyAsyncRunsSync(path, uploads);
         WarnOnSmbUploadIdentity(path, uploads);
         WarnOnAwsV4UploadCredentials(path, uploads);
     }

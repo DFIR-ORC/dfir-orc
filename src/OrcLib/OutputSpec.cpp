@@ -1087,6 +1087,7 @@ HRESULT OutputSpec::Upload::Configure(const ConfigItem& item)
     // Here, before anything reads Mode: no reader can see the async value of an upload that runs synchronously. The
     // warning is left to the caller (ToolEmbed, WolfLauncher), which parses once and names the entry.
     ApplyBitsSmbSyncMode(*this);
+    ApplyFileCopySyncMode(*this);
 
     ParseHttpAttributes(item);
     ParseRestSteps(item);
@@ -1357,6 +1358,23 @@ bool Orc::ApplyBitsSmbSyncMode(OutputSpec::Upload& upload)
 
     upload.Mode = OutputSpec::UploadMode::Synchronous;
     upload.bitsSmbAsyncRunsSync = true;
+    return true;
+}
+
+bool Orc::IsFileCopyAsync(const OutputSpec::Upload& upload)
+{
+    return upload.Method == OutputSpec::UploadMethod::FileCopy && upload.Mode == OutputSpec::UploadMode::Asynchronous;
+}
+
+bool Orc::ApplyFileCopySyncMode(OutputSpec::Upload& upload)
+{
+    if (!IsFileCopyAsync(upload))
+    {
+        return false;
+    }
+
+    upload.Mode = OutputSpec::UploadMode::Synchronous;
+    upload.fileCopyAsyncRunsSync = true;
     return true;
 }
 
@@ -2776,9 +2794,9 @@ Orc::OutputSpec::Upload::Validation Orc::OutputSpec::Upload::Validate() const
     // breaking change.
     const bool isRest = (Method == UploadMethod::REST);
 
-    // NOTE: no FileCopy/mode="async" rule here. CopyFileAgent never reads Mode (only BITSAgent and
-    // WolfLauncher do), so method="filecopy" mode="async" copies fine today; refusing it would break
-    // deployed configs - CreateUploadAgent would return nullptr and the collection would upload nothing.
+    // NOTE: no FileCopy/mode="async" rule here. Configure runs such an entry synchronously (ApplyFileCopySyncMode),
+    // the only mode CopyFileAgent::Initialize accepts; that check stays the fail-closed backstop for an Upload built
+    // without Configure.
 
     if (rest.FollowRedirects && !isRest)
     {

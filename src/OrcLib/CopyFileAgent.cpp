@@ -26,7 +26,9 @@ HRESULT CopyFileAgent::Initialize()
     if (m_config.Mode != OutputSpec::UploadMode::Synchronous)
     {
         Log::Error("CopyFileAgent failed to initialize because of unsupported upload mode");
-        return E_UNEXPECTED;  // FileCopy only supports synchronous operation
+        // FileCopy only supports synchronous operation. Upload::Configure switches mode="async" to it
+        // (ApplyFileCopySyncMode): fail closed for an Upload built without Configure.
+        return E_UNEXPECTED;
     }
 
     // Always: without 'user' and 'password' the connection is anonymous, never ORC's own identity
