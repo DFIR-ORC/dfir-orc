@@ -197,6 +197,40 @@ public:
         }
     }
 
+    // Close() flushes after rows were already flushed: a flush of the empty buffer must succeed and write nothing,
+    // converting 0 characters to UTF-8 used to fail and log "the last rows were not written" on every close
+    TEST_METHOD(CsvFlushEmptyBuffer)
+    {
+        using namespace Orc::TableOutput;
+        using namespace std::string_view_literals;
+
+        auto writer = GetCSVWriter(std::make_unique<CSV::Options>());
+        Assert::IsTrue((bool)writer, L"Failed to instantiate CSV writer");
+
+        auto memStream = std::make_shared<MemoryStream>();
+        Assert::IsTrue(SUCCEEDED(memStream->OpenForReadWrite()), L"Failed to open memory stream");
+        Assert::IsTrue(SUCCEEDED(writer->WriteToStream(memStream, false)), L"Failed to attach memory stream");
+
+        Schema schema {{ColumnType::UInt32Type, L"Id"}, {ColumnType::UTF16Type, L"Name"}};
+        Assert::IsTrue(SUCCEEDED(writer->SetSchema(schema)), L"Failed to set schema");
+
+        writer->WriteInteger(static_cast<DWORD>(1));
+        writer->WriteString(L"one"sv);
+        writer->WriteEndOfLine();
+        writer->WriteInteger(static_cast<DWORD>(2));
+        writer->WriteString(L"two"sv);
+        writer->WriteEndOfLine();
+
+        Assert::AreEqual(S_OK, writer->Flush(), L"Flush of the rows failed");
+        Assert::AreEqual(S_OK, writer->Flush(), L"Flush of the empty buffer failed");
+        Assert::AreEqual(S_OK, writer->Close(), L"Close failed");
+
+        const CBinaryBuffer content = memStream->GetConstBuffer();
+        const std::string_view expected = "\xEF\xBB\xBFId,Name\r\n1,\"one\"\r\n2,\"two\"\r\n"sv;
+        const std::string_view actual(reinterpret_cast<const char*>(content.GetData()), content.GetCount());
+        Assert::IsTrue(actual == expected, L"CSV content differs");
+    }
+
     std::wstring GetFilePath(const std::wstring& strFileName)
     {
         std::wstring retval;

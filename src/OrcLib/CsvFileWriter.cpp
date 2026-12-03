@@ -46,6 +46,25 @@ struct WriterT : public Orc::TableOutput::CSV::Writer
     }
 };
 
+// UTF-16 to UTF-8, failing on invalid UTF-16 rather than writing a replacement character. Returns the bytes written,
+// 0 on failure with the error in GetLastError().
+// WC_ERR_INVALID_CHARS exists from Vista on: before, CP_UTF8 takes no flag and the call fails with
+// ERROR_INVALID_FLAGS, which left every CSV of XP and 2003 hosts with its BOM alone (#170). There the conversion
+// is done without the flag, as before 10.3.0. On Vista and later the first call is the only one.
+int ConvertToUtf8(const wchar_t* source, int sourceCch, char* target, int targetCb)
+{
+    constexpr DWORD kWcErrInvalidChars = 0x00000080;
+
+    const int written =
+        WideCharToMultiByte(CP_UTF8, kWcErrInvalidChars, source, sourceCch, target, targetCb, nullptr, nullptr);
+    if (written != 0 || GetLastError() != ERROR_INVALID_FLAGS)
+    {
+        return written;
+    }
+
+    return WideCharToMultiByte(CP_UTF8, 0, source, sourceCch, target, targetCb, nullptr, nullptr);
+}
+
 // Returns the format string for a non-string column, e.g. L",{:02X}" or L",{}".
 // 'leadingDelimiter' is either the CSV delimiter or an empty string for the
 // first column.
@@ -110,7 +129,10 @@ HRESULT Orc::TableOutput::CSV::WriterTermination::operator()()
 {
     if (auto pWriter = m_pWriter.lock(); pWriter)
     {
-        pWriter->Flush();
+        if (HRESULT hr = pWriter->Flush(); FAILED(hr))
+        {
+            Log::Error(L"CSV: the last rows were not written at termination [{}]", SystemError(hr));
+        }
     }
     return S_OK;
 }
@@ -313,6 +335,13 @@ STDMETHODIMP Orc::TableOutput::CSV::Writer::Flush()
         return S_OK;
     }
 
+    // Close() and the termination handler flush what is left, often nothing: converting 0 characters fails with
+    // ERROR_INVALID_PARAMETER, which reported lost rows on every CSV close
+    if (m_buffer.size() == 0)
+    {
+        return S_OK;
+    }
+
     std::string_view writeBuffer;
     ULONGLONG bytesToWrite = 0;
 
@@ -325,21 +354,17 @@ STDMETHODIMP Orc::TableOutput::CSV::Writer::Flush()
 
             m_bufferUtf8.resize(kMaxUtf8Cb);
 
-            constexpr DWORD kWcErrInvalidChars = 0x00000080;
-            const int written = WideCharToMultiByte(
-                CP_UTF8,
-                kWcErrInvalidChars,  // fail on invalid UTF-16, never silently corrupt
+            const int written = ConvertToUtf8(
                 m_buffer.data(),
                 static_cast<int>(m_buffer.size()),
                 m_bufferUtf8.data(),
-                static_cast<int>(m_bufferUtf8.size()),
-                nullptr,
-                nullptr);
+                static_cast<int>(m_bufferUtf8.size()));
 
             if (written == 0)
             {
-                Log::Debug("Flush: WideCharToMultiByte failed (error: {})", GetLastError());
-                return HRESULT_FROM_WIN32(GetLastError());
+                auto ec = LastWin32Error();
+                Log::Debug(L"Flush: WideCharToMultiByte failed [{}]", ec);
+                return ToHRESULT(ec);
             }
 
             bytesToWrite = static_cast<ULONGLONG>(written);
@@ -383,7 +408,12 @@ STDMETHODIMP Orc::TableOutput::CSV::Writer::Close()
         m_pTermination = nullptr;
     }
 
-    Flush();
+    // Said at Error: a table that lost its last rows looks complete otherwise, and on XP every CSV was empty with
+    // nothing above Debug in the logs (#170)
+    if (HRESULT hr = Flush(); FAILED(hr))
+    {
+        Log::Error(L"CSV '{}': the last rows were not written [{}]", m_szFileName, SystemError(hr));
+    }
 
     if (m_pByteStream != nullptr && m_bCloseStream)
     {
