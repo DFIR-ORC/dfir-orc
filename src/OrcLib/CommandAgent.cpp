@@ -862,6 +862,11 @@ HRESULT CommandAgent::ExecuteNextCommand()
             command = nullptr;
             m_MaximumRunningSemaphore.Release();
         }
+        else
+        {
+            // Counted under the lock of the pop: run() must see it in the queue or as pending, never in neither.
+            ++m_PendingCreations;
+        }
     }
 
     if (command)
@@ -869,6 +874,10 @@ HRESULT CommandAgent::ExecuteNextCommand()
         hr = command->CreateChildProcess(m_Job, m_bWillRequireBreakAway);
         if (FAILED(hr))
         {
+            {
+                Concurrency::critical_section::scoped_lock s(m_cs);
+                --m_PendingCreations;
+            }
             m_MaximumRunningSemaphore.Release();
             command->CompleteExecution();
             return S_OK;
@@ -877,6 +886,7 @@ HRESULT CommandAgent::ExecuteNextCommand()
         {
             Concurrency::critical_section::scoped_lock s(m_cs);
             m_RunningCommands.push_back(command);
+            --m_PendingCreations;
         }
 
         if (command->GetTimeout().has_value() && command->GetTimeout()->count() != 0)
@@ -1455,13 +1465,15 @@ void CommandAgent::run()
             Log::Error(L"Failed to execute next command [{}]", SystemError(hr));
         }
 
-        bool bNoRunningCommands = false;
+        // One snapshot under the lock: a termination callback pops the next command and creates its process
+        // outside it, and reading the queue after the running list let the agent stop in between (#173).
+        bool bNothingLeft = false;
         {
             Concurrency::critical_section::scoped_lock lock(m_cs);
-            bNoRunningCommands = m_RunningCommands.empty();
+            bNothingLeft = m_RunningCommands.empty() && m_PendingCreations == 0 && m_CommandQueue.empty();
         }
 
-        if (m_bStopping && bNoRunningCommands && m_CommandQueue.empty())
+        if (m_bStopping && bNothingLeft)
         {
             // Stop the termination callbacks first: they hold a raw pointer to this agent and would
             // otherwise still be moving commands around while it finalizes and dies.
