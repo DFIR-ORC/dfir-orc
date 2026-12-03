@@ -1038,7 +1038,9 @@ def _outcome_object(path: str) -> dict | None:
     except (ValueError, OSError):
         return None
 
-    outcome = (data.get("dfir-orc") or {}).get("outcome")
+    # Any JSON may sit beside the collection - a list, a string: only an object can be one.
+    root = data.get("dfir-orc") if isinstance(data, dict) else None
+    outcome = root.get("outcome") if isinstance(root, dict) else None
     return outcome if isinstance(outcome, dict) else None
 
 

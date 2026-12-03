@@ -99,6 +99,16 @@ class TestIncompleteTables(unittest.TestCase):
                                                    os.path.join(d, "t.parquet"), IDENTITY, None)
 
 
+class TestStrayJson(unittest.TestCase):
+    def test_a_json_that_is_not_an_object_is_not_an_outcome(self):
+        """The batch report's ignore.json, a list, beside a fleet crashed 'orca report'."""
+        with tempfile.TemporaryDirectory() as d:
+            write(os.path.join(d, "ignore.json"), b'["Azure_*"]')
+            write(os.path.join(d, "odd.json"), b'{"dfir-orc": ["x"]}')
+            write(os.path.join(d, "text.json"), b'"just a string"')
+            self.assertEqual(ingest.find_outcome_jsons(d), [])
+
+
 class TestNotesRecord(unittest.TestCase):
     def test_notes_are_written_read_back_and_removed_when_none(self):
         with tempfile.TemporaryDirectory() as d:
