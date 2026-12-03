@@ -1,4 +1,5 @@
 """Ingest orchestration: discover top-level CSVs, build per-table parquet + CSVs, timed."""
+import functools
 import json
 import os
 import shutil
@@ -515,17 +516,66 @@ def decrypt_archive(path: str, dest_dir: str, private_key: str | None = None,
     return plain
 
 
+# A table's notes (notes.txt): what is wrong with a table orca still produced. The word before
+# the colon is the status fleet coverage records ('no header DNS_records').
+HEADERLESS_NOTE = "no header: the tool wrote nothing, not even its header"
+REJECTED_STATUS = "rows rejected"
+
+# duckdb's words for a row with more or fewer fields than the header.
+WRONG_FIELD_COUNT = "Expected Number of Columns"
+
+# Byte order marks, and what a file holding nothing else may also hold.
+_BOMS = (b"\xef\xbb\xbf", b"\xff\xfe", b"\xfe\xff")
+_HEADERLESS_PROBE = 64
+
+
+def is_headerless(path: str) -> bool:
+    """True for a CSV holding no header at all: empty, or a byte order mark and blanks.
+
+    Not an empty table: ORC writes the header of a table that found no row. Nothing at all is a
+    tool whose writer never ran (every table of the XP hosts of 10.4.1-005), and duckdb reads it
+    as one column named 'column0', which then passes for a column a newer ORC added.
+    """
+    try:
+        if os.path.getsize(path) > _HEADERLESS_PROBE:
+            return False
+        with open(path, "rb") as f:
+            data = f.read(_HEADERLESS_PROBE)
+    except OSError:
+        return False
+
+    for bom in _BOMS:
+        if data.startswith(bom):
+            data = data[len(bom):]
+            break
+    return not data.replace(b"\x00", b"").strip()
+
+
+def headerless_to_parquet(engine, parquet: str, extra_columns) -> None:
+    """A table of no row holding only the identity columns, for a headerless CSV."""
+    terms = ", ".join("'{}' AS \"{}\"".format(str(value).replace("'", "''"), name)
+                      for name, value in extra_columns.items())
+    engine.query_to_parquet(f"SELECT {terms} WHERE false", parquet)
+
+
 def csv_to_parquet_any_encoding(engine, src: str, parquet: str, extra_columns,
-                                codepage: str | None) -> None:
-    """Convert one collected CSV whatever it was written in (see encoding.py).
+                                codepage: str | None, rejects: str | None = None) -> str:
+    """Convert one collected CSV whatever it was written in (see encoding.py). Returns the
+    table's note (notes.txt), empty when there is nothing to say.
 
     A UTF-16 file is rewritten before duckdb sees it, and PowerShell's '#TYPE' line dropped
     (encoding.py says why). The file is then tried as UTF-8, and re-read through the host's
     console codepage only when duckdb refuses it as not UTF-8. A file whose rows are shorter
     than its header is read once more with the short rows padded (see collapsed_to_one_column).
     A file that is not a CSV at all - a tool's error message saved under '.csv' - is reported
-    by what it holds instead of duckdb's dump of the dialects it tried.
+    by what it holds instead of duckdb's dump of the dialects it tried. A headerless file is a
+    table of no row (is_headerless), and with 'rejects' a row with a wrong number of fields is
+    set aside there rather than the table lost (convert_any_encoding).
     """
+    if extra_columns and is_headerless(src):
+        headerless_to_parquet(engine, parquet, extra_columns)
+        return HEADERLESS_NOTE
+
     bom = encoding.bom_encoding(src)
     if bom:
         src = encoding.transcode(src, encoding.derived_path(src, "utf8"), bom)
@@ -533,23 +583,46 @@ def csv_to_parquet_any_encoding(engine, src: str, parquet: str, extra_columns,
     if encoding.starts_with_type_line(src):
         src = encoding.drop_first_line(src, encoding.derived_path(src, "untyped"))
 
-    read = convert_any_encoding(engine, src, parquet, extra_columns, codepage, bool(bom))
+    read, note = convert_any_encoding(engine, src, parquet, extra_columns, codepage, bool(bom),
+                                      rejects)
     if collapsed_to_one_column(engine, read, parquet, extra_columns):
         engine.csv_to_parquet(read, parquet, None, extra_columns, null_padding=True)
+    return note
+
+
+def rejected_note(rejects: str) -> str:
+    """The note of a table whose malformed rows were set aside into 'rejects'."""
+    import csv as _csv
+    with open(rejects, newline="", encoding="utf-8", errors="replace") as f:
+        rows = list(_csv.DictReader(f))
+    first = rows[0] if rows else {}
+    where = os.path.join(layout.ORCA_DIR, layout.REJECTED_DIR, os.path.basename(rejects))
+    return (f"{REJECTED_STATUS}: {len(rows)} kept in {where}, the first at line "
+            f"{first.get('line', '?')}: {first.get('error', '?')}")
 
 
 def convert_any_encoding(engine, src: str, parquet: str, extra_columns, codepage: str | None,
-                         transcoded: bool) -> str:
+                         transcoded: bool, rejects: str | None = None) -> tuple[str, str]:
     """csv_to_parquet, retried through the host's codepage when duckdb says the file is not
-    UTF-8. Returns the file that was read: 'src', or its UTF-8 rewrite."""
+    UTF-8. Returns the file that was read - 'src', or its UTF-8 rewrite - and the table's note.
+
+    A row with more or fewer fields than the header fails the whole file in duckdb; with
+    'rejects' the file is read again with such rows set aside there and named in the note. One
+    malformed $I30 row of a shadow copy otherwise cost 170614 good ones (W81SP1X86U, 10.4.1-005).
+    """
     try:
         engine.csv_to_parquet(src, parquet, None, extra_columns)
-        return src
+        return src, ""
     except RuntimeError as error:
         message = str(error)
         if encoding.NOT_A_CSV in message:
             raise RuntimeError(f"not a CSV, it starts with: "
                                f"'{encoding.first_line(src)}'") from error
+
+        if rejects and WRONG_FIELD_COUNT in message:
+            os.makedirs(os.path.dirname(rejects), exist_ok=True)
+            engine.csv_to_parquet_with_rejects(src, parquet, rejects, extra_columns)
+            return src, rejected_note(rejects)
 
         # Already transcoded from UTF-16, or refused for another reason: no codepage helps.
         if transcoded or encoding.INVALID_UNICODE not in message:
@@ -563,7 +636,7 @@ def convert_any_encoding(engine, src: str, parquet: str, extra_columns, codepage
 
     utf8 = encoding.transcode(src, encoding.derived_path(src, "utf8"), codec)
     engine.csv_to_parquet(utf8, parquet, None, extra_columns)
-    return utf8
+    return utf8, ""
 
 
 def collapsed_to_one_column(engine, csv_path: str, parquet: str, extra_columns) -> bool:
@@ -583,7 +656,11 @@ def collapsed_to_one_column(engine, csv_path: str, parquet: str, extra_columns) 
 
 
 def ingest_one(job: CsvJob, engine, out_dir: str, seven_zip: str, password,
-               extra_columns=None, codepage: str | None = None) -> list[TimingRecord]:
+               extra_columns=None, codepage: str | None = None,
+               set_aside: bool = True) -> list[TimingRecord]:
+    """One table: its CSV out of the archive, into parquet. 'set_aside' is False under
+    '--strict': a row with a wrong number of fields then fails the table, as it always did,
+    instead of being kept in '.orca/rejected'."""
     records: list[TimingRecord] = []
     work = scratch.directory("csv_")
     try:
@@ -593,10 +670,16 @@ def ingest_one(job: CsvJob, engine, out_dir: str, seven_zip: str, password,
         parquet = os.path.join(out_dir, job.output_name + ".parquet")
 
         t0 = time.perf_counter()
-        csv_to_parquet_any_encoding(engine, src, parquet, extra_columns, codepage)
+        rejects = (os.path.join(layout.rejected_dir(out_dir), job.output_name + ".csv")
+                   if set_aside else None)
+        note = csv_to_parquet_any_encoding(engine, src, parquet, extra_columns, codepage,
+                                           rejects)
         rows = engine.count(parquet)
         records.append(TimingRecord(job.output_name, "parquet", rows,
-                                    os.path.getsize(parquet), time.perf_counter() - t0))
+                                    os.path.getsize(parquet), time.perf_counter() - t0,
+                                    note))
+        if note:
+            print(f"'{job.output_name}': {note}")
 
         return records
     finally:
@@ -757,8 +840,12 @@ def run_ingest(archive: str, out_dir: str | None = None, *, jobs=None, make_csv=
         identity = identity_columns(collection)
         codepage = encoding.host_codepage([os.path.join(out_dir, name) for name in outlines])
         tables = progress.Progress(f"{who}: tables", len(work_jobs))
+        # Each table writes its own rejects anew: one an older ingest set aside is not this one's.
+        shutil.rmtree(layout.rejected_dir(out_dir), ignore_errors=True)
+        # '--strict' fails a table on a malformed row rather than setting the row aside.
+        one = functools.partial(ingest_one, set_aside=False) if strict else ingest_one
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = [pool.submit(progress.run_counted, tables, j.output_name, ingest_one, j,
+            futures = [pool.submit(progress.run_counted, tables, j.output_name, one, j,
                                    engine, out_dir, seven, j.password, identity, codepage,
                                    slots=slots)
                        for j in work_jobs]
@@ -772,6 +859,7 @@ def run_ingest(archive: str, out_dir: str | None = None, *, jobs=None, make_csv=
 
     write_skipped(skipped, out_dir)
     report_skipped(skipped, out_dir)
+    write_notes([(r.name, r.note) for r in records if r.note], out_dir)
 
     write_timing_csv(records, layout.timing_path(out_dir))
     print(summarize(records))
@@ -857,12 +945,49 @@ def collect_results(futures, jobs: list, strict: bool = False):
             if strict:
                 raise
 
-            # One line: a duckdb error carries the whole failing statement.
-            reason = " ".join(str(error).split())[:300]
+            reason = skip_reason(error)
             print(f"skipped '{job.output_name}': {reason}")
             skipped.append((job.output_name, reason))
 
     return records, skipped
+
+
+def skip_reason(error: Exception, width: int = 300) -> str:
+    """Why a table was skipped, on one line, without what buries it.
+
+    A duckdb error carries the whole failing statement, and a CSV error the whole collected
+    line before the reason: cut at 300 characters, 'Expected Number of Columns: 13 Found: 14'
+    was lost behind a $I30 row. The line, the statement and duckdb's 'Possible fixes' go.
+    """
+    text = str(error).split("\nSQL:")[0].split("Possible fixes")[0]
+    kept, after_original = [], False
+    for line in text.splitlines():
+        if line.startswith("Original Line:"):
+            after_original = True
+            rest = line[len("Original Line:"):].strip()
+            if rest:
+                after_original = False
+            continue
+        if after_original and line.strip():
+            after_original = False
+            continue
+        kept.append(line)
+    return " ".join(" ".join(kept).split())[:width]
+
+
+def write_notes(notes: list, out_dir: str) -> None:
+    """Record what is wrong with tables the ingest still produced (layout.notes), or remove the
+    record when there is nothing. Rewritten on every ingest, as skipped.txt is."""
+    path = layout.notes_path(out_dir)
+    if not notes:
+        if os.path.exists(path):
+            os.remove(path)
+        return
+
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        for name, note in sorted(notes):
+            f.write(f"{name}\t{note}\n")
 
 
 def report_skipped(skipped: list, out_dir: str) -> None:

@@ -108,6 +108,37 @@ class TestRunFleet(unittest.TestCase):
             # A fleet's datasets go under 'hosts', so its top level stays a few entries.
             self.assertEqual({call.kwargs["group"] for call in ens.call_args_list}, {"hosts"})
 
+    def test_a_sealed_fleet_given_out_keeps_its_unsealed_outcomes(self):
+        """Every host of an encrypted fleet with --out failed on its own Outcome ('No such
+        file'): each host's ingest moves the scratch base to --out, which cleared the scratch the
+        Outcomes had just been unsealed into."""
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as out:
+            with open(os.path.join(d, "ORC_A_Outcome.json.7z.p7b"), "wb") as f:
+                f.write(b"sealed")
+            with open(os.path.join(d, "ORC_A_General.7z.p7b"), "wb") as f:
+                f.write(b"x")
+
+            def unseal(sealed, target, seven, private_key=None, cms_backend=None):
+                write_collection(os.path.dirname(target), "ORC_A", "a.lab", "ORC_A_General.7z.p7b")
+                return target
+
+            seen = []
+
+            def ingest_like(src, out_dir, **kw):
+                fleet.scratch.use(out_dir)  # what ingest.run_ingest does first
+                seen.append(os.path.exists(kw["collection"].outcome_path))
+                return os.path.join(out, "ds")
+
+            self.addCleanup(fleet.scratch.use, None)
+            with seven_zip(), mock.patch.object(fleet.ingest, "unseal_one", unseal), \
+                    mock.patch.object(fleet.cache, "ensure_dataset", side_effect=ingest_like), \
+                    mock.patch.object(fleet, "write_database", return_value=True), \
+                    redirect_stdout(io.StringIO()):
+                code = fleet.run_fleet(d, out)
+
+            self.assertEqual(code, 0)
+            self.assertEqual(seen, [True])
+
     def test_a_second_run_ingests_only_what_changed(self):
         """Spec test 8: resume is the cache doing its job, host by host."""
         with tempfile.TemporaryDirectory() as d:
@@ -175,6 +206,29 @@ class TestCoverage(unittest.TestCase):
             rows = self._read(os.path.join(where, "coverage.csv"))
             self.assertEqual(rows, [{"OrcComputerName": "a.lab", "table": "USNInfo",
                                      "status": "skipped"}])
+
+    def test_an_incomplete_table_is_a_gap_by_its_note_and_listed_first(self):
+        """The XP hosts of 10.4.1-005 wrote no header for any table: present, so never
+        'missing', and nothing in the fleet's record said so."""
+        with tempfile.TemporaryDirectory() as d:
+            a = os.path.join(d, "ds-a")
+            os.makedirs(a, exist_ok=True)
+            ca = ingest.Collection(os.path.join(d, "ORC_A_Outcome.json"), [], "a.lab", "{A}", "T")
+            result = fleet.FleetResult([(ca, a)], [])
+            ingest.write_notes([("NTFSInfo", ingest.HEADERLESS_NOTE),
+                                ("I30Info", "rows rejected: 1 kept in .orca\\rejected\\I30Info.csv")],
+                               a)
+
+            where = os.path.join(d, fleet.FLEET_DIR)
+            with mock.patch.object(fleet.layout, "table_names", return_value=["NTFSInfo"]), \
+                    mock.patch.object(fleet.layout, "skipped",
+                                      return_value={"USNInfo": "7z extract failed"}):
+                fleet.write_coverage(where, [ca], result)
+
+            rows = self._read(os.path.join(where, "coverage.csv"))
+            self.assertEqual([(r["table"], r["status"]) for r in rows],
+                             [("I30Info", "rows rejected"), ("NTFSInfo", "no header"),
+                              ("USNInfo", "skipped")])
 
     def test_hosts_csv_carries_the_denominator_including_failures(self):
         with tempfile.TemporaryDirectory() as d:
@@ -381,3 +435,50 @@ class TestParallelHosts(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestExpectedHosts(unittest.TestCase):
+    def _list(self, d, text):
+        path = os.path.join(d, "expected.txt")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+        return path
+
+    def test_one_name_per_line_without_comments_blanks_or_repeats(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = self._list(d, "# lab\nW2019\n\n  W2022  \nW2019\n")
+            self.assertEqual(fleet.read_expected(path), ["W2019", "W2022"])
+
+    def test_a_list_naming_no_host_is_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(RuntimeError):
+                fleet.read_expected(self._list(d, "# nothing\n\n"))
+
+    def test_a_short_name_matches_a_qualified_one_both_ways(self):
+        found = [ingest.Collection("o", [], "DOM-DC-W2008.dom2008.lab", "{A}", "T"),
+                 ingest.Collection("o", [], "w2019", "{B}", "T")]
+        self.assertEqual(fleet.absent_hosts(["dom-dc-w2008", "W2019.lab.local", "WXPSP2"],
+                                            found), ["WXPSP2"])
+        self.assertEqual(fleet.unexpected_collections(["W2019"], found),
+                         ["DOM-DC-W2008.dom2008.lab"])
+
+    def test_an_absent_host_is_recorded_and_fails_the_run(self):
+        """10.4.1-005: two machines of the list delivered nothing, and nothing said so."""
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as out:
+            src = os.path.join(d, "in")
+            os.makedirs(src)
+            write_collection(src, "ORC_A", "a.lab", "ORC_A_General.7z")
+            expected = self._list(d, "a\nb\n")
+
+            with seven_zip(), mock.patch.object(
+                    fleet.cache, "ensure_dataset",
+                    side_effect=lambda s, o, **kw: os.path.join(out, "ds")), \
+                    mock.patch.object(fleet, "write_database", return_value=True), \
+                    redirect_stdout(io.StringIO()) as printed:
+                code = fleet.run_fleet(src, out, expect=expected)
+
+            self.assertEqual(code, 1)
+            self.assertIn("1 of 2 expected host(s) delivered; absent: b", printed.getvalue())
+            rows = fleet.read_hosts(os.path.join(out, fleet.FLEET_DIR))
+            self.assertEqual([(r["OrcComputerName"], r["status"]) for r in rows],
+                             [("a.lab", "ingested"), ("b", "absent")])

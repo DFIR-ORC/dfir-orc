@@ -196,6 +196,15 @@ class TestRender(unittest.TestCase):
         self.assertIn("autoruns", text)
         self.assertIn("duckdb said no", text)
 
+    def test_an_incomplete_table_is_named_with_its_note_and_counted(self):
+        hr = self._hr()
+        hr["log"]["notes"] = {"NTFSInfo": "no header: the tool wrote nothing"}
+        text = report.render_human(hr, ["log"])
+        self.assertIn("incomplete tables (1)", text)
+        self.assertIn("NTFSInfo", text)
+        self.assertIn("no header", text)
+        self.assertIn("incomplete=1", report.render_one_line(report.summary_of(hr)))
+
     def test_the_log_view_says_nothing_when_the_run_is_complete(self):
         self.assertNotIn("unread", report.render_human(self._hr(), ["log"]))
 

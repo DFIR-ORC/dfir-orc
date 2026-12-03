@@ -319,7 +319,8 @@ def build_log_view(directory: str, extra_dirs: list | None = None,
     container, and ORC's console output are all one run's.
     """
     if not os.path.isdir(directory):
-        return {"available": False, "skipped": {}, "logs_ignored": 0, "skipped_ignored": 0}
+        return {"available": False, "skipped": {}, "notes": {}, "logs_ignored": 0,
+                "skipped_ignored": 0, "notes_ignored": 0}
 
     patterns = ignore or []
     logs = []
@@ -339,6 +340,9 @@ def build_log_view(directory: str, extra_dirs: list | None = None,
     skipped = layout.skipped(directory)
     kept_skipped = {name: why for name, why in skipped.items()
                     if not ignores.matches(name, patterns)}
+    notes = layout.notes(directory)
+    kept_notes = {name: note for name, note in notes.items()
+                  if not ignores.matches(name, patterns)}
 
     # 'available' is whether there was a log to read, not whether the directory exists: a
     # sealed collection holds only '<name>.log.7z.p7b', and '0 log(s) with matches' would then
@@ -346,8 +350,10 @@ def build_log_view(directory: str, extra_dirs: list | None = None,
     return {"available": bool(run_logs_of(directory, extra_dirs, stem, archives)),
             "logs": kept_logs,
             "skipped": kept_skipped,
+            "notes": kept_notes,
             "logs_ignored": len(logs) - len(kept_logs),
-            "skipped_ignored": len(skipped) - len(kept_skipped)}
+            "skipped_ignored": len(skipped) - len(kept_skipped),
+            "notes_ignored": len(notes) - len(kept_notes)}
 
 
 def build_message_view(log_view: dict, level: str) -> dict:
@@ -466,6 +472,7 @@ def summary_of(hr: dict) -> dict:
         "empty_files": e.get("file_count", 0) if e.get("files_available", True) else None,
         "tables": s["tables"] if tables else None,
         "unread": len(hr["log"].get("skipped", {})),
+        "incomplete": len(hr["log"].get("notes", {})),
         "criticals": len(hr.get("critical", {}).get("messages", [])),
         "ignored": ignored_count(hr),
         "total_bytes": s["total_bytes"] if tables else None,
@@ -492,7 +499,7 @@ def render_one_line(summary: dict) -> str:
     # these says something went wrong - the run is missing a table, ORC wrote an output and
     # put nothing in it, a command died - rather than the ordinary state of affairs. None
     # stays quiet too - an unread manifest must not read as 'no empty files'.
-    for field in ("criticals", "empty_files", "unread", "ignored"):
+    for field in ("criticals", "empty_files", "unread", "incomplete", "ignored"):
         if summary.get(field):
             line += f' {field}={summary[field]}'
 
@@ -534,6 +541,7 @@ def host_json(hr: dict) -> dict:
         "error_messages": hr.get("error", {}).get("messages", []),
         "critical_messages": hr.get("critical", {}).get("messages", []),
         "skipped": log_view.get("skipped", {}),
+        "table_notes": log_view.get("notes", {}),
     }
 
 
@@ -790,6 +798,12 @@ def log_lines(hr: dict, explicit: bool) -> list:
     if skipped or explicit or log_view.get("skipped_ignored", 0):
         lines += section(counted("unread tables", len(skipped),
                                  log_view.get("skipped_ignored", 0)), skipped, "<<")
+
+    # Tables that were read and are not whole: a writer that wrote nothing, rows set aside.
+    notes = skipped_rows(log_view.get("notes") or {})
+    if notes or explicit or log_view.get("notes_ignored", 0):
+        lines += section(counted("incomplete tables", len(notes),
+                                 log_view.get("notes_ignored", 0)), notes, "<<")
 
     return lines
 
@@ -1272,6 +1286,8 @@ def fleet_problems(records: list, reported: set) -> list[tuple[str, str, str]]:
             dataset = _fleet.dataset_of(row, record.where)
             if row.get("status") == "failed":
                 problems.append((host, "failed", f"ingest failed: {row.get('error', '')}"))
+            elif row.get("status") == _fleet.ABSENT:
+                problems.append((host, _fleet.ABSENT, "absent: expected, no collection found"))
             elif not os.path.isdir(dataset):
                 problems.append((host, "missing", f"dataset missing: {dataset} "
                                                   f"(re-run orca fleet)"))
@@ -1313,10 +1329,12 @@ def render_fleet_block(records: list, reported: set, ignore: list | None = None)
     passed = ignored_gaps(records, ignore)
     lines = []
     for record in records:
-        total = len(record.hosts)
+        absent = sum(1 for row in record.hosts if row.get("status") == _fleet.ABSENT)
+        total = len(record.hosts) - absent
         failed = sum(1 for row in record.hosts if row.get("status") == "failed")
-        lines.append(f"fleet: {total} collection(s), {total - failed} ingested, {failed} failed  "
-                     f"({record.where})")
+        expected = f", {absent} expected host(s) absent" if absent else ""
+        lines.append(f"fleet: {total} collection(s), {total - failed} ingested, {failed} failed"
+                     f"{expected}  ({record.where})")
     for host, _kind, message in problems:
         lines.append(f"  {host}: {message}")
     if gaps or passed:

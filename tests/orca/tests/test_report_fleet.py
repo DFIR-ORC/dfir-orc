@@ -102,6 +102,21 @@ class TestFleetDirectory(FleetCase):
         self.assertIn("c.lab: ingest failed: archive is truncated", text)
         self.assertIn("b.lab: missing autoruns (1)", text)
 
+    def test_an_absent_host_is_a_host_and_not_a_collection(self):
+        """--expect: a host that delivered nothing has no dataset to re-make; 'dataset missing,
+        re-run orca fleet' would send the reader the wrong way."""
+        write_dataset(os.path.join(self.dir, "ORC_A"), "a.lab", "{A}", tables=1)
+        write_fleet(self.dir, [["a.lab", "{A}", "ORC_A", "ingested", ""],
+                               ["WXPSP2", "", "", fleet.ABSENT, "expected, no collection found"]])
+
+        text = self.invoke([self.dir])
+        self.assertIn("fleet: 1 collection(s), 1 ingested, 0 failed, 1 expected host(s) absent",
+                      text)
+        self.assertIn("WXPSP2: absent: expected, no collection found", text)
+        self.assertNotIn("re-run orca fleet", text)
+        lines = self.invoke([self.dir], one_line=True).strip().splitlines()
+        self.assertEqual(lines[-1], "WXPSP2: ok=False ingest=absent")
+
     def test_an_ignored_gap_is_passed_over_and_counted(self):
         self.fleet(failed=False)
         write_fleet(self.dir, [["a.lab", "{A}", os.path.join(self.dir, "ORC_A"), "ingested", ""],

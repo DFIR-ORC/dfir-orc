@@ -207,6 +207,40 @@ def skipped(dataset: str) -> dict[str, str]:
     return found
 
 
+REJECTED_DIR = "rejected"
+
+
+def notes_path(dataset: str) -> str:
+    """Where an ingest records what is wrong with tables it still produced. Absent means none."""
+    return os.path.join(orca_dir(dataset), "notes.txt")
+
+
+def rejected_dir(dataset: str) -> str:
+    """Where the rows a table could not hold are kept, one CSV per table (ingest)."""
+    return os.path.join(orca_dir(dataset), REJECTED_DIR)
+
+
+def notes(dataset: str) -> dict[str, str]:
+    """name -> note, for the tables produced with something to say: no header, rows rejected."""
+    try:
+        with open(notes_path(dataset), encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return {}
+
+    found = {}
+    for line in lines:
+        name, _, note = line.partition("\t")
+        if name:
+            found[name] = note
+    return found
+
+
+def note_status(note: str) -> str:
+    """The word a note starts with ('no header', 'rows rejected'): its coverage status."""
+    return note.partition(":")[0]
+
+
 def manifest_path(dataset: str) -> str:
     return os.path.join(orca_dir(dataset), "manifest.parquet")
 

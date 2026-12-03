@@ -54,8 +54,8 @@ class TestOutcomeErrorsViews(unittest.TestCase):
 
     def test_build_log_view_missing_dir(self):
         self.assertEqual(report.build_log_view("nope"),
-                         {"available": False, "skipped": {}, "logs_ignored": 0,
-                          "skipped_ignored": 0})
+                         {"available": False, "skipped": {}, "notes": {}, "logs_ignored": 0,
+                          "skipped_ignored": 0, "notes_ignored": 0})
 
     def test_build_log_view_carries_the_tables_the_ingest_could_not_read(self):
         # A hole in the run rather than a message inside it, but the same question answered:

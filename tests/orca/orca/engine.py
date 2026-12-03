@@ -167,15 +167,18 @@ def _reader(path: str) -> str:
     return "read_parquet" if path.lower().endswith(".parquet") else "read_csv_auto"
 
 
-def _csv_source(csv_path: str, null_padding: bool = False) -> str:
+def _csv_source(csv_path: str, null_padding: bool = False, store_rejects: bool = False) -> str:
     """read_csv_auto over a collected CSV, every column as text (see csv_to_parquet).
 
     'null_padding' accepts rows shorter than the header: autorunsc omits the last field of some
     rows, and the strict sniffer then rejects ',' and reads every line as one column. Opt-in, so
     ORC's own tables keep failing loudly on a short row instead of being padded silently.
+    'store_rejects' sets a malformed row aside in duckdb's 'reject_errors' instead of failing
+    the file (csv_to_parquet_with_rejects).
     """
     padding = ", null_padding=true" if null_padding else ""
-    return f"read_csv_auto('{_fwd(csv_path)}', all_varchar=true{padding})"
+    rejects = ", store_rejects=true" if store_rejects else ""
+    return f"read_csv_auto('{_fwd(csv_path)}', all_varchar=true{padding}{rejects})"
 
 
 class Engine:
@@ -187,6 +190,10 @@ class Engine:
 
     def csv_to_parquet(self, csv_path: str, parquet_path: str, drop_columns=None,
                        extra_columns=None, null_padding: bool = False) -> None:
+        raise NotImplementedError
+
+    def csv_to_parquet_with_rejects(self, csv_path: str, parquet_path: str, rejects_path: str,
+                                    extra_columns=None) -> None:
         raise NotImplementedError
 
     def parquet_to_csv(self, parquet_path: str, csv_path: str, drop_columns=None) -> None:
@@ -324,6 +331,23 @@ class DuckDbEngine(Engine):
         # TIMESTAMP and VARCHAR depending on the sample, producing spurious schema diffs).
         self._run(f"COPY (SELECT {sel}{extra} FROM {_csv_source(csv_path, null_padding)}) "
                   f"TO '{_fwd(parquet_path)}' (FORMAT parquet);")
+
+    def csv_to_parquet_with_rejects(self, csv_path: str, parquet_path: str, rejects_path: str,
+                                    extra_columns=None) -> None:
+        """csv_to_parquet, the rows that do not fit the header set aside into 'rejects_path'.
+
+        A CSV of every rejected line: its number in the file, duckdb's reason, and the line as
+        collected. One statement, since duckdb keeps 'reject_errors' for the session only. A
+        line with three fields too many is three rejects in duckdb (one per field): grouped back
+        to one line here, with the first reason.
+        """
+        extra = self._extra_terms(csv_path, extra_columns)
+        self._run(f"COPY (SELECT *{extra} FROM {_csv_source(csv_path, store_rejects=True)}) "
+                  f"TO '{_fwd(parquet_path)}' (FORMAT parquet); "
+                  "COPY (SELECT line, min(error_message) AS error, "
+                  "trim(any_value(csv_line), chr(10) || chr(13)) AS csv_line "
+                  "FROM reject_errors GROUP BY line ORDER BY line) "
+                  f"TO '{_fwd(rejects_path)}' (HEADER, DELIMITER ',');")
 
     def _extra_terms(self, csv_path: str, extra_columns, null_padding: bool = False) -> str:
         """Constant columns appended to a select, as ', <value> AS <name>' terms.

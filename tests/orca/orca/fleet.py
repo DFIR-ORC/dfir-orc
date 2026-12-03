@@ -46,15 +46,22 @@ def run_fleet(directory: str, out: str | None = None, *, password=None, private_
               cms_backend=None, engine_name="duckdb", jobs=None, refresh: bool = False,
               strict: bool = False, at_input: bool = False,
               schema: str = orcschema.AUTO_OPTION, csv: bool = False,
-              csv_trunc: bool = False, exclude_cols=None, hosts: int = DEFAULT_HOSTS) -> int:
+              csv_trunc: bool = False, exclude_cols=None, hosts: int = DEFAULT_HOSTS,
+              expect: str | None = None) -> int:
     """Ingest every collection in 'directory'. Returns a process exit code.
+
+    'expect' is a file naming the hosts the fleet should hold (read_expected): one that
+    delivered nothing is recorded 'absent' in hosts.csv and the exit code says so. Without it
+    a host that never answered is invisible - nothing of it is in the directory.
 
     A host that cannot be ingested costs that host and nothing else: on a hundred machines the
     one truncated archive must not take the other ninety-nine with it, which is what '--strict'
     would do and what the default - skipping a single table - does not cover.
     """
-    # Before any host, not after: a mistyped --schema should not cost the length of an ingest.
+    # Before any host, not after: a mistyped --schema or --expect should not cost the length
+    # of an ingest.
     typing = orcschema.resolve(schema)
+    expected = read_expected(expect) if expect else []
 
     collections, result, keep_dir = ingest_collections(
         directory, out, password=password, private_key=private_key, cms_backend=cms_backend,
@@ -65,20 +72,79 @@ def run_fleet(directory: str, out: str | None = None, *, password=None, private_
         raise RuntimeError(f"no collection found in '{directory}': no Orc Outcome json "
                            "and no archive")
 
+    absent = absent_hosts(expected, collections)
     # Under keep_dir, the same place the decrypted archives went: the current directory, --out,
     # the collection directory, or the scratch fallback - so a directory orca could not write
     # to does not fail here, after every host was ingested.
-    write_coverage(os.path.join(keep_dir, FLEET_DIR), collections, result)
+    write_coverage(os.path.join(keep_dir, FLEET_DIR), collections, result, absent)
 
     print(f"{len(result.ingested)} of {len(collections)} collection(s) ingested")
     if result.failed:
         names = ", ".join(c.computer_name or "unnamed" for c, _ in result.failed)
         print(f"{len(result.failed)} failed: {names}")
+    if expect:
+        print(f"{len(expected) - len(absent)} of {len(expected)} expected host(s) delivered"
+              + (f"; absent: {', '.join(absent)}" if absent else ""))
+        unexpected = unexpected_collections(expected, collections)
+        if unexpected:
+            print(f"{len(unexpected)} collection(s) not in '{expect}': {', '.join(unexpected)}")
 
-    if not write_database(keep_dir, collections, result, engine_name, typing, refresh):
+    if not write_database(keep_dir, collections, result, engine_name, typing, refresh, absent):
         return 1
 
-    return 1 if result.failed else 0
+    return 1 if result.failed or absent else 0
+
+
+def read_expected(path: str) -> list[str]:
+    """The host names of an --expect file: one per line; blank lines and '#' comments skipped.
+
+    Only names, whatever else a site's machine list carries: a wrapper turns such a list into
+    this (tools/ci in the superproject does it for the test platform's machinelist.txt, which
+    also holds credentials that must not reach the fleet's records).
+    """
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            lines = f.read().splitlines()
+    except OSError as error:
+        raise RuntimeError(f"cannot read the expected hosts '{path}': {error}") from error
+
+    names = []
+    for line in lines:
+        name = line.strip()
+        if name and not name.startswith("#") and name not in names:
+            names.append(name)
+    if not names:
+        raise RuntimeError(f"'{path}' names no host: one host name per line")
+    return names
+
+
+def host_keys(name: str) -> set[str]:
+    """What a host name matches on: itself and its first label, without case.
+
+    A list says 'DOM-DC-W2008' where the Outcome says 'DOM-DC-W2008.dom2008.lab', or the
+    reverse: either side may be the fully qualified one.
+    """
+    name = (name or "").strip().lower()
+    return {name, name.split(".")[0]} if name else set()
+
+
+def absent_hosts(expected: list[str], collections: list) -> list[str]:
+    """The expected hosts no collection of the directory is from, a failed one included (it
+    did deliver)."""
+    seen = set()
+    for collection in collections:
+        seen |= host_keys(collection.computer_name)
+    return [name for name in expected if not host_keys(name) & seen]
+
+
+def unexpected_collections(expected: list[str], collections: list) -> list[str]:
+    """The collections from a host the list does not name: a typo in the list, or a machine
+    nobody planned for - said, never dropped."""
+    wanted = set()
+    for name in expected:
+        wanted |= host_keys(name)
+    return [c.computer_name or "unnamed collection" for c in collections
+            if not host_keys(c.computer_name) & wanted]
 
 
 def ingest_collections(directory: str, out: str | None = None, *, password=None,
@@ -97,6 +163,13 @@ def ingest_collections(directory: str, out: str | None = None, *, password=None,
     seven = sevenzip.find_7z()
     if not seven:
         raise RuntimeError("7z.exe not found")
+
+    # The scratch base first: every host's ingest moves it to 'out' (scratch.use), and moving it
+    # clears it - the Outcomes and Outlines sidecars.resolve unseals there just below included,
+    # which lost every host of an encrypted fleet given --out. Taken once here, before the
+    # threads, it is a no-op for each host, and no two hosts clear it at once.
+    scratch.use(out)
+    scratch.root()
 
     # Plain sidecars before grouping, never after: an encrypted fleet's Outcomes are sealed,
     # and grouping first finds no Outcome, one unnamed collection, and ingests every host into
@@ -159,11 +232,6 @@ def ingest_parallel(directory: str, out: str | None, collections: list, options:
     what is printed live is the progress: the hosts done, and every host's table counter.
     The table workers, and the memory budget split by them, are shared ('slots').
     """
-    # Before the threads: the first scratch.use() of a run clears the scratch root, and two
-    # hosts doing it at once would each clear the other's.
-    scratch.use(out)
-    scratch.root()
-
     hosts = progress.Progress("hosts", len(collections))
     router = progress.ThreadRoutedOutput(sys.stdout)
 
@@ -192,11 +260,16 @@ def ingest_parallel(directory: str, out: str | None, collections: list, options:
 
 
 HOST_COLUMNS = ["OrcComputerName", "OrcRunId", "dataset", "status", "error"]
+
+# hosts.csv status of an expected host that delivered nothing (--expect).
+ABSENT = "absent"
 COVERAGE_COLUMNS = ["OrcComputerName", "table", "status"]
 
 
-def host_rows(collections: list, result: FleetResult, root: str | None = None) -> list[list[str]]:
-    """One row per collection, failed ones included: the denominator of any fleet answer.
+def host_rows(collections: list, result: FleetResult, root: str | None = None,
+              absent=()) -> list[list[str]]:
+    """One row per collection, failed ones included, then one per expected host that delivered
+    nothing ('absent'): the denominator of any fleet answer.
 
     With 'root', the fleet's directory, each dataset is written relative to it (stored_dataset).
     """
@@ -212,6 +285,8 @@ def host_rows(collections: list, result: FleetResult, root: str | None = None) -
         else:
             rows.append([collection.computer_name, collection.run_id,
                          stored_dataset(datasets[id(collection)], root), "ingested", ""])
+    for name in absent:
+        rows.append([name, "", "", ABSENT, "expected, no collection found"])
     return rows
 
 
@@ -256,6 +331,11 @@ def coverage_rows(result: FleetResult) -> list[list[str]]:
 
     rows = []
     for collection, dataset in result.ingested:
+        # First: a table with no header or with rows set aside is present, so not 'missing',
+        # yet no more complete than a skipped one - and the fleet block lists the first gaps.
+        for name, note in sorted(layout.notes(dataset).items()):
+            rows.append([collection.computer_name, name, layout.note_status(note)])
+
         skipped = sorted(layout.skipped(dataset))
         for name in skipped:
             rows.append([collection.computer_name, name, "skipped"])
@@ -298,7 +378,7 @@ def _write_csv(path: str, columns: list[str], rows: list[list[str]]) -> None:
         writer.writerows(rows)
 
 
-def write_coverage(where: str, collections: list, result: FleetResult) -> None:
+def write_coverage(where: str, collections: list, result: FleetResult, absent=()) -> None:
     """Record which hosts answered, and which tables they could not produce, under 'where'.
 
     A stacking query over a glob reads the hosts that have the file and says nothing about the
@@ -308,12 +388,13 @@ def write_coverage(where: str, collections: list, result: FleetResult) -> None:
     """
     os.makedirs(where, exist_ok=True)
     _write_csv(os.path.join(where, HOSTS_FILE), HOST_COLUMNS,
-               host_rows(collections, result, fleet_root(where)))
+               host_rows(collections, result, fleet_root(where), absent))
     _write_csv(os.path.join(where, COVERAGE_FILE), COVERAGE_COLUMNS, coverage_rows(result))
 
 
 def write_database(where: str, collections: list, result: FleetResult,
-                   engine_name: str = "duckdb", typing=None, refresh: bool = False) -> bool:
+                   engine_name: str = "duckdb", typing=None, refresh: bool = False,
+                   absent=()) -> bool:
     """Write the fleet database beside the datasets (see fleetdb). False when it could not be.
 
     The datasets do not depend on it, so a database that cannot be written is reported rather
@@ -324,7 +405,7 @@ def write_database(where: str, collections: list, result: FleetResult,
 
     database = fleetdb.database_path(where)
     families = fleetdb.fleet_families([dataset for _, dataset in result.ingested])
-    tables = {"orca_hosts": (HOST_COLUMNS, host_rows(collections, result, where)),
+    tables = {"orca_hosts": (HOST_COLUMNS, host_rows(collections, result, where, absent)),
               "orca_coverage": (COVERAGE_COLUMNS, coverage_rows(result))}
     try:
         built = fleetdb.build_database(get_engine(engine_name), database, families, tables,

@@ -90,6 +90,8 @@ E:\dumps\ORC_WS_HOST01_Offline\
     products.txt              what this ingest wrote, so a rebuild removes only that
     cache-source.json         which archive and options produced this run
     skipped.txt               tables orca could not read (absent when there are none)
+    notes.txt                 tables read but not whole: no header, rows rejected (absent: none)
+    rejected\                 the rows a table could not hold, one CSV per table
 ```
 
 **One unreadable collected file costs only itself.** It happens - on one w11 collection
@@ -128,6 +130,28 @@ and "orca could not read it" are not the same finding - and never compares it:
 mentions it is a summary you should not take at face value. A run ingested with the flag also
 gets a cache key of its own: it is not the dataset a strict ingest would have produced, since that
 one would have failed.
+
+**A table read but not whole is said too**, in `.orca\notes.txt`:
+
+- **no header**: the collected CSV holds nothing, not even its header (a byte order mark at
+  most). ORC writes the header of a table that found no row, so this is a tool whose writer never
+  ran - every table of the XP hosts of one 10.4.1 fleet. The table is produced with no row and
+  only the `Orc*` identity columns; read as it is, duckdb would name its one empty column
+  `column0`, which then passes for a column a newer ORC added.
+- **rows rejected**: a row with more or fewer fields than the header. duckdb fails the whole
+  file on one, which cost a shadow copy's I30Info 170614 rows for one malformed $I30 entry. The
+  file is read again with such rows set aside: the table keeps the rest, and the rows are kept
+  as collected, with their line number and duckdb's reason, in `.orca\rejected\<table>.csv`.
+  Under `--strict` the table fails instead.
+
+```
+'I30Info_..._{23B47844-...}_': rows rejected: 1 kept in .orca\rejected\I30Info_..._{23B47844-...}_.csv,
+  the first at line 136433: Expected Number of Columns: 13 Found: 14
+```
+
+The report lists them as **incomplete tables**, `--one-line` adds `incomplete=N`, `--json`
+carries `table_notes`, and a fleet records them in its coverage as `no header` and
+`rows rejected`, before the other gaps of the host.
 
 A dataset is parquet only unless you ask for the CSVs: no orca command reads them back, and
 writing them cost the big tables (NTFSInfo, USNInfo) a second pass in a larger format.
@@ -292,6 +316,24 @@ copies in its dataset, and `fleet.duckdb` is left as it is when neither the host
 host list changed (`--refresh` rebuilds everything). Measured on two encrypted hosts: 16.8 s,
 then 0.1 s. On a read-only collection `--out-at-input` cannot keep anything beside it: orca says
 so and works in scratch, which is gone when it ends, so every run starts over - give `--out`.
+
+**The hosts that never answered.** A host that delivered nothing has nothing in the directory,
+so nothing can say it is missing - unless you say who should be there. `--expect` takes a
+file of host names, one per line (blank lines and `#` comments skipped); a name matches a
+collection's computer name with or without its domain, either way round, and without case:
+
+```
+orca fleet E:\collect --private-key contoso.com.key --expect hosts.txt
+61 of 61 collection(s) ingested
+61 of 63 expected host(s) delivered; absent: W2003R2X64SP2, WXPSP2
+```
+
+An absent host is a row of `hosts.csv` (and `orca_hosts`), status `absent`, reported with the
+failed ones (`fleet: 61 collection(s), 61 ingested, 0 failed, 2 expected host(s) absent`,
+`W2003R2X64SP2: ok=False ingest=absent`), and fails the run. A collection the list does not
+name is said, and ingested all the same. Only names: a site's machine list that carries more -
+the test platform's `machinelist.txt` holds credentials - is turned into one by a wrapper
+(`tools\ci\orca_batch_report.py` in the superproject).
 
 The datasets go under `hosts\` so the top level stays readable at sixty hosts. `orca ingest` of
 one collection, and `report` on one, still put its dataset at the top of the output; every

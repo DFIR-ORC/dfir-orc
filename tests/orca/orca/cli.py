@@ -217,6 +217,9 @@ def _build_parser() -> argparse.ArgumentParser:
     fl.add_argument("--private-key", default=None, help="PEM key to decrypt a .p7b")
     fl.add_argument("--cms-backend", default=None, choices=list(cms.BACKENDS),
                     help="pin the .p7b decryption backend")
+    fl.add_argument("--expect", default=None, metavar="FILE",
+                    help="the hosts the fleet should hold, one name per line ('#' comments): "
+                         "one that delivered nothing is recorded 'absent' and fails the run")
     fl.add_argument("--hosts", type=int, default=fleet.DEFAULT_HOSTS,
                     help=f"hosts ingested side by side (default: CPUs - 1, here "
                          f"{fleet.DEFAULT_HOSTS}); 1 for one at a time")
@@ -520,7 +523,8 @@ def main(argv=None) -> int:
                                refresh=args.refresh, strict=args.strict,
                                at_input=args.out_at_input, schema=args.schema,
                                csv=args.csv, csv_trunc=args.csv_trunc,
-                               exclude_cols=args.exclude_cols, hosts=args.hosts)
+                               exclude_cols=args.exclude_cols, hosts=args.hosts,
+                               expect=args.expect)
     elif args.command == "extract":
         extract.run_extract(args.collection, args.out, password=args.password,
                             private_key=args.private_key, cms_backend=args.cms_backend,
