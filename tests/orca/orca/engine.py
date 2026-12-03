@@ -181,6 +181,35 @@ def _csv_source(csv_path: str, null_padding: bool = False, store_rejects: bool =
     return f"read_csv_auto('{_fwd(csv_path)}', all_varchar=true{padding}{rejects})"
 
 
+# The columns a wide read declares past the header (_wide_source), and the null marker that makes a
+# present-but-empty field '' rather than NULL there. Nothing collected holds the marker.
+WIDE_EXTRA = ("orca_extra_1", "orca_extra_2")
+_NO_NULL = "\u0001orca-no-null\u0001"
+
+# A row duckdb reads as well-formed although it has fields past the header: they are all empty.
+# One with a non-empty extra field already fails the normal read (csv_to_parquet_with_rejects).
+_SILENTLY_WIDE = f"\"{WIDE_EXTRA[0]}\" = '' AND coalesce(\"{WIDE_EXTRA[1]}\", '') = ''"
+
+
+def _sql_text(value: str) -> str:
+    return value.replace("'", "''")
+
+
+def _wide_source(csv_path: str, columns: list[str]) -> str:
+    """read_csv of a comma-separated CSV with WIDE_EXTRA declared after its own columns.
+
+    duckdb drops the empty fields past the header without a word, so a row with too many fields
+    whose extra ones are empty is read as a well-formed row - a shadow copy's I30Info row had its
+    DataSize replaced by a date and two empty fields, and was ingested with the date as its size
+    (#171). Read wider, such a row has '' in an extra column (empty is not NULL with _NO_NULL)
+    where a well-formed one has NULL. A row wider still is a reject, as in the normal read.
+    """
+    declared = ", ".join(f"'{_sql_text(name)}': 'VARCHAR'" for name in list(columns) + list(WIDE_EXTRA))
+    return (f"read_csv('{_fwd(csv_path)}', auto_detect=false, header=true, delim=',', quote='\"', "
+            f"escape='\"', null_padding=true, nullstr='{_NO_NULL}', ignore_errors=true, "
+            f"columns={{{declared}}})")
+
+
 class Engine:
     def columns(self, path: str, null_padding: bool = False) -> list[str]:
         raise NotImplementedError
@@ -194,6 +223,13 @@ class Engine:
 
     def csv_to_parquet_with_rejects(self, csv_path: str, parquet_path: str, rejects_path: str,
                                     extra_columns=None) -> None:
+        raise NotImplementedError
+
+    def count_wide_rows(self, csv_path: str, columns: list[str]) -> int:
+        raise NotImplementedError
+
+    def csv_to_parquet_without_wide_rows(self, csv_path: str, parquet_path: str, wide_path: str,
+                                         columns: list[str], extra_columns=None) -> None:
         raise NotImplementedError
 
     def parquet_to_csv(self, parquet_path: str, csv_path: str, drop_columns=None) -> None:
@@ -348,6 +384,33 @@ class DuckDbEngine(Engine):
                   "trim(any_value(csv_line), chr(10) || chr(13)) AS csv_line "
                   "FROM reject_errors GROUP BY line ORDER BY line) "
                   f"TO '{_fwd(rejects_path)}' (HEADER, DELIMITER ',');")
+
+    def count_wide_rows(self, csv_path: str, columns: list[str]) -> int:
+        """The rows of 'csv_path' with fields past its header, all empty (_SILENTLY_WIDE)."""
+        vals = self._scalar_csv(f"SELECT count(*) AS n FROM {_wide_source(csv_path, columns)} "
+                                f"WHERE {_SILENTLY_WIDE}", "n")
+        return int(vals[0]) if vals else 0
+
+    def csv_to_parquet_without_wide_rows(self, csv_path: str, parquet_path: str, wide_path: str,
+                                         columns: list[str], extra_columns=None) -> None:
+        """The table again, without its wide rows, which go to 'wide_path' (row, fields as read).
+
+        Every row read as the normal read does: '' back to NULL, as an empty field is there. A
+        row is numbered among the data rows, not by file line: a quoted field may span lines.
+        """
+        quoted = [f'"{name.replace(chr(34), chr(34) * 2)}"' for name in columns]
+        kept = ", ".join(f"nullif({q}, '') AS {q}" for q in quoted)
+        extra = "".join(f", '{_sql_text(str(value))}' AS \"{name}\""
+                        for name, value in (extra_columns or {}).items()
+                        if name.lower() not in {c.lower() for c in columns})
+        everything = ", ".join(quoted + [f'"{name}"' for name in WIDE_EXTRA])
+        source = (f"(SELECT row_number() OVER () AS orca_row, * "
+                  f"FROM {_wide_source(csv_path, columns)})")
+        self._run(f"COPY (SELECT {kept}{extra} FROM {source} WHERE \"{WIDE_EXTRA[0]}\" IS NULL "
+                  f"ORDER BY orca_row) TO '{_fwd(parquet_path)}' (FORMAT parquet); "
+                  f"COPY (SELECT orca_row AS row, concat_ws(',', {everything}) AS fields "
+                  f"FROM {source} WHERE {_SILENTLY_WIDE} ORDER BY orca_row) "
+                  f"TO '{_fwd(wide_path)}' (HEADER, DELIMITER ',');")
 
     def _extra_terms(self, csv_path: str, extra_columns, null_padding: bool = False) -> str:
         """Constant columns appended to a select, as ', <value> AS <name>' terms.

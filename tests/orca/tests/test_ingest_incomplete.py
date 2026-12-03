@@ -90,6 +90,63 @@ class TestIncompleteTables(unittest.TestCase):
             self.assertEqual([(r["line"], r["csv_line"]) for r in kept],
                              [(str(SAMPLE + 2), "bad,row,with,two,more")])
 
+    def test_a_row_whose_extra_fields_are_empty_is_set_aside_too(self):
+        """#171: duckdb read 'help_l.cur,...,{GUID},2020-01-16 19:01:57.374,,' as a well-formed
+        row - it drops empty fields past the header - and the date went in as DataSize."""
+        with tempfile.TemporaryDirectory() as d:
+            rows = b"".join(b"a%d,b%d,c%d\r\n" % (i, i, i) for i in range(SAMPLE))
+            src = write(os.path.join(d, "I30Info.csv"),
+                        b"A,B,C\r\n" + rows + b"x,y,z,,\r\n" + rows)
+            parquet = os.path.join(d, "I30Info.parquet")
+            rejects = os.path.join(layout.rejected_dir(d), "I30Info.csv")
+
+            note = ingest.csv_to_parquet_any_encoding(self.engine, src, parquet, IDENTITY, None,
+                                                      rejects)
+
+            self.assertEqual(self.engine.count(parquet), 2 * SAMPLE)
+            self.assertEqual(self.engine.columns(parquet), ["A", "B", "C"] + list(IDENTITY))
+            self.assertTrue(note.startswith(ingest.REJECTED_STATUS + ": 1 kept in"), note)
+            with open(rejects, newline="", encoding="utf-8") as f:
+                kept = list(csv.DictReader(f))
+            self.assertEqual([(r["line"], r["csv_line"]) for r in kept], [("", "x,y,z,,")])
+            self.assertIn(f"data row {SAMPLE + 1}", kept[0]["error"])
+
+    def test_a_header_longer_than_a_message_line_is_checked_too(self):
+        """The header was read with first_line's 120-character limit: I30Info's 13 columns came
+        out as 10, and the check was skipped on the very table it was written for."""
+        with tempfile.TemporaryDirectory() as d:
+            header = ",".join(f"ColumnNumber{i:02d}WithALongName" for i in range(13))
+            row = ",".join(str(i) for i in range(13))
+            src = write(os.path.join(d, "I30Info.csv"),
+                        (header + "\r\n" + (row + "\r\n") * SAMPLE + row + ",,\r\n").encode())
+            parquet = os.path.join(d, "I30Info.parquet")
+
+            note = ingest.csv_to_parquet_any_encoding(
+                self.engine, src, parquet, IDENTITY, None,
+                os.path.join(layout.rejected_dir(d), "I30Info.csv"))
+
+            self.assertTrue(note.startswith(ingest.REJECTED_STATUS + ": 1 kept in"), note)
+            self.assertEqual(self.engine.count(parquet), SAMPLE)
+
+    def test_a_row_whose_extra_fields_are_empty_fails_a_strict_table(self):
+        with tempfile.TemporaryDirectory() as d:
+            rows = b"".join(b"a%d,b%d\r\n" % (i, i) for i in range(SAMPLE))
+            src = write(os.path.join(d, "t.csv"), b"A,B\r\n" + rows + b"x,y,\r\n")
+            with self.assertRaises(RuntimeError) as caught:
+                ingest.csv_to_parquet_any_encoding(self.engine, src,
+                                                   os.path.join(d, "t.parquet"), IDENTITY, None)
+            self.assertIn("extra ones empty", str(caught.exception))
+
+    def test_a_well_formed_table_is_left_as_read(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = write(os.path.join(d, "t.csv"), b'A,B\r\n"1,x",\r\n2,y\r\n')
+            parquet = os.path.join(d, "t.parquet")
+            note = ingest.csv_to_parquet_any_encoding(self.engine, src, parquet, IDENTITY, None,
+                                                      os.path.join(d, "rej.csv"))
+            self.assertEqual(note, "")
+            self.assertEqual(self.engine.count(parquet), 2)
+            self.assertFalse(os.path.exists(os.path.join(d, "rej.csv")))
+
     def test_without_a_rejects_path_a_ragged_file_still_fails(self):
         with tempfile.TemporaryDirectory() as d:
             rows = b"".join(b"a%d,b%d\r\n" % (i, i) for i in range(SAMPLE))

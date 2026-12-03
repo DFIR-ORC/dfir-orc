@@ -587,7 +587,62 @@ def csv_to_parquet_any_encoding(engine, src: str, parquet: str, extra_columns,
                                       rejects)
     if collapsed_to_one_column(engine, read, parquet, extra_columns):
         engine.csv_to_parquet(read, parquet, None, extra_columns, null_padding=True)
-    return note
+    return set_aside_wide_rows(engine, read, parquet, extra_columns, rejects, note)
+
+
+def set_aside_wide_rows(engine, csv_path: str, parquet: str, extra_columns, rejects: str | None,
+                        note: str) -> str:
+    """Take out of the table the rows duckdb read although they have fields past the header, all
+    empty: it drops such fields without a word (engine._wide_source). Returns the table's note.
+
+    The rows go where the rejected ones go, 'rejects', and the note counts both. Without
+    'rejects' ('--strict') such a row fails the table, as any malformed row does. Only a plain
+    comma-separated header is checked: the wide read declares the header's columns, so a file
+    duckdb sniffed with another delimiter, or a header field holding a comma, is left as read.
+    """
+    columns = engine.columns(csv_path)
+    # The whole header: first_line's default limit cut a 13-column I30Info header at 10
+    if len(encoding.first_line(csv_path, limit=-1).split(",")) != len(columns):
+        return note
+
+    try:
+        wide = engine.count_wide_rows(csv_path, columns)
+    except RuntimeError as error:
+        print(f"warning: '{os.path.basename(csv_path)}' not checked for rows wider than its "
+              f"header: {skip_reason(error)}")
+        return note
+
+    if not wide:
+        return note
+    if not rejects:
+        raise RuntimeError(f"{wide} row(s) with more fields than the header, the extra ones empty")
+
+    os.makedirs(os.path.dirname(rejects), exist_ok=True)
+    wide_path = rejects + ".wide"
+    engine.csv_to_parquet_without_wide_rows(csv_path, parquet, wide_path, columns, extra_columns)
+    append_wide_rows(wide_path, rejects)
+    return rejected_note(rejects)
+
+
+REJECT_COLUMNS = ["line", "error", "csv_line"]
+
+
+def append_wide_rows(wide_path: str, rejects: str) -> None:
+    """Move the rows of 'wide_path' (row, fields) into 'rejects', in its columns: no file line
+    (a quoted field may span lines), the data row in the reason."""
+    import csv as _csv
+    with open(wide_path, newline="", encoding="utf-8", errors="replace") as f:
+        wide = list(_csv.DictReader(f))
+    os.remove(wide_path)
+
+    exists = os.path.exists(rejects)
+    with open(rejects, "a", newline="", encoding="utf-8") as f:
+        writer = _csv.writer(f)
+        if not exists:
+            writer.writerow(REJECT_COLUMNS)
+        for row in wide:
+            writer.writerow(["", f"fields past the header, empty (data row {row.get('row', '?')})",
+                             row.get("fields", "")])
 
 
 def rejected_note(rejects: str) -> str:
@@ -597,8 +652,9 @@ def rejected_note(rejects: str) -> str:
         rows = list(_csv.DictReader(f))
     first = rows[0] if rows else {}
     where = os.path.join(layout.ORCA_DIR, layout.REJECTED_DIR, os.path.basename(rejects))
-    return (f"{REJECTED_STATUS}: {len(rows)} kept in {where}, the first at line "
-            f"{first.get('line', '?')}: {first.get('error', '?')}")
+    at = f"at line {first['line']}" if first.get("line") else "of them"
+    return (f"{REJECTED_STATUS}: {len(rows)} kept in {where}, the first {at}: "
+            f"{first.get('error', '?')}")
 
 
 def convert_any_encoding(engine, src: str, parquet: str, extra_columns, codepage: str | None,

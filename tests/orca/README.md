@@ -143,6 +143,11 @@ one would have failed.
   file is read again with such rows set aside: the table keeps the rest, and the rows are kept
   as collected, with their line number and duckdb's reason, in `.orca\rejected\<table>.csv`.
   Under `--strict` the table fails instead.
+  A row whose extra fields are all empty is not refused by duckdb: it drops them and reads the
+  row as well-formed, so a value written in place of the last one stays in the table (a date as
+  an I30Info `DataSize`). Every comma-separated table is read once more, wider than its header,
+  to find such rows; they are taken out and kept with the others, numbered by data row since a
+  quoted field may span lines.
 
 ```
 'I30Info_..._{23B47844-...}_': rows rejected: 1 kept in .orca\rejected\I30Info_..._{23B47844-...}_.csv,
