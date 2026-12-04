@@ -52,6 +52,15 @@ public:
 
 using Chunks = std::array<Chunk, 32>;
 
+// Typed uint64_t, not size_t like kDataSize: on x86 '~(kDataSize - 1)' is a 32-bit mask that clears the high bits of
+// the offset, so every read above 4 GiB would land at offset mod 4 GiB.
+const uint64_t kAlignmentBlockSize = DiffAreaTableEntry::kDataSize;
+
+uint64_t AlignDownToBlock(uint64_t offset)
+{
+    return offset & ~(kAlignmentBlockSize - 1);
+}
+
 class ReadParameters final
 {
 public:
@@ -70,7 +79,7 @@ public:
         const size_t kMinSectorSize = 512;
         const auto kBitmapItemSize = kMinSectorSize;
 
-        m_firstBlockOffset = readOffset & (~(kBlockSize - 1));
+        m_firstBlockOffset = AlignDownToBlock(readOffset);
 
         // Length with read offset being aligned on block boundary
         const size_t alignedReadLength = readLength + (readOffset - m_firstBlockOffset);
