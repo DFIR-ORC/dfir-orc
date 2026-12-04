@@ -203,7 +203,8 @@ static constexpr FlagsDefinition CodeIntegrityOptions[] = {
     {CODEINTEGRITY_OPTION_HVCI_KMCI_ENABLED, L"CODEINTEGRITY_OPTION_HVCI_KMCI_ENABLED", L"Hypervisor enforced Code Integrity is enabled"},
     {CODEINTEGRITY_OPTION_HVCI_KMCI_AUDITMODE_ENABLED, L"CODEINTEGRITY_OPTION_HVCI_KMCI_AUDITMODE_ENABLED", L"Audit mode of hypervisor enforced Code Integrity is enabled"},
     {CODEINTEGRITY_OPTION_HVCI_KMCI_STRICTMODE_ENABLED, L"CODEINTEGRITY_OPTION_HVCI_KMCI_STRICTMODE_ENABLED", L"Strict mode of hypervisor enforced Code Integrity is enabled"},
-    {CODEINTEGRITY_OPTION_HVCI_KMCI_AUDITMODE_ENABLED, L"CODEINTEGRITY_OPTION_HVCI_KMCI_AUDITMODE_ENABLED", L"Audit mode of hypervisor enforced Code Integrity is enabled"}
+    {CODEINTEGRITY_OPTION_HVCI_IUM_ENABLED, L"CODEINTEGRITY_OPTION_HVCI_IUM_ENABLED", L"Hypervisor enforced Code Integrity of Isolated User Mode is enabled"},
+    {0xFFFFFFFF, NULL, NULL}
 };
 
 }  // namespace Orc
