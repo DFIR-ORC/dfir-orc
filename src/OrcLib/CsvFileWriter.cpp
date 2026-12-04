@@ -46,23 +46,50 @@ struct WriterT : public Orc::TableOutput::CSV::Writer
     }
 };
 
-// UTF-16 to UTF-8, failing on invalid UTF-16 rather than writing a replacement character. Returns the bytes written,
-// 0 on failure with the error in GetLastError().
+// UTF-16 to UTF-8. Returns the bytes written, 0 on failure with the error in GetLastError().
+// The strict conversion fails on invalid UTF-16, e.g. a lone surrogate in a file name (NTFS does not validate names),
+// and the whole buffer was lost with its rows (#171): it is retried without the flag, which writes U+FFFD for the
+// invalid unit, and 'replaced' tells the caller.
 // WC_ERR_INVALID_CHARS exists from Vista on: before, CP_UTF8 takes no flag and the call fails with
 // ERROR_INVALID_FLAGS, which left every CSV of XP and 2003 hosts with its BOM alone (#170). There the conversion
-// is done without the flag, as before 10.3.0. On Vista and later the first call is the only one.
-int ConvertToUtf8(const wchar_t* source, int sourceCch, char* target, int targetCb)
+// is done without the flag, as before 10.3.0. On Vista and later valid UTF-16 takes the first call only.
+int ConvertToUtf8(const wchar_t* source, int sourceCch, char* target, int targetCb, bool& replaced)
 {
     constexpr DWORD kWcErrInvalidChars = 0x00000080;
 
+    replaced = false;
     const int written =
         WideCharToMultiByte(CP_UTF8, kWcErrInvalidChars, source, sourceCch, target, targetCb, nullptr, nullptr);
-    if (written != 0 || GetLastError() != ERROR_INVALID_FLAGS)
+    if (written != 0)
     {
         return written;
     }
 
+    const DWORD error = GetLastError();
+    if (error != ERROR_INVALID_FLAGS && error != ERROR_NO_UNICODE_TRANSLATION)
+    {
+        return 0;
+    }
+
+    replaced = error == ERROR_NO_UNICODE_TRANSLATION;
     return WideCharToMultiByte(CP_UTF8, 0, source, sourceCch, target, targetCb, nullptr, nullptr);
+}
+
+// Said at Warning once per table, at Debug after: a volume full of such names would flood the log
+void LogInvalidUtf16Replaced(const WCHAR* szFileName, bool& bWarned)
+{
+    const std::wstring output = szFileName[0] != L'\0' ? fmt::format(L"CSV '{}'", szFileName) : L"CSV stream";
+    if (bWarned)
+    {
+        Log::Debug(L"{}: invalid UTF-16 written as U+FFFD", output);
+        return;
+    }
+
+    bWarned = true;
+    Log::Warn(
+        L"{}: invalid UTF-16 (e.g. a file name with an unpaired surrogate) written as U+FFFD, the replacement "
+        L"character",
+        output);
 }
 
 // Returns the format string for a non-string column, e.g. L",{:02X}" or L",{}".
@@ -310,6 +337,13 @@ STDMETHODIMP Orc::TableOutput::CSV::Writer::WriteToStream(const std::shared_ptr<
     m_bCloseStream = bCloseStream;
     m_pByteStream = pStream;
 
+    // Names the table in the logs: a file has a path, the pipe to an archive has none
+    m_szFileName[0] = L'\0';
+    if (const std::shared_ptr<FileStream> pFileStream = std::dynamic_pointer_cast<FileStream>(pStream))
+    {
+        wcsncpy_s(m_szFileName, pFileStream->Path().c_str(), _TRUNCATE);
+    }
+
     if (auto hr = WriteBOM(); FAILED(hr))
         return hr;
 
@@ -354,17 +388,24 @@ STDMETHODIMP Orc::TableOutput::CSV::Writer::Flush()
 
             m_bufferUtf8.resize(kMaxUtf8Cb);
 
+            bool replaced = false;
             const int written = ConvertToUtf8(
                 m_buffer.data(),
                 static_cast<int>(m_buffer.size()),
                 m_bufferUtf8.data(),
-                static_cast<int>(m_bufferUtf8.size()));
+                static_cast<int>(m_bufferUtf8.size()),
+                replaced);
 
             if (written == 0)
             {
                 auto ec = LastWin32Error();
                 Log::Debug(L"Flush: WideCharToMultiByte failed [{}]", ec);
                 return ToHRESULT(ec);
+            }
+
+            if (replaced)
+            {
+                LogInvalidUtf16Replaced(m_szFileName, m_bInvalidUtf16Warned);
             }
 
             bytesToWrite = static_cast<ULONGLONG>(written);
@@ -431,14 +472,7 @@ HRESULT Orc::TableOutput::CSV::Writer::WriteStringColumn(std::wstring_view value
     AppendCsvEscaped(m_buffer, value);
     m_buffer.append(col->Suffix.data(), col->Suffix.data() + col->Suffix.size());
 
-    if (auto hr = CheckAndFlushBuffer(); FAILED(hr))
-    {
-        AbandonColumn();
-        return hr;
-    }
-
-    AddColumnAndCheckNumbers();
-    return S_OK;
+    return CountColumnAndFlush();
 }
 
 HRESULT Orc::TableOutput::CSV::Writer::AddColumnAndCheckNumbers()
@@ -488,11 +522,10 @@ STDMETHODIMP Orc::TableOutput::CSV::Writer::WriteNothing()
 {
     if (m_dwColumnCounter > 0)  // First column does not need the ",", second column will be prepended with it
     {
-        if (auto hr = FormatToBuffer(m_Options->Delimiter); FAILED(hr))
+        if (auto hr = AppendToBuffer(m_Options->Delimiter); FAILED(hr))
             return hr;
     }
-    AddColumnAndCheckNumbers();
-    return S_OK;
+    return CountColumnAndFlush();
 }
 
 HRESULT
@@ -550,8 +583,7 @@ HRESULT Orc::TableOutput::CSV::Writer::WriteFileTime(FILETIME fileTime)
         AbandonColumn();
         return hr;
     }
-    AddColumnAndCheckNumbers();
-    return S_OK;
+    return CountColumnAndFlush();
 }
 
 STDMETHODIMP Orc::TableOutput::CSV::Writer::WriteFileTime(LONGLONG fileTime)
@@ -587,8 +619,7 @@ STDMETHODIMP Orc::TableOutput::CSV::Writer::WriteTimeStamp(tm tmStamp)
         AbandonColumn();
         return hr;
     }
-    AddColumnAndCheckNumbers();
-    return S_OK;
+    return CountColumnAndFlush();
 }
 
 STDMETHODIMP Orc::TableOutput::CSV::Writer::WriteFileSize(LARGE_INTEGER fileSize)
