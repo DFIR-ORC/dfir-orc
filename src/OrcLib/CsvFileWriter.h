@@ -54,12 +54,10 @@ public:
     Writer(Writer&& other) noexcept
     {
         std::swap(m_pTermination, other.m_pTermination);
-        wcscpy_s(m_szFileName, other.m_szFileName);
+        std::swap(m_szFileName, other.m_szFileName);
         std::swap(m_buffer, other.m_buffer);
-        std::swap(m_bufferUtf8, other.m_bufferUtf8);
         std::swap(m_Options, other.m_Options);
         std::swap(m_bBOMWritten, other.m_bBOMWritten);
-        std::swap(m_bInvalidUtf16Warned, other.m_bInvalidUtf16Warned);
         std::swap(m_pByteStream, other.m_pByteStream);
         std::swap(m_bCloseStream, other.m_bCloseStream);
         std::swap(m_dwColumnCounter, other.m_dwColumnCounter);
@@ -231,10 +229,7 @@ protected:
 
     WCHAR m_szFileName[ORC_MAX_PATH] = {0};
 
-    std::vector<char> m_bufferUtf8;
-
     bool m_bBOMWritten = false;
-    bool m_bInvalidUtf16Warned = false;
     std::shared_ptr<ByteStream> m_pByteStream = nullptr;
     bool m_bCloseStream = true;
     CriticalSection m_cs;

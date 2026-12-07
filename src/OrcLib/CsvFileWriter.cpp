@@ -19,6 +19,8 @@
 
 #include "ByteStream.h"
 #include "FileStream.h"
+#include "Text/Iconv.h"
+#include "Utils/BufferSpan.h"
 
 #include "OrcException.h"
 
@@ -46,50 +48,17 @@ struct WriterT : public Orc::TableOutput::CSV::Writer
     }
 };
 
-// UTF-16 to UTF-8. Returns the bytes written, 0 on failure with the error in GetLastError().
-// The strict conversion fails on invalid UTF-16, e.g. a lone surrogate in a file name (NTFS does not validate names),
-// and the whole buffer was lost with its rows (#171): it is retried without the flag, which writes U+FFFD for the
-// invalid unit, and 'replaced' tells the caller.
-// WC_ERR_INVALID_CHARS exists from Vista on: before, CP_UTF8 takes no flag and the call fails with
-// ERROR_INVALID_FLAGS, which left every CSV of XP and 2003 hosts with its BOM alone (#170). There the conversion
-// is done without the flag, as before 10.3.0. On Vista and later valid UTF-16 takes the first call only.
-int ConvertToUtf8(const wchar_t* source, int sourceCch, char* target, int targetCb, bool& replaced)
+// Copies 'source' into 'target', truncated to fit and always terminated: the writer keeps its own copy of the name,
+// the caller's string does not outlive the call
+void CopyTruncated(std::wstring_view source, BasicBufferSpan<WCHAR> target)
 {
-    constexpr DWORD kWcErrInvalidChars = 0x00000080;
-
-    replaced = false;
-    const int written =
-        WideCharToMultiByte(CP_UTF8, kWcErrInvalidChars, source, sourceCch, target, targetCb, nullptr, nullptr);
-    if (written != 0)
+    if (target.empty())
     {
-        return written;
-    }
-
-    const DWORD error = GetLastError();
-    if (error != ERROR_INVALID_FLAGS && error != ERROR_NO_UNICODE_TRANSLATION)
-    {
-        return 0;
-    }
-
-    replaced = error == ERROR_NO_UNICODE_TRANSLATION;
-    return WideCharToMultiByte(CP_UTF8, 0, source, sourceCch, target, targetCb, nullptr, nullptr);
-}
-
-// Said at Warning once per table, at Debug after: a volume full of such names would flood the log
-void LogInvalidUtf16Replaced(const WCHAR* szFileName, bool& bWarned)
-{
-    const std::wstring output = szFileName[0] != L'\0' ? fmt::format(L"CSV '{}'", szFileName) : L"CSV stream";
-    if (bWarned)
-    {
-        Log::Debug(L"{}: invalid UTF-16 written as U+FFFD", output);
         return;
     }
 
-    bWarned = true;
-    Log::Warn(
-        L"{}: invalid UTF-16 (e.g. a file name with an unpaired surrogate) written as U+FFFD, the replacement "
-        L"character",
-        output);
+    const size_t copied = source.copy(target.data(), target.size() - 1);
+    target[copied] = L'\0';
 }
 
 // Returns the format string for a non-string column, e.g. L",{:02X}" or L",{}".
@@ -236,8 +205,8 @@ STDMETHODIMP Orc::TableOutput::CSV::Writer::SetSchema(const Schema& schema)
     {
         if (auto hr = WriteHeaders(m_Schema); FAILED(hr))
         {
-            if (wcslen(m_szFileName) > 0)
-                Log::Error(L"Could not write headers to file '{}'", m_szFileName);
+            if (const std::wstring_view fileName(m_szFileName); !fileName.empty())
+                Log::Error(L"Could not write headers to file '{}'", fileName);
             else
                 Log::Error(L"Could not write headers to stream");
             return hr;
@@ -262,7 +231,6 @@ STDMETHODIMP Orc::TableOutput::CSV::Writer::InitializeBuffer(DWORD dwBufferSize)
 
     DWORD dwBytesToAlloc = dwPagesToAlloc * PageSize();
     m_buffer.reserve(dwBytesToAlloc / sizeof(decltype(m_buffer)::value_type));
-    m_bufferUtf8.reserve(dwBytesToAlloc);
 
     return S_OK;
 }
@@ -324,7 +292,10 @@ HRESULT Orc::TableOutput::CSV::Writer::WriteToFile(const WCHAR* szFileName)
         return hr;
     }
 
-    return WriteToStream(pFileStream, true);
+    // Named after WriteToStream, which clears the name of the former stream
+    hr = WriteToStream(pFileStream, true);
+    CopyTruncated(szFileName, m_szFileName);
+    return hr;
 }
 
 STDMETHODIMP Orc::TableOutput::CSV::Writer::WriteToStream(const std::shared_ptr<ByteStream>& pStream, bool bCloseStream)
@@ -337,12 +308,8 @@ STDMETHODIMP Orc::TableOutput::CSV::Writer::WriteToStream(const std::shared_ptr<
     m_bCloseStream = bCloseStream;
     m_pByteStream = pStream;
 
-    // Names the table in the logs: a file has a path, the pipe to an archive has none
+    // A bare stream (e.g. the pipe to an archive) has no name: WriteToFile names its file afterwards
     m_szFileName[0] = L'\0';
-    if (const std::shared_ptr<FileStream> pFileStream = std::dynamic_pointer_cast<FileStream>(pStream))
-    {
-        wcsncpy_s(m_szFileName, pFileStream->Path().c_str(), _TRUNCATE);
-    }
 
     if (auto hr = WriteBOM(); FAILED(hr))
         return hr;
@@ -376,40 +343,26 @@ STDMETHODIMP Orc::TableOutput::CSV::Writer::Flush()
         return S_OK;
     }
 
+    std::string utf8;
     std::string_view writeBuffer;
     ULONGLONG bytesToWrite = 0;
 
     switch (m_Options->Encoding)
     {
         case OutputSpec::Encoding::UTF8: {
-            // Worst case: 3 UTF-8 bytes per UTF-16 code unit (BMP ceiling)
-            // Surrogate pairs (4 UTF-16 bytes) also produce 4 UTF-8 bytes, so 3x is the safe multiplier
-            const size_t kMaxUtf8Cb = m_buffer.size() * 3 + 1;
-
-            m_bufferUtf8.resize(kMaxUtf8Cb);
-
-            bool replaced = false;
-            const int written = ConvertToUtf8(
-                m_buffer.data(),
-                static_cast<int>(m_buffer.size()),
-                m_bufferUtf8.data(),
-                static_cast<int>(m_bufferUtf8.size()),
-                replaced);
-
-            if (written == 0)
+            // Not strict (no WC_ERR_INVALID_CHARS): XP and 2003 refuse that flag, which left every CSV empty (#170),
+            // and invalid UTF-16 (a file name with an unpaired surrogate) lost every row of the buffer (#171). The
+            // invalid unit is written as U+FFFD instead.
+            std::error_code ec;
+            utf8 = ToUtf8(std::wstring_view(m_buffer.data(), m_buffer.size()), ec);
+            if (ec)
             {
-                auto ec = LastWin32Error();
-                Log::Debug(L"Flush: WideCharToMultiByte failed [{}]", ec);
+                Log::Debug(L"Flush: UTF-16 to UTF-8 conversion failed [{}]", ec);
                 return ToHRESULT(ec);
             }
 
-            if (replaced)
-            {
-                LogInvalidUtf16Replaced(m_szFileName, m_bInvalidUtf16Warned);
-            }
-
-            bytesToWrite = static_cast<ULONGLONG>(written);
-            writeBuffer = std::string_view(m_bufferUtf8.data(), bytesToWrite);
+            bytesToWrite = static_cast<ULONGLONG>(utf8.size());
+            writeBuffer = utf8;
             break;
         }
 
@@ -453,7 +406,7 @@ STDMETHODIMP Orc::TableOutput::CSV::Writer::Close()
     // nothing above Debug in the logs (#170)
     if (HRESULT hr = Flush(); FAILED(hr))
     {
-        Log::Error(L"CSV '{}': the last rows were not written [{}]", m_szFileName, SystemError(hr));
+        Log::Error(L"CSV '{}': the last rows were not written [{}]", std::wstring_view(m_szFileName), SystemError(hr));
     }
 
     if (m_pByteStream != nullptr && m_bCloseStream)
