@@ -635,6 +635,21 @@ OutputSpec::Upload Orc::MakeSmbCopyFallback(const OutputSpec::Upload& upload)
     return copy;
 }
 
+SmbCopyFallbackReason Orc::DecideSmbCopyFallback(bool credentialStorageDisabled, bool hasForeignStoredCredential)
+{
+    if (credentialStorageDisabled)
+    {
+        return SmbCopyFallbackReason::CredentialStorageDisabled;
+    }
+
+    if (hasForeignStoredCredential)
+    {
+        return SmbCopyFallbackReason::ForeignStoredCredential;
+    }
+
+    return SmbCopyFallbackReason::None;
+}
+
 HRESULT Orc::ClearFormerBitsJobs(bool keepFormerJobs)
 {
     Guard::ComPtr<IBackgroundCopyManager> manager;

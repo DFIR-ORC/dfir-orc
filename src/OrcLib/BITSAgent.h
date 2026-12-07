@@ -167,6 +167,18 @@ bool UsesStoredSmbCredential(const OutputSpec::Upload& upload);
 // DFIR-ORC itself (method "filecopy") under the same account, so nothing of it outlives the run.
 OutputSpec::Upload MakeSmbCopyFallback(const OutputSpec::Upload& upload);
 
+// Why a BITS upload over SMB with an account becomes a synchronous copy (MakeSmbCopyFallback) instead of a BITS job
+enum class SmbCopyFallbackReason
+{
+    None,
+    CredentialStorageDisabled,  // the policy Lsa\DisableDomainCreds forbids storing the credential
+    ForeignStoredCredential,  // an entry DFIR-ORC did not create exists for the server, it is never overwritten
+};
+
+// For an upload that uses a stored credential (see UsesStoredSmbCredential): the policy wins over the foreign entry,
+// it is read once per run, before any entry.
+SmbCopyFallbackReason DecideSmbCopyFallback(bool credentialStorageDisabled, bool hasForeignStoredCredential);
+
 // Clears the upload jobs of former runs and their stored credentials as the first BITS agent of a run does (once per
 // process, unless 'keep_former_jobs'), for a run whose uploads create no BITS agent.
 HRESULT ClearFormerBitsJobs(bool keepFormerJobs);

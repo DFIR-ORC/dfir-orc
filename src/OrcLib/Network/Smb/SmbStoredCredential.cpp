@@ -204,6 +204,25 @@ Result<void> Orc::StoreSmbCredential(const std::wstring& target, const std::wstr
     return Success<void>();
 }
 
+Result<bool> Orc::HasForeignSmbCredential(const std::wstring& target)
+{
+    if (target.empty())
+    {
+        const auto ec = std::make_error_code(std::errc::invalid_argument);
+        Log::Debug(L"No target to look up a stored credential for [{}]", ec);
+        return ec;
+    }
+
+    const auto existing = ReadExistingEntry(target);
+    if (existing.has_error())
+    {
+        Log::Debug(L"Failed to read the stored credential for '{}' [{}]", target, existing.error());
+        return existing.error();
+    }
+
+    return existing.value().has_value() && !*existing.value();
+}
+
 Result<void> Orc::DeleteOrcSmbCredential(const std::wstring& target)
 {
     const auto existing = ReadExistingEntry(target);

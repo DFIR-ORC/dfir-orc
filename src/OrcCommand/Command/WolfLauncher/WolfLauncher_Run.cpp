@@ -940,11 +940,71 @@ void WaitBeforeRetry(std::chrono::seconds delay, const std::wstring& label, uint
     Sleep(seconds * 1000);
 }
 
+// Whether an entry DFIR-ORC did not create exists for the server of the upload, as BITSAgent names its target. A read
+// error counts as none: the BITS path is kept and its StoreSmbCredential then fails closed as before.
+bool HasForeignStoredCredentialFor(const OutputSpec::Upload& entry)
+{
+    const std::wstring target = SmbCredentialTargetName(entry.ServerName);
+    const auto foreign = HasForeignSmbCredential(target);
+    if (foreign.has_error())
+    {
+        Log::Debug(L"Cannot tell whether a foreign stored credential exists for '{}' [{}]", target, foreign.error());
+        return false;
+    }
+
+    return foreign.value();
+}
+
+void ReportSmbCopyFallback(
+    SmbCopyFallbackReason reason,
+    const OutputSpec::Upload& entry,
+    const std::wstring& destinationName,
+    const std::wstring& label,
+    const Wolf::Journal& journal)
+{
+    if (reason == SmbCopyFallbackReason::CredentialStorageDisabled)
+    {
+        Log::Warn(
+            L"UPLOAD: {}: this host does not allow storing network credentials (policy \"Network access: Do not "
+            L"allow storage of passwords and credentials for network authentication\"), so a BITS job could not "
+            L"resume as '{}'; uploading with a synchronous copy by DFIR-ORC instead",
+            label,
+            entry.UserName);
+        journal.Print(
+            destinationName,
+            L"Upload",
+            Log::Level::Warning,
+            L"Network credentials cannot be stored on this host (policy \"Do not allow storage of passwords and "
+            L"credentials for network authentication\"): {} is a synchronous copy as '{}', not a BITS job",
+            label,
+            entry.UserName);
+        return;
+    }
+
+    const std::wstring target = SmbCredentialTargetName(entry.ServerName);
+    Log::Warn(
+        L"UPLOAD: {}: a stored credential not created by DFIR-ORC exists for '{}', it is left untouched, so a BITS job "
+        L"could not resume as '{}'; uploading with a synchronous copy by DFIR-ORC instead",
+        label,
+        target,
+        entry.UserName);
+    journal.Print(
+        destinationName,
+        L"Upload",
+        Log::Level::Warning,
+        L"An existing stored credential not created by DFIR-ORC was found for '{}' and left untouched: {} is a "
+        L"synchronous copy as '{}', not a BITS job",
+        target,
+        label,
+        entry.UserName);
+}
+
 // A BITS upload over SMB with 'user' and 'password' needs a stored share credential, so that its job resumes as that
-// account, never as the computer account, once DFIR-ORC is gone (#133). On a host whose policy forbids storing it,
-// that upload was refused: it becomes a synchronous copy by DFIR-ORC itself under the same account, and nothing of it
-// outlives the run. Decided once, before the first agent, so that every later step (retries, async bookkeeping,
-// delete_when_done) sees the entry that really runs.
+// account, never as the computer account, once DFIR-ORC is gone (#133). When it cannot be stored, because the policy
+// forbids it or an entry DFIR-ORC did not create exists for the server (#188), that upload was refused: it becomes a
+// synchronous copy by DFIR-ORC itself under the same account, and nothing of it outlives the run. Decided once, before
+// the first agent, so that every later step (retries, async bookkeeping, delete_when_done) sees the entry that really
+// runs.
 void ApplySmbCopyFallback(std::vector<OutputSpec::UploadDestination>& destinations, const Wolf::Journal& journal)
 {
     std::optional<bool> storageDisabled;
@@ -963,26 +1023,16 @@ void ApplySmbCopyFallback(std::vector<OutputSpec::UploadDestination>& destinatio
                 storageDisabled = IsNetworkCredentialStorageDisabled();
             }
 
-            if (!*storageDisabled)
+            // The Credential Manager is read only when the policy leaves the store possible
+            const bool foreign = !*storageDisabled && HasForeignStoredCredentialFor(*entry);
+            const SmbCopyFallbackReason reason = DecideSmbCopyFallback(*storageDisabled, foreign);
+            if (reason == SmbCopyFallbackReason::None)
             {
-                return;
+                continue;
             }
 
             const std::wstring label = UploadLabel(destination.Name, i, destination.Chain.size());
-            Log::Warn(
-                L"UPLOAD: {}: this host does not allow storing network credentials (policy \"Network access: Do not "
-                L"allow storage of passwords and credentials for network authentication\"), so a BITS job could not "
-                L"resume as '{}'; uploading with a synchronous copy by DFIR-ORC instead",
-                label,
-                entry->UserName);
-            journal.Print(
-                destination.Name,
-                L"Upload",
-                Log::Level::Warning,
-                L"Network credentials cannot be stored on this host (policy \"Do not allow storage of passwords and "
-                L"credentials for network authentication\"): {} is a synchronous copy as '{}', not a BITS job",
-                label,
-                entry->UserName);
+            ReportSmbCopyFallback(reason, *entry, destination.Name, label, journal);
 
             // No BITS agent runs for this entry, but jobs of former runs may still wait to resume
             if (HRESULT hr = ClearFormerBitsJobs(entry->bitsKeepFormerJobs); FAILED(hr))

@@ -44,6 +44,10 @@ Result<void> DeleteOrcSmbCredentials();
 // did not create is left as is, and is not an error
 Result<void> DeleteOrcSmbCredential(const std::wstring& target);
 
+// Whether an entry ORC did not create exists for 'target' (see IsOrcStoredCredential): StoreSmbCredential would then
+// refuse to overwrite it. No entry is false; an entry that cannot be read is an error.
+Result<bool> HasForeignSmbCredential(const std::wstring& target);
+
 // Pure helpers, exposed for the unit tests
 
 // The host of the UNC path BITSAgent builds ('\\' + ServerName + RootPath): ServerName up to its first separator.

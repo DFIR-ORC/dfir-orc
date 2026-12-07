@@ -339,6 +339,15 @@ public:
         Assert::IsTrue(fallback.Validate().verdict != OutputSpec::Upload::Verdict::Refuse);
     }
 
+    // #188: an entry not created by DFIR-ORC for the server makes the copy too; the policy wins, nothing else does
+    TEST_METHOD(PolicyOrForeignEntryMakesTheCopy)
+    {
+        Assert::IsTrue(DecideSmbCopyFallback(false, false) == SmbCopyFallbackReason::None);
+        Assert::IsTrue(DecideSmbCopyFallback(true, false) == SmbCopyFallbackReason::CredentialStorageDisabled);
+        Assert::IsTrue(DecideSmbCopyFallback(false, true) == SmbCopyFallbackReason::ForeignStoredCredential);
+        Assert::IsTrue(DecideSmbCopyFallback(true, true) == SmbCopyFallbackReason::CredentialStorageDisabled);
+    }
+
     // Only a REG_DWORD other than 0 turns the policy on; anything malformed is read as "not set"
     TEST_METHOD(DisableDomainCredsIsANonZeroDword)
     {
