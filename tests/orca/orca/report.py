@@ -1296,7 +1296,11 @@ def fleet_problems(records: list, reported: set) -> list[tuple[str, str, str]]:
 
 def coverage_gaps(records: list, ignore: list | None = None) -> dict[str, list[str]]:
     """host -> its gaps as coverage.csv words them ('missing DNS_records', 'skipped autoruns'),
-    less the tables 'ignore' passes over."""
+    less the tables 'ignore' passes over.
+
+    The per-host view, for the JSON: the text report groups the same rows by table instead
+    (gaps_by_table), and fleet/.orca/coverage.csv keeps every row.
+    """
     gaps: dict[str, list[str]] = {}
     for record in records:
         for row in record.coverage:
@@ -1307,26 +1311,84 @@ def coverage_gaps(records: list, ignore: list | None = None) -> dict[str, list[s
     return gaps
 
 
-def ignored_gaps(records: list, ignore: list | None) -> dict[str, int]:
-    """host -> how many of its gaps 'ignore' passed over, so the fleet block can say so."""
-    counts: dict[str, int] = {}
+def gaps_by_table(records: list, ignore: list | None = None) -> dict[str, dict[str, set]]:
+    """table -> status -> the hosts with that gap, less the tables 'ignore' passes over.
+
+    By table, not by host: 'missing' means another host produced the table, so a fleet of
+    different machines gives most hosts the same few 'missing' gaps, and a line per host
+    repeated them until the gaps that mattered were lost among them.
+    """
+    grouped: dict[str, dict[str, set]] = {}
     for record in records:
         for row in record.coverage:
-            if ignores.matches(row.get("table", ""), ignore or []):
-                host = row.get("OrcComputerName", "")
-                counts[host] = counts.get(host, 0) + 1
-    return counts
+            table = row.get("table", "")
+            if ignores.matches(table, ignore or []):
+                continue
+            grouped.setdefault(table, {}).setdefault(row.get("status", ""), set()).add(
+                row.get("OrcComputerName", ""))
+    return grouped
+
+
+def ignored_gap_tables(records: list, ignore: list | None) -> set:
+    """The tables with a gap that 'ignore' passed over, so the fleet block can count them."""
+    return {row.get("table", "") for record in records for row in record.coverage
+            if ignores.matches(row.get("table", ""), ignore or [])}
+
+
+def ingested_host_count(records: list) -> int:
+    """The hosts that gave a dataset: the only ones a table can be missing from. Expected hosts
+    that are absent and failed ingests are left out, as on the 'fleet:' line."""
+    return sum(1 for record in records for row in record.hosts
+               if row.get("status") not in (_fleet.ABSENT, "failed"))
+
+
+def status_order(status: str) -> tuple:
+    """A table collected but not fully read (skipped, no header, rows set aside) says more than
+    one another host happened to produce: 'missing' comes last."""
+    return (status == "missing", status)
+
+
+def table_order(item: tuple) -> tuple:
+    """Tables with a gap other than 'missing' first, then by name."""
+    table, statuses = item
+    return (set(statuses) == {"missing"}, table)
+
+
+def gap_clause(status: str, hosts: set, ingested: int) -> str:
+    """'no header on 2: A, B', or past MAX_HOSTS_NAMED only the count, 'missing on 52 of 59
+    host(s)': a list that long is read as a number anyway."""
+    if len(hosts) <= MAX_HOSTS_NAMED:
+        return f"{status} on {len(hosts)}: {', '.join(sorted(hosts))}"
+
+    return f"{status} on {len(hosts)} of {ingested} host(s)"
+
+
+def render_coverage_gaps(records: list, ignore: list | None = None) -> list[str]:
+    """The fleet's coverage gaps, a line per table and a clause per status.
+
+    The heading is kept when every table was ignored: it is the only record that something was
+    passed over. Per-host detail is in the JSON ('coverage_gaps') and fleet/.orca/coverage.csv.
+    """
+    grouped = gaps_by_table(records, ignore)
+    passed = len(ignored_gap_tables(records, ignore))
+    if not grouped and not passed:
+        return []
+
+    kept = len(grouped)
+    tables = f"{kept} table(s)" if not passed else \
+        f"{kept} of {kept + passed} table(s), {passed} ignored"
+    lines = [f"  coverage gaps ({tables}):"]
+    ingested = ingested_host_count(records)
+    for table, statuses in sorted(grouped.items(), key=table_order):
+        clauses = [gap_clause(status, statuses[status], ingested)
+                   for status in sorted(statuses, key=status_order)]
+        lines.append(f"    {table}: {'; '.join(clauses)}")
+    return lines
 
 
 def render_fleet_block(records: list, reported: set, ignore: list | None = None) -> str:
-    """The fleet's own say, before the hosts: how many answered, who did not, and the gaps.
-
-    A host whose every gap was ignored keeps its line, with nothing but the count: the line is
-    the only record that something was passed over.
-    """
+    """The fleet's own say, before the hosts: how many answered, who did not, and the gaps."""
     problems = fleet_problems(records, reported)
-    gaps = coverage_gaps(records, ignore)
-    passed = ignored_gaps(records, ignore)
     lines = []
     for record in records:
         absent = sum(1 for row in record.hosts if row.get("status") == _fleet.ABSENT)
@@ -1337,13 +1399,7 @@ def render_fleet_block(records: list, reported: set, ignore: list | None = None)
                      f"{expected}  ({record.where})")
     for host, _kind, message in problems:
         lines.append(f"  {host}: {message}")
-    if gaps or passed:
-        lines.append("  coverage gaps:")
-        for host in sorted(set(gaps) | set(passed)):
-            kept = gaps.get(host, [])
-            shown = ", ".join(kept[:6]) + (", ..." if len(kept) > 6 else "")
-            count = counted("", len(kept), passed.get(host, 0)).strip()
-            lines.append(f"    {host}: {shown} {count}" if shown else f"    {host}: {count}")
+    lines += render_coverage_gaps(records, ignore)
     return "\n".join(lines)
 
 

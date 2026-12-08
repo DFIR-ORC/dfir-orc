@@ -565,15 +565,25 @@ A fleet report starts with what the fleet itself recorded - and says who it coul
 since a report that drops a failed host reads as a smaller, cleaner fleet:
 
 ```
-fleet: 3 collection(s), 2 ingested, 1 failed  (.\fleet\.orca)
+fleet: 59 collection(s), 58 ingested, 1 failed  (.\fleet\.orca)
   c.lab: ingest failed: archive is truncated
-  coverage gaps:
-    DOM-DC-W2008.dom2008.lab: missing AD_computers, missing DNS_records, ... (10)
+  coverage gaps (3 table(s)):
+    AD_computers: skipped on 1: DOM-DC-W2008R2.dom2008r2.lab; missing on 51 of 58 host(s)
+    autoruns: no header on 2: DOM-DC-W2008.dom2008.lab, WVISTASP2; missing on 2: W2003R2SP2, WXPSP3
+    volstats_NTFSInfo_quick: missing on 45 of 58 host(s)
 ```
+
+The gaps are listed **by table, not by host**. `missing` means another host produced that table
+family, so a fleet of different machines gives most hosts the same few `missing` gaps: a line per
+host repeated them and buried the gaps that matter. A table not fully read (`skipped`,
+`no header`, rows set aside) comes first, and on its line before `missing`; a clause names its
+hosts up to 8 of them, past that it counts them out of the ingested hosts (failed and absent
+ones gave no dataset, so nothing can be missing from them).
 
 `--one-line` gives a failed host its line too (`c.lab: ok=False ingest=failed`), so counting lines
 counts hosts; `--json` gives it an object (`"ingest": "failed"`, `"error"`) and every host its
-`"ingest"` and `"coverage_gaps"`, still one flat list. A host a stale or foreign record calls
+`"ingest"` and `"coverage_gaps"`, still one flat list: the per-host gaps are there, and in
+`fleet/.orca/coverage.csv`. A host a stale or foreign record calls
 missing but whose run is reported anyway is not listed twice.
 
 A sealed Outcome is found by the name ORC gives it, so discovery needs no key; reading it needs
@@ -844,13 +854,13 @@ alone (`ORC_General`, the command set as `/key=` names it) to pass over every co
 key. A command and the table it writes may be named differently: `ADComputers` writes
 `AD_computers`, so silencing both takes both names.
 
-A fleet's coverage gaps say what they passed over the same way, and a host whose every gap was
-ignored keeps its line:
+A fleet's coverage gaps say what they passed over the same way: an ignored table leaves the
+list, the heading counts it, and the heading stays when every table was ignored:
 
 ```
-  coverage gaps:
-    DOM-DC-W2008.dom2008.lab: missing EventConsumer, missing FatInfo, ... (7 of 10, 3 ignored)
-    DOM-DC-W2008R2.dom2008r2.lab: missing FatInfo (1 of 3, 2 ignored)
+  coverage gaps (7 of 12 table(s), 5 ignored):
+    AD_computers: skipped on 1: DOM-DC-W2008R2.dom2008r2.lab; missing on 52 of 59 host(s)
+    FatInfo: missing on 21 of 59 host(s)
 ```
 
 **Nothing is hidden.** Each section heading says what it kept of how many and how many it passed

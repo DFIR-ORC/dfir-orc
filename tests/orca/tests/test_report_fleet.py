@@ -100,7 +100,7 @@ class TestFleetDirectory(FleetCase):
         text = self.invoke([self.dir])
         self.assertIn("fleet: 3 collection(s), 2 ingested, 1 failed", text)
         self.assertIn("c.lab: ingest failed: archive is truncated", text)
-        self.assertIn("b.lab: missing autoruns (1)", text)
+        self.assertIn("  coverage gaps (1 table(s)):\n    autoruns: missing on 1: b.lab", text)
 
     def test_an_absent_host_is_a_host_and_not_a_collection(self):
         """--expect: a host that delivered nothing has no dataset to re-make; 'dataset missing,
@@ -126,10 +126,10 @@ class TestFleetDirectory(FleetCase):
 
         text = self.invoke([self.dir], ignore_patterns=["DNS_records,AD_*"])
 
-        # a.lab keeps its line: it is the only record that something was passed over.
-        self.assertIn("a.lab: (0 of 1, 1 ignored)", text)
-        self.assertIn("b.lab: missing autoruns (1 of 2, 1 ignored)", text)
+        self.assertIn("  coverage gaps (1 of 3 table(s), 2 ignored):\n"
+                      "    autoruns: missing on 1: b.lab", text)
         self.assertNotIn("DNS_records", text)
+        self.assertNotIn("AD_computers", text)
         hosts = json.loads(self.invoke([self.dir], as_json=True,
                                        ignore_patterns=["DNS_records,AD_*"]))
         self.assertEqual([h["coverage_gaps"] for h in hosts], [[], ["missing autoruns"]])
@@ -322,6 +322,69 @@ class TestFailuresByTool(unittest.TestCase):
 
     def test_nothing_failed_says_nothing(self):
         self.assertEqual(report.render_failures_by_tool([command("h1", "X", "X", 0)]), "")
+
+
+def gap_record(hosts: int, coverage: list, failed: int = 0, absent: int = 0):
+    """A fleet record of 'hosts' ingested hosts h00.., plus failed and absent ones."""
+    rows = [{"OrcComputerName": f"h{i:02}", "status": "ingested"} for i in range(hosts)]
+    rows += [{"OrcComputerName": f"f{i}", "status": "failed"} for i in range(failed)]
+    rows += [{"OrcComputerName": f"x{i}", "status": fleet.ABSENT} for i in range(absent)]
+    gaps = [{"OrcComputerName": host, "table": table, "status": status}
+            for host, table, status in coverage]
+    return report.FleetRecord("fleet/.orca", rows, gaps)
+
+
+class TestCoverageGapsByTable(unittest.TestCase):
+    """The fleet block lists the gaps a line per table: what is the same everywhere is one line."""
+
+    def render(self, record, ignore=None) -> list[str]:
+        return report.render_coverage_gaps([record], ignore)
+
+    def test_few_hosts_are_named(self):
+        record = gap_record(3, [("h02", "autoruns", "no header"), ("h00", "autoruns", "no header")])
+        self.assertEqual(self.render(record), ["  coverage gaps (1 table(s)):",
+                                               "    autoruns: no header on 2: h00, h02"])
+
+    def test_many_hosts_are_counted_out_of_the_ingested_ones(self):
+        """Failed and absent hosts gave no dataset: a table cannot be missing from them."""
+        missing = [(f"h{i:02}", "AD_computers", "missing") for i in range(12)]
+        record = gap_record(20, missing, failed=2, absent=3)
+        self.assertEqual(self.render(record)[1],
+                         "    AD_computers: missing on 12 of 20 host(s)")
+
+    def test_several_statuses_share_the_table_line_missing_last(self):
+        record = gap_record(4, [("h00", "autoruns", "missing"), ("h01", "autoruns", "skipped"),
+                                ("h02", "autoruns", "no header"), ("h03", "autoruns", "missing")])
+        self.assertEqual(self.render(record)[1], "    autoruns: no header on 1: h02; "
+                                                 "skipped on 1: h01; missing on 2: h00, h03")
+
+    def test_a_table_not_fully_read_comes_before_a_missing_one(self):
+        record = gap_record(3, [("h00", "AD_computers", "missing"),
+                                ("h01", "volstats", "skipped"),
+                                ("h02", "Users", "missing")])
+        self.assertEqual([line.split(":")[0].strip() for line in self.render(record)[1:]],
+                         ["volstats", "AD_computers", "Users"])
+
+    def test_ignored_tables_are_counted_in_the_heading(self):
+        record = gap_record(2, [("h00", "DNS_records", "missing"), ("h01", "DNS_records", "missing"),
+                                ("h00", "AD_users", "skipped"), ("h01", "autoruns", "missing")])
+        self.assertEqual(self.render(record, ["DNS_records", "AD_*"]),
+                         ["  coverage gaps (1 of 3 table(s), 2 ignored):",
+                          "    autoruns: missing on 1: h01"])
+
+    def test_every_table_ignored_keeps_the_heading(self):
+        """It is the only record that something was passed over."""
+        record = gap_record(2, [("h00", "DNS_records", "missing")])
+        self.assertEqual(self.render(record, ["DNS_records"]),
+                         ["  coverage gaps (0 of 1 table(s), 1 ignored):"])
+
+    def test_no_gap_says_nothing(self):
+        self.assertEqual(self.render(gap_record(2, [])), [])
+
+    def test_the_per_host_json_view_is_unchanged(self):
+        record = gap_record(2, [("h00", "autoruns", "no header"), ("h00", "Users", "missing")])
+        self.assertEqual(report.coverage_gaps([record]),
+                         {"h00": ["no header autoruns", "missing Users"]})
 
 
 class TestNothingFound(FleetCase):
