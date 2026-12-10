@@ -680,6 +680,35 @@ The default report - no `--view` at all - is `outcome`, `stats`, `empty`, `log` 
 warnings would bury the rest of its own report. Ask for them by name, which is also how you
 get at them on the usual run where nothing was critical but plenty went wrong.
 
+#### Several hosts: the messages by text, and `--summary`
+
+A fleet says the same thing on every machine, and a host at a time that is the same line
+printed thousands of times. When a report covers more than one host, each message view asked
+for (`critical` by default) is first told once across all of them, the most widespread message
+first:
+
+```
+orca report E:\fleet --view error --summary
+
+error by message (4441 message(s), 33 distinct, on 58 of 58 host(s))
+  56 host(s), 1568x: Could not open Location '*' [0x800704b0: The specified device name is invalid.]
+      in 13 logs
+  38 host(s), 1790x: Could not WriteFileInformation for '*' [0x80004005: Unspecified error]
+      in FatInfo_detail.dev.log
+  2 host(s), 22x: C:\Windows\System32\WindowsPowerShell\V1.0\powershell.exe is not a valid file to use
+      in ORC_DomainController_<host>.log, ORC_WorkStation_<host>.log; on DOM-DC-W2008.dom2008.lab, WVISTASP2
+```
+
+Two messages are the same one when they differ only by what names a file or a volume: quoted
+text and GUIDs are starred out. Error codes and their text are kept, so the same failure with
+another code - or in another language, on a localized Windows - is another line. Up to three
+logs and eight hosts are named, more are counted. The ignore list applies as it does per host:
+a log it passes over is not read here either.
+
+`--summary` prints only what is said across the hosts - the fleet block, the failures by tool,
+these messages - and leaves the per-host blocks out: 87 lines for the 58 hosts above, against
+5171.
+
 #### Levels come from the log, not from the words in it
 
 ORC writes every line through one pattern, `2026-10-03T08:15:03.000Z [E] ...`, so a log is

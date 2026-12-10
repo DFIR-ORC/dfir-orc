@@ -69,8 +69,14 @@ def run_fleet(directory: str, out: str | None = None, *, password=None, private_
         csv=csv, csv_trunc=csv_trunc, exclude_cols=exclude_cols, group=layout.HOSTS_DIR,
         hosts=hosts, elsewhere=True)
     if not collections:
+        # Name where they are: a platform that delivers into '<run>\output' leaves nothing at
+        # the top of '<run>', and the bare message reads as a collection orca cannot open.
+        inside = collection_dirs_under(directory)
+        where = ("; there is one in " + ", ".join(f"'{path}'" for path in inside[:3])
+                 + (f" and {len(inside) - 3} more" if len(inside) > 3 else "")
+                 + ": give that directory") if inside else ""
         raise RuntimeError(f"no collection found in '{directory}': no Orc Outcome json "
-                           "and no archive")
+                           f"and no archive{where}")
 
     absent = absent_hosts(expected, collections)
     # Under keep_dir, the same place the decrypted archives went: the current directory, --out,
@@ -93,6 +99,26 @@ def run_fleet(directory: str, out: str | None = None, *, password=None, private_
         return 1
 
     return 1 if result.failed or absent else 0
+
+
+def collection_dirs_under(directory: str) -> list[str]:
+    """The directories below 'directory' that hold a collection: an Outcome, sealed or plain,
+    or a result archive.
+
+    Datasets are not looked into - each keeps a copy of its Outcome and of its archives - nor
+    is orca's own bookkeeping.
+    """
+    found = []
+    for root, children, _files in os.walk(directory):
+        children[:] = sorted(name for name in children if name != layout.ORCA_DIR
+                             and not cache.is_dataset(os.path.join(root, name)))
+        for name in children:
+            path = os.path.join(root, name)
+            if (ingest.loose_archives(path) or ingest.sealed_sidecars(path)
+                    or any(sidecars.kind_of(sidecar)[0] == "outcome"
+                           for sidecar in sidecars.plain_sidecars(path))):
+                found.append(path)
+    return found
 
 
 def read_expected(path: str) -> list[str]:

@@ -82,6 +82,24 @@ class TestRunFleet(unittest.TestCase):
                 fleet.run_fleet(d)
             self.assertIn("no collection", str(caught.exception))
 
+    def test_the_error_names_the_subdirectory_holding_the_collections(self):
+        """A run delivered into '<run>\\output', with datasets already beside it: the datasets
+        hold a copy of their Outcome and archives and are not offered as collections."""
+        with tempfile.TemporaryDirectory() as d:
+            output = os.path.join(d, "output")
+            os.makedirs(output)
+            with open(os.path.join(output, "ORC_A_Outcome.json.7z.p7b"), "wb") as f:
+                f.write(b"sealed")
+            dataset = os.path.join(d, "a.lab_20260101_000000")
+            os.makedirs(layout.orca_dir(dataset))
+            write_collection(dataset, "ORC_A", "a.lab", "ORC_A_General.7z")
+
+            with seven_zip(), self.assertRaises(RuntimeError) as caught, \
+                    redirect_stdout(io.StringIO()):
+                fleet.run_fleet(d)
+            self.assertIn(f"there is one in '{output}'", str(caught.exception))
+            self.assertNotIn(dataset, str(caught.exception))
+
     def test_a_sealed_fleet_is_unsealed_before_it_is_grouped(self):
         """Review Focus 6: grouping first would find no Outcome and one unnamed collection."""
         with tempfile.TemporaryDirectory() as d:

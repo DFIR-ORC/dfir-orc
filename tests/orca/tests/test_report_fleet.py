@@ -324,6 +324,47 @@ class TestFailuresByTool(unittest.TestCase):
         self.assertEqual(report.render_failures_by_tool([command("h1", "X", "X", 0)]), "")
 
 
+def said(host, log, *texts, view="error"):
+    """A host report holding only what one message view reads."""
+    return {"host": host, view: {"messages": [{"log": log, "message": text} for text in texts]}}
+
+
+class TestMessagesByText(unittest.TestCase):
+    CDROM = "Could not open Location '\\\\.\\CdRom{0}' [0x800704b0: The device name is invalid.]"
+
+    def test_quoted_text_and_guids_are_starred_and_codes_kept(self):
+        self.assertEqual(
+            report.message_pattern("Failed 'a.dll' on {53F5630D-B6BF-11D0-94F2-00A0C91EFB8B} "
+                                   "[0x80070002: not found]"),
+            "Failed '*' on {*} [0x80070002: not found]")
+
+    def test_a_log_is_named_without_its_archive_host_or_run_stamp(self):
+        self.assertEqual(report.log_family("ORC_General/USNInfo.dev.log", "h1"), "USNInfo.dev.log")
+        self.assertEqual(report.log_family("ORC_Server_h1.lab_20261210_093159.log", "h1.lab"),
+                         "ORC_Server_<host>.log")
+
+    def test_one_message_on_every_host_is_one_line(self):
+        reports = [said("h1", "ORC_General/USNInfo.dev.log", self.CDROM.format(0),
+                        self.CDROM.format(1)),
+                   said("h2", "ORC_General/FatInfo.dev.log", self.CDROM.format(0),
+                        "Cannot parse autoruns xml")]
+        self.assertEqual(report.render_messages_by_text(reports, "error").splitlines(), [
+            "error by message (4 message(s), 2 distinct, on 2 of 2 host(s))",
+            "  2 host(s), 3x: Could not open Location '*' [0x800704b0: The device name is invalid.]",
+            "      in FatInfo.dev.log, USNInfo.dev.log; on h1, h2",
+            "  1 host(s), 1x: Cannot parse autoruns xml",
+            "      in FatInfo.dev.log; on h2"])
+
+    def test_many_hosts_and_logs_are_counted_not_named(self):
+        reports = [said(f"h{i:02}", f"ORC_General/Tool{i}.dev.log", "same") for i in range(9)]
+        lines = report.render_messages_by_text(reports, "error").splitlines()
+        self.assertEqual(lines[1:], ["  9 host(s), 9x: same", "      in 9 logs"])
+
+    def test_another_level_and_no_message_say_nothing(self):
+        reports = [said("h1", "a.log", "x", view="warn")]
+        self.assertEqual(report.render_messages_by_text(reports, "error"), "")
+
+
 def gap_record(hosts: int, coverage: list, failed: int = 0, absent: int = 0):
     """A fleet record of 'hosts' ingested hosts h00.., plus failed and absent ones."""
     rows = [{"OrcComputerName": f"h{i:02}", "status": "ingested"} for i in range(hosts)]

@@ -5,6 +5,7 @@ import glob
 import hashlib
 import json
 import os
+import re
 import shutil
 import sys
 from contextlib import redirect_stdout
@@ -1019,6 +1020,69 @@ def render_failures_by_tool(rows: list[dict], ignore: list | None = None) -> str
     return "\n".join(lines)
 
 
+_QUOTED_RE = re.compile(r"'[^']*'|\"[^\"]*\"")
+_GUID_RE = re.compile(r"\{[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}\}")
+
+
+def message_pattern(message: str) -> str:
+    """A message with what names one file or one volume starred out: quoted text and GUIDs.
+
+    Error codes and their text are kept: 'Could not open X [0x800704b0]' and the same line with
+    another code are two different findings.
+    """
+    return _GUID_RE.sub("{*}", _QUOTED_RE.sub("'*'", message))
+
+
+def log_family(label: str, host: str) -> str:
+    """A log's name as every host shares it: no archive directory, no host, no run stamp."""
+    name = os.path.basename(label.replace("\\", "/"))
+    if host:
+        name = name.replace(host, "<host>")
+    return re.sub(r"_\d{8}_\d{6}(?=\.)", "", name)
+
+
+def messages_by_text(reports: list, view: str) -> dict:
+    """pattern -> {'hosts', 'logs', 'count'} for one message view, across hosts.
+
+    By text because a fleet says the same thing on every machine: the unreadable CD-ROM is one
+    line on each of thirteen logs of each host, and read a host at a time it hides the message
+    only two machines logged.
+    """
+    grouped: dict = {}
+    for hr in reports:
+        for message in hr.get(view, {}).get("messages", []):
+            entry = grouped.setdefault(message_pattern(message["message"]),
+                                       {"hosts": set(), "logs": set(), "count": 0})
+            entry["hosts"].add(hr["host"])
+            entry["logs"].add(log_family(message["log"], hr["host"]))
+            entry["count"] += 1
+    return grouped
+
+
+def render_messages_by_text(reports: list, view: str, width: int = 2 * MAX_WIDTH) -> str:
+    """The messages of one level across every host, the most widespread first; '' when none."""
+    grouped = messages_by_text(reports, view)
+    if not grouped:
+        return ""
+
+    every = set().union(*(entry["hosts"] for entry in grouped.values()))
+    total = sum(entry["count"] for entry in grouped.values())
+    lines = [f"{view} by message ({total} message(s), {len(grouped)} distinct, "
+             f"on {len(every)} of {len(reports)} host(s))"]
+    ordered = sorted(grouped.items(),
+                     key=lambda item: (-len(item[1]["hosts"]), -item[1]["count"], item[0]))
+    for pattern, entry in ordered:
+        text = pattern if len(pattern) <= width else pattern[:width - 3] + "..."
+        lines.append(f"  {len(entry['hosts'])} host(s), {entry['count']}x: {text}")
+        logs = sorted(entry["logs"])
+        hosts = sorted(entry["hosts"])
+        where = [f"in {', '.join(logs)}" if len(logs) <= 3 else f"in {len(logs)} logs"]
+        if len(hosts) <= MAX_HOSTS_NAMED:
+            where.append(f"on {', '.join(hosts)}")
+        lines.append(f"      {'; '.join(where)}")
+    return "\n".join(lines)
+
+
 def _extra(sealed: dict, directory: str) -> list | None:
     """The 'extra_dirs' for one run: where its sidecars were unsealed, if any were."""
     found = sealed.get(directory)
@@ -1523,8 +1587,11 @@ def run_report(paths, views=None, one_line=False, as_json=False, list_commands=F
                failed_only=False, private_key=None, cms_backend=None, work_dir=None,
                refresh=False, ignore_file=None, ignore_patterns=None, recurse=False,
                context=None, engine_name="duckdb", password=None, at_input=False,
-               strict=False, jobs=None) -> None:
+               strict=False, jobs=None, summary=False) -> None:
     """Report on every collection in every directory given.
+
+    'summary' keeps what is said about the hosts together - the fleet block, the failures by
+    tool, the messages by text - and leaves the per-host blocks out.
 
     A report reads datasets. A collection is handed to ingest first - or its current dataset
     reused - as diff, merge and getthis do, so the logs inside its archives and the Outcome it
@@ -1627,7 +1694,13 @@ def run_report(paths, views=None, one_line=False, as_json=False, list_commands=F
     if len(outcome_paths) > 1 and (not views or "outcome" in expand_views(views)):
         by_tool = render_failures_by_tool(_outcome.command_rows_from(outcome_paths), ignore)
         blocks += [by_tool] if by_tool else []
-    blocks += [render_human(r, views, explicit, context) for r in reports]
+    if len(reports) > 1:
+        by_text = [render_messages_by_text(reports, view)
+                   for view in MESSAGE_VIEWS if view in expand_views(views)]
+        blocks += [block for block in by_text if block]
+    # One host has nothing said across hosts: its own block is the summary.
+    if not summary or len(reports) < 2:
+        blocks += [render_human(r, views, explicit, context) for r in reports]
     if failed:
         blocks.append("\n".join(failure_lines(failed)))
     print("\n\n".join(blocks))

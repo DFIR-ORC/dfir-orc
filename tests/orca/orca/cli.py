@@ -350,6 +350,9 @@ def _build_parser() -> argparse.ArgumentParser:
     shape.add_argument("--json", action="store_true", help="one JSON object per host")
     shape.add_argument("--list", action="store_true",
                        help="one line per command, every host, no headers")
+    shape.add_argument("--summary", action="store_true",
+                       help="what is said across the hosts only - the fleet, the failures by "
+                            "tool, the messages by text - without the per-host blocks")
     rp.add_argument("--failed", action="store_true",
                     help="with --list: only the commands that did not exit 0")
     rp.add_argument("--recurse", action="store_true",
@@ -562,7 +565,8 @@ def main(argv=None) -> int:
                           ignore_file=args.ignore_file, ignore_patterns=args.ignore,
                           recurse=args.recurse, context=args.backtrace,
                           engine_name=args.engine, password=args.password,
-                          at_input=args.out_at_input, strict=args.strict, jobs=args.jobs)
+                          at_input=args.out_at_input, strict=args.strict, jobs=args.jobs,
+                          summary=args.summary)
     elif args.command == "diff":
         pa, pb = (args.paths + [None, None])[:2]
         diff.run_diff(path_a=pa, path_b=pb, run_a=args.run, run_b=args.reference,
