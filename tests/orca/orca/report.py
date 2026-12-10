@@ -5,6 +5,7 @@ import glob
 import hashlib
 import json
 import os
+import re
 import shutil
 import sys
 from contextlib import redirect_stdout
@@ -12,7 +13,7 @@ from dataclasses import asdict
 from typing import NamedTuple
 
 from . import cache, fleet as _fleet, fleetdb as _fleetdb, ignores, ingest, layout, logs as _logs
-from . import outcome as _outcome, scratch, sevenzip, sidecars as _sidecars
+from . import orcversion, outcome as _outcome, scratch, sevenzip, sidecars as _sidecars
 from .engine import get_engine, single_process_memory_limit, sql_path
 
 
@@ -319,7 +320,8 @@ def build_log_view(directory: str, extra_dirs: list | None = None,
     container, and ORC's console output are all one run's.
     """
     if not os.path.isdir(directory):
-        return {"available": False, "skipped": {}, "logs_ignored": 0, "skipped_ignored": 0}
+        return {"available": False, "skipped": {}, "notes": {}, "logs_ignored": 0,
+                "skipped_ignored": 0, "notes_ignored": 0}
 
     patterns = ignore or []
     logs = []
@@ -339,6 +341,9 @@ def build_log_view(directory: str, extra_dirs: list | None = None,
     skipped = layout.skipped(directory)
     kept_skipped = {name: why for name, why in skipped.items()
                     if not ignores.matches(name, patterns)}
+    notes = layout.notes(directory)
+    kept_notes = {name: note for name, note in notes.items()
+                  if not ignores.matches(name, patterns)}
 
     # 'available' is whether there was a log to read, not whether the directory exists: a
     # sealed collection holds only '<name>.log.7z.p7b', and '0 log(s) with matches' would then
@@ -346,8 +351,10 @@ def build_log_view(directory: str, extra_dirs: list | None = None,
     return {"available": bool(run_logs_of(directory, extra_dirs, stem, archives)),
             "logs": kept_logs,
             "skipped": kept_skipped,
+            "notes": kept_notes,
             "logs_ignored": len(logs) - len(kept_logs),
-            "skipped_ignored": len(skipped) - len(kept_skipped)}
+            "skipped_ignored": len(skipped) - len(kept_skipped),
+            "notes_ignored": len(notes) - len(kept_notes)}
 
 
 def build_message_view(log_view: dict, level: str) -> dict:
@@ -422,9 +429,15 @@ def build_host_report(directory: str, engine=None, extra_dirs: list | None = Non
     files = empty_output_files(engine, layout.manifest_path(directory)) if engine else []
     log_view = build_log_view(directory, extra_dirs, stem, ignore, context,
                               archive_dirs(directory, op), archive_keys(directory, op))
+    # The run's own Outcome first: a directory shared by several hosts ('stem') holds every
+    # host's Outlines side by side, and the first one found there may be another machine's.
+    orc = orcversion.from_files([op])
+    if orc is None and stem is None:
+        orc = orcversion.from_directory(directory)
     return {
         "host": host_of(directory, extra_dirs, op),
         "directory": directory,
+        "orc": orc,
         "outcome": build_outcome_view(oc, ignore),
         "empty": build_empty_view(timing, files, timing_available, manifest_available, ignore),
         "stats": build_stats_view(timing, timing_available),
@@ -460,11 +473,14 @@ def summary_of(hr: dict) -> dict:
         "empty_files": e.get("file_count", 0) if e.get("files_available", True) else None,
         "tables": s["tables"] if tables else None,
         "unread": len(hr["log"].get("skipped", {})),
+        "incomplete": len(hr["log"].get("notes", {})),
         "criticals": len(hr.get("critical", {}).get("messages", [])),
         "ignored": ignored_count(hr),
         "total_bytes": s["total_bytes"] if tables else None,
         "duration_seconds": o.get("duration_seconds") if avail else None,
         "memory_peak_bytes": o.get("memory_peak_bytes") if avail else None,
+        "orc_version": hr["orc"].version if hr.get("orc") else None,
+        "orc_commit": (hr["orc"].commit or None) if hr.get("orc") else None,
     }
 
 
@@ -484,7 +500,7 @@ def render_one_line(summary: dict) -> str:
     # these says something went wrong - the run is missing a table, ORC wrote an output and
     # put nothing in it, a command died - rather than the ordinary state of affairs. None
     # stays quiet too - an unread manifest must not read as 'no empty files'.
-    for field in ("criticals", "empty_files", "unread", "ignored"):
+    for field in ("criticals", "empty_files", "unread", "incomplete", "ignored"):
         if summary.get(field):
             line += f' {field}={summary[field]}'
 
@@ -526,6 +542,7 @@ def host_json(hr: dict) -> dict:
         "error_messages": hr.get("error", {}).get("messages", []),
         "critical_messages": hr.get("critical", {}).get("messages", []),
         "skipped": log_view.get("skipped", {}),
+        "table_notes": log_view.get("notes", {}),
     }
 
 
@@ -688,7 +705,10 @@ def header_lines(hr: dict) -> list:
     """The host, where it came from, and the run's scalars."""
     host = hr["host"]
     path = short_path(hr["directory"], MAX_WIDTH - len(host) - 2)
-    return [f"{host}  {path}"]
+    lines = [f"{host}  {path}"]
+    if hr.get("orc") is not None:
+        lines.append(f"  {orcversion.describe(hr['orc'])}")
+    return lines
 
 
 def outcome_lines(hr: dict, explicit: bool) -> list:
@@ -779,6 +799,12 @@ def log_lines(hr: dict, explicit: bool) -> list:
     if skipped or explicit or log_view.get("skipped_ignored", 0):
         lines += section(counted("unread tables", len(skipped),
                                  log_view.get("skipped_ignored", 0)), skipped, "<<")
+
+    # Tables that were read and are not whole: a writer that wrote nothing, rows set aside.
+    notes = skipped_rows(log_view.get("notes") or {})
+    if notes or explicit or log_view.get("notes_ignored", 0):
+        lines += section(counted("incomplete tables", len(notes),
+                                 log_view.get("notes_ignored", 0)), notes, "<<")
 
     return lines
 
@@ -945,6 +971,118 @@ def render_command_lines(rows: list[dict], failed_only: bool = False,
     return "\n".join(lines + ["", summary])
 
 
+# Hosts named on one line of the failures-by-tool block before the rest are only counted.
+MAX_HOSTS_NAMED = 8
+
+
+def failures_by_tool(rows: list[dict], ignore: list | None = None) -> dict:
+    """tool -> {(set/command, exit code): [hosts]} for the commands that failed, across hosts.
+
+    By tool because on a fleet a broken tool fails the same way on every machine, and per host
+    that is one line repeated a hundred times. A command running a packaged binary has no tool
+    (the Outcome leaves it null), so it is grouped under its own name.
+    """
+    patterns = ignore or []
+    grouped: dict = {}
+    for row in rows:
+        if not command_failed(row):
+            continue
+        if ignores.matches_any(ignores.command_names(row.get("command_set"), row.get("command")),
+                               patterns):
+            continue
+        tool = row.get("tool") or row.get("command") or "?"
+        what = f"{row.get('command_set') or ''}/{row.get('command') or ''}"
+        key = (what, _outcome.exit_hex(row.get("exit_code", "")))
+        grouped.setdefault(tool, {}).setdefault(key, []).append(row.get("computer_name") or "?")
+    return grouped
+
+
+def render_failures_by_tool(rows: list[dict], ignore: list | None = None) -> str:
+    """The failed commands of every host, one block per tool, most widespread first."""
+    grouped = failures_by_tool(rows, ignore)
+    if not grouped:
+        return ""
+
+    def hosts_of(commands: dict) -> set:
+        return {host for hosts in commands.values() for host in hosts}
+
+    every = set().union(*(hosts_of(commands) for commands in grouped.values()))
+    failures = sum(len(hosts) for commands in grouped.values() for hosts in commands.values())
+    lines = [f"failures by tool ({failures} failed command(s) on {len(every)} host(s))"]
+    for tool in sorted(grouped, key=lambda name: (-len(hosts_of(grouped[name])), name)):
+        commands = grouped[tool]
+        lines.append(f"  {tool}: {len(hosts_of(commands))} host(s)")
+        for (what, code), hosts in sorted(commands.items(), key=lambda item: -len(item[1])):
+            names = sorted(set(hosts))
+            shown = ", ".join(names[:MAX_HOSTS_NAMED])
+            more = f", +{len(names) - MAX_HOSTS_NAMED} more" if len(names) > MAX_HOSTS_NAMED else ""
+            lines.append(f"    {what} exit {code} on {len(names)}: {shown}{more}")
+    return "\n".join(lines)
+
+
+_QUOTED_RE = re.compile(r"'[^']*'|\"[^\"]*\"")
+_GUID_RE = re.compile(r"\{[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}\}")
+
+
+def message_pattern(message: str) -> str:
+    """A message with what names one file or one volume starred out: quoted text and GUIDs.
+
+    Error codes and their text are kept: 'Could not open X [0x800704b0]' and the same line with
+    another code are two different findings.
+    """
+    return _GUID_RE.sub("{*}", _QUOTED_RE.sub("'*'", message))
+
+
+def log_family(label: str, host: str) -> str:
+    """A log's name as every host shares it: no archive directory, no host, no run stamp."""
+    name = os.path.basename(label.replace("\\", "/"))
+    if host:
+        name = name.replace(host, "<host>")
+    return re.sub(r"_\d{8}_\d{6}(?=\.)", "", name)
+
+
+def messages_by_text(reports: list, view: str) -> dict:
+    """pattern -> {'hosts', 'logs', 'count'} for one message view, across hosts.
+
+    By text because a fleet says the same thing on every machine: the unreadable CD-ROM is one
+    line on each of thirteen logs of each host, and read a host at a time it hides the message
+    only two machines logged.
+    """
+    grouped: dict = {}
+    for hr in reports:
+        for message in hr.get(view, {}).get("messages", []):
+            entry = grouped.setdefault(message_pattern(message["message"]),
+                                       {"hosts": set(), "logs": set(), "count": 0})
+            entry["hosts"].add(hr["host"])
+            entry["logs"].add(log_family(message["log"], hr["host"]))
+            entry["count"] += 1
+    return grouped
+
+
+def render_messages_by_text(reports: list, view: str, width: int = 2 * MAX_WIDTH) -> str:
+    """The messages of one level across every host, the most widespread first; '' when none."""
+    grouped = messages_by_text(reports, view)
+    if not grouped:
+        return ""
+
+    every = set().union(*(entry["hosts"] for entry in grouped.values()))
+    total = sum(entry["count"] for entry in grouped.values())
+    lines = [f"{view} by message ({total} message(s), {len(grouped)} distinct, "
+             f"on {len(every)} of {len(reports)} host(s))"]
+    ordered = sorted(grouped.items(),
+                     key=lambda item: (-len(item[1]["hosts"]), -item[1]["count"], item[0]))
+    for pattern, entry in ordered:
+        text = pattern if len(pattern) <= width else pattern[:width - 3] + "..."
+        lines.append(f"  {len(entry['hosts'])} host(s), {entry['count']}x: {text}")
+        logs = sorted(entry["logs"])
+        hosts = sorted(entry["hosts"])
+        where = [f"in {', '.join(logs)}" if len(logs) <= 3 else f"in {len(logs)} logs"]
+        if len(hosts) <= MAX_HOSTS_NAMED:
+            where.append(f"on {', '.join(hosts)}")
+        lines.append(f"      {'; '.join(where)}")
+    return "\n".join(lines)
+
+
 def _extra(sealed: dict, directory: str) -> list | None:
     """The 'extra_dirs' for one run: where its sidecars were unsealed, if any were."""
     found = sealed.get(directory)
@@ -1081,7 +1219,8 @@ def unsealed_sidecar_dirs(dirs: list, work: str, private_key=None, cms_backend=N
                           refresh: bool = False) -> dict:
     """The plain sidecars of every sealed collection in 'dirs'; map run dir -> where they are.
 
-    A collection arrives with its Outcome, Outlines and log each sealed into a '.7z.p7b', and
+    A collection arrives with its Outcome, Outlines and log each sealed ('.json.p7b' for the
+    JSON files since 10.4.1, '.7z.p7b' otherwise), and
     without them a report can say almost nothing: not the machine's name, not which command
     failed. Each sealed one is put in the work dir, never beside the collection: a report only
     reads, and must leave what it reads as it was.
@@ -1114,9 +1253,11 @@ def unsealed_sidecar_dirs(dirs: list, work: str, private_key=None, cms_backend=N
                     shutil.copy(plain, os.path.join(target, name))
                 continue
 
-            if seven is None:
+            # A '.json.p7b' holds the JSON itself: only a '.7z.p7b' needs 7-Zip.
+            needs_7z = ingest.sealed_in_7z(path)
+            if needs_7z and seven is None:
                 seven = sevenzip.find_7z() or ""
-            if not seven:
+            if needs_7z and not seven:
                 # Not fatal: the views that read ORC's own files go quiet, the rest still print.
                 print(f"cannot unseal '{os.path.basename(path)}': 7z.exe not found")
                 continue
@@ -1209,6 +1350,8 @@ def fleet_problems(records: list, reported: set) -> list[tuple[str, str, str]]:
             dataset = _fleet.dataset_of(row, record.where)
             if row.get("status") == "failed":
                 problems.append((host, "failed", f"ingest failed: {row.get('error', '')}"))
+            elif row.get("status") == _fleet.ABSENT:
+                problems.append((host, _fleet.ABSENT, "absent: expected, no collection found"))
             elif not os.path.isdir(dataset):
                 problems.append((host, "missing", f"dataset missing: {dataset} "
                                                   f"(re-run orca fleet)"))
@@ -1217,7 +1360,11 @@ def fleet_problems(records: list, reported: set) -> list[tuple[str, str, str]]:
 
 def coverage_gaps(records: list, ignore: list | None = None) -> dict[str, list[str]]:
     """host -> its gaps as coverage.csv words them ('missing DNS_records', 'skipped autoruns'),
-    less the tables 'ignore' passes over."""
+    less the tables 'ignore' passes over.
+
+    The per-host view, for the JSON: the text report groups the same rows by table instead
+    (gaps_by_table), and fleet/.orca/coverage.csv keeps every row.
+    """
     gaps: dict[str, list[str]] = {}
     for record in records:
         for row in record.coverage:
@@ -1228,41 +1375,95 @@ def coverage_gaps(records: list, ignore: list | None = None) -> dict[str, list[s
     return gaps
 
 
-def ignored_gaps(records: list, ignore: list | None) -> dict[str, int]:
-    """host -> how many of its gaps 'ignore' passed over, so the fleet block can say so."""
-    counts: dict[str, int] = {}
+def gaps_by_table(records: list, ignore: list | None = None) -> dict[str, dict[str, set]]:
+    """table -> status -> the hosts with that gap, less the tables 'ignore' passes over.
+
+    By table, not by host: 'missing' means another host produced the table, so a fleet of
+    different machines gives most hosts the same few 'missing' gaps, and a line per host
+    repeated them until the gaps that mattered were lost among them.
+    """
+    grouped: dict[str, dict[str, set]] = {}
     for record in records:
         for row in record.coverage:
-            if ignores.matches(row.get("table", ""), ignore or []):
-                host = row.get("OrcComputerName", "")
-                counts[host] = counts.get(host, 0) + 1
-    return counts
+            table = row.get("table", "")
+            if ignores.matches(table, ignore or []):
+                continue
+            grouped.setdefault(table, {}).setdefault(row.get("status", ""), set()).add(
+                row.get("OrcComputerName", ""))
+    return grouped
+
+
+def ignored_gap_tables(records: list, ignore: list | None) -> set:
+    """The tables with a gap that 'ignore' passed over, so the fleet block can count them."""
+    return {row.get("table", "") for record in records for row in record.coverage
+            if ignores.matches(row.get("table", ""), ignore or [])}
+
+
+def ingested_host_count(records: list) -> int:
+    """The hosts that gave a dataset: the only ones a table can be missing from. Expected hosts
+    that are absent and failed ingests are left out, as on the 'fleet:' line."""
+    return sum(1 for record in records for row in record.hosts
+               if row.get("status") not in (_fleet.ABSENT, "failed"))
+
+
+def status_order(status: str) -> tuple:
+    """A table collected but not fully read (skipped, no header, rows set aside) says more than
+    one another host happened to produce: 'missing' comes last."""
+    return (status == "missing", status)
+
+
+def table_order(item: tuple) -> tuple:
+    """Tables with a gap other than 'missing' first, then by name."""
+    table, statuses = item
+    return (set(statuses) == {"missing"}, table)
+
+
+def gap_clause(status: str, hosts: set, ingested: int) -> str:
+    """'no header on 2: A, B', or past MAX_HOSTS_NAMED only the count, 'missing on 52 of 59
+    host(s)': a list that long is read as a number anyway."""
+    if len(hosts) <= MAX_HOSTS_NAMED:
+        return f"{status} on {len(hosts)}: {', '.join(sorted(hosts))}"
+
+    return f"{status} on {len(hosts)} of {ingested} host(s)"
+
+
+def render_coverage_gaps(records: list, ignore: list | None = None) -> list[str]:
+    """The fleet's coverage gaps, a line per table and a clause per status.
+
+    The heading is kept when every table was ignored: it is the only record that something was
+    passed over. Per-host detail is in the JSON ('coverage_gaps') and fleet/.orca/coverage.csv.
+    """
+    grouped = gaps_by_table(records, ignore)
+    passed = len(ignored_gap_tables(records, ignore))
+    if not grouped and not passed:
+        return []
+
+    kept = len(grouped)
+    tables = f"{kept} table(s)" if not passed else \
+        f"{kept} of {kept + passed} table(s), {passed} ignored"
+    lines = [f"  coverage gaps ({tables}):"]
+    ingested = ingested_host_count(records)
+    for table, statuses in sorted(grouped.items(), key=table_order):
+        clauses = [gap_clause(status, statuses[status], ingested)
+                   for status in sorted(statuses, key=status_order)]
+        lines.append(f"    {table}: {'; '.join(clauses)}")
+    return lines
 
 
 def render_fleet_block(records: list, reported: set, ignore: list | None = None) -> str:
-    """The fleet's own say, before the hosts: how many answered, who did not, and the gaps.
-
-    A host whose every gap was ignored keeps its line, with nothing but the count: the line is
-    the only record that something was passed over.
-    """
+    """The fleet's own say, before the hosts: how many answered, who did not, and the gaps."""
     problems = fleet_problems(records, reported)
-    gaps = coverage_gaps(records, ignore)
-    passed = ignored_gaps(records, ignore)
     lines = []
     for record in records:
-        total = len(record.hosts)
+        absent = sum(1 for row in record.hosts if row.get("status") == _fleet.ABSENT)
+        total = len(record.hosts) - absent
         failed = sum(1 for row in record.hosts if row.get("status") == "failed")
-        lines.append(f"fleet: {total} collection(s), {total - failed} ingested, {failed} failed  "
-                     f"({record.where})")
+        expected = f", {absent} expected host(s) absent" if absent else ""
+        lines.append(f"fleet: {total} collection(s), {total - failed} ingested, {failed} failed"
+                     f"{expected}  ({record.where})")
     for host, _kind, message in problems:
         lines.append(f"  {host}: {message}")
-    if gaps or passed:
-        lines.append("  coverage gaps:")
-        for host in sorted(set(gaps) | set(passed)):
-            kept = gaps.get(host, [])
-            shown = ", ".join(kept[:6]) + (", ..." if len(kept) > 6 else "")
-            count = counted("", len(kept), passed.get(host, 0)).strip()
-            lines.append(f"    {host}: {shown} {count}" if shown else f"    {host}: {count}")
+    lines += render_coverage_gaps(records, ignore)
     return "\n".join(lines)
 
 
@@ -1298,8 +1499,7 @@ def holds_outcome(directory: str) -> bool:
     if ingest.find_outcome_jsons(directory):
         return True
 
-    suffix = OUTCOME_SUFFIX.lower() + ingest.SEALED_SUFFIX
-    return any(os.path.basename(path).lower().endswith(suffix)
+    return any((ingest.sealed_name(path) or "").lower().endswith(OUTCOME_SUFFIX.lower())
                for path in ingest.sealed_sidecars(directory))
 
 
@@ -1387,8 +1587,11 @@ def run_report(paths, views=None, one_line=False, as_json=False, list_commands=F
                failed_only=False, private_key=None, cms_backend=None, work_dir=None,
                refresh=False, ignore_file=None, ignore_patterns=None, recurse=False,
                context=None, engine_name="duckdb", password=None, at_input=False,
-               strict=False, jobs=None) -> None:
+               strict=False, jobs=None, summary=False) -> None:
     """Report on every collection in every directory given.
+
+    'summary' keeps what is said about the hosts together - the fleet block, the failures by
+    tool, the messages by text - and leaves the per-host blocks out.
 
     A report reads datasets. A collection is handed to ingest first - or its current dataset
     reused - as diff, merge and getthis do, so the logs inside its archives and the Outcome it
@@ -1437,7 +1640,11 @@ def run_report(paths, views=None, one_line=False, as_json=False, list_commands=F
         # The same rows 'orca report outcome' writes to parquet, so the text and the table can
         # never disagree - and no engine is needed to print them.
         paths = [run.outcome_path for run in runs if run.outcome_path]
-        print(render_command_lines(_outcome.command_rows_from(paths), failed_only, ignore))
+        command_rows = _outcome.command_rows_from(paths)
+        print(render_command_lines(command_rows, failed_only, ignore))
+        by_tool = render_failures_by_tool(command_rows, ignore) if len(paths) > 1 else ""
+        if by_tool:
+            print("\n" + by_tool)
         without = [run.directory for run in runs if not run.outcome_path]
         if without:
             # Named, not raised: one machine missing an Outcome must not cost you the other
@@ -1481,7 +1688,19 @@ def run_report(paths, views=None, one_line=False, as_json=False, list_commands=F
     # empty, and the default report leaves the empty ones out.
     explicit = bool(views)
     blocks = [render_fleet_block(fleets, reported, ignore)] if fleets else []
-    blocks += [render_human(r, views, explicit, context) for r in reports]
+    # Before the hosts: on a fleet what fails everywhere is the first thing to read, and the
+    # per-host blocks below repeat it a host at a time.
+    outcome_paths = [run.outcome_path for run in runs if run.outcome_path]
+    if len(outcome_paths) > 1 and (not views or "outcome" in expand_views(views)):
+        by_tool = render_failures_by_tool(_outcome.command_rows_from(outcome_paths), ignore)
+        blocks += [by_tool] if by_tool else []
+    if len(reports) > 1:
+        by_text = [render_messages_by_text(reports, view)
+                   for view in MESSAGE_VIEWS if view in expand_views(views)]
+        blocks += [block for block in by_text if block]
+    # One host has nothing said across hosts: its own block is the summary.
+    if not summary or len(reports) < 2:
+        blocks += [render_human(r, views, explicit, context) for r in reports]
     if failed:
         blocks.append("\n".join(failure_lines(failed)))
     print("\n\n".join(blocks))

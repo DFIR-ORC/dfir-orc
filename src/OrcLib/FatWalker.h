@@ -63,6 +63,11 @@ public:
     typedef std::vector<LongFilename> LongFilenameList;
     typedef std::map<UCHAR, LongFilenameList> LongFilenamesByChecksums;
 
+    static HRESULT BruteForceDeletedEntryFirstChar(
+        const FatFile83&,
+        const LongFilenamesByChecksums& longFileNameByChecksums,
+        UCHAR& checksum);
+
 private:
     HRESULT ReadRootDirectory(CBinaryBuffer& buffer, DWORD size);
     HRESULT ReadClusterChain(const FatTable::ClusterChain& clusterChain, CBinaryBuffer& buffer);
@@ -82,10 +87,6 @@ private:
         bool& bLFN,
         bool& bIsSpecial);
 
-    HRESULT BruteForceDeletedEntryFirstChar(
-        const FatFile83&,
-        const LongFilenamesByChecksums& longFileNameByChecksums,
-        UCHAR& checksum) const;
     HRESULT PrintFileEntry(const FatFileEntry& fileEntry) const;
 
 private:

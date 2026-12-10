@@ -102,7 +102,7 @@ HRESULT Main::USNRecordInformation(
 
         if (!config.bCompactForm)
         {
-            output.WriteString(szFullName);
+            output.WriteString(VolumeRelativeName(szFullName, volreader->ShortVolumeName()));
         }
         else
         {
@@ -210,6 +210,7 @@ HRESULT Main::Run()
                 continue;
             }
 
+            // Critical although the loop goes on: a volume that is not walked must always be raised
             Log::Critical(L"Failed to init walk for volume '{}' [{}]", loc->GetLocation(), SystemError(hr));
             continue;
         }

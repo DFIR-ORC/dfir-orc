@@ -62,7 +62,7 @@ inline BufferView MakeBufferView(const wchar_t* buffer)
 template <typename T>
 inline BufferView MakeBufferView(const T& buffer)
 {
-    return BufferView(reinterpret_cast<const uint8_t*>(buffer.data()), buffer.size() * sizeof(T::value_type));
+    return BufferView(reinterpret_cast<const uint8_t*>(buffer.data()), buffer.size() * sizeof(typename T::value_type));
 }
 
 //
@@ -84,7 +84,7 @@ inline StringView MakeStringView(const wchar_t* buffer)
 template <typename T>
 inline StringView MakeStringView(const T& buffer)
 {
-    return StringView(reinterpret_cast<const char*>(buffer.data()), buffer.size() * sizeof(T::value_type));
+    return StringView(reinterpret_cast<const char*>(buffer.data()), buffer.size() * sizeof(typename T::value_type));
 }
 
 //
@@ -107,7 +107,8 @@ template <typename T>
 inline WStringView MakeWStringView(const T& buffer)
 {
     return WStringView(
-        reinterpret_cast<const wchar_t*>(buffer.data()), buffer.size() * sizeof(T::value_type) / sizeof(wchar_t));
+        reinterpret_cast<const wchar_t*>(buffer.data()),
+        buffer.size() * sizeof(typename T::value_type) / sizeof(wchar_t));
 }
 
 template <typename T = uint8_t, typename ContainerT>

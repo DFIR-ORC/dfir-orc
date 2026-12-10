@@ -130,7 +130,7 @@ protected:
         }
         catch (...)
         {
-            assert(nullptr);
+            assert(false);
             return Traits::eof();
         }
 
@@ -158,7 +158,7 @@ protected:
         }
         catch (...)
         {
-            assert(nullptr);
+            assert(false);
             return 0;
         }
 

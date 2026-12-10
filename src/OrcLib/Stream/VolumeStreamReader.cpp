@@ -5,8 +5,6 @@
 //
 // Author(s): fabienfl (ANSSI)
 //
-#pragma once
-
 #include "VolumeStreamReader.h"
 
 #include "VolumeReader.h"

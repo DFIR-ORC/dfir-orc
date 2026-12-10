@@ -6,8 +6,6 @@
 // Author(s): fabienfl
 //
 
-#pragma once
-
 #include "Log/SpdlogLogger.h"
 
 #include "Text/Iconv.h"

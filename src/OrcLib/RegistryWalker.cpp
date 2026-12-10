@@ -35,6 +35,10 @@ size_t AllocatedCellSize(DWORD blockSize)
     return static_cast<size_t>(0u - blockSize);
 }
 
+// Windows nests subkey lists one level deep ('ri' of 'li'/'lf'/'lh'). The bound keeps the recursion on
+// a chain of distinct crafted 'ri' cells from exhausting the stack.
+constexpr DWORD kMaxSubkeyListDepth = 8;
+
 }  // namespace
 
 RegistryValue::RegistryValue(
@@ -300,7 +304,13 @@ HRESULT RegistryHive::LoadHive(ByteStream& HiveStream)
 
         if (ulTmp == 0)
         {
-            Log::Error("Read error, aborting read operation");
+            // A hive shorter than its size must fail: returning the read's S_OK left the walk without a hive
+            if (SUCCEEDED(hr))
+            {
+                hr = HRESULT_FROM_WIN32(ERROR_HANDLE_EOF);
+            }
+
+            Log::Error("Read error, aborting read operation (read: {}/{}) [{}]", ulRead, ulSize, SystemError(hr));
             free(m_pHiveBuffer);
             m_pHiveBuffer = nullptr;
             m_ulHiveBufferSize = 0LL;
@@ -828,7 +838,8 @@ HRESULT RegistryHive::ParseLfLh(
     LF_LH_Header* const pLfLhHeader,
     std::vector<RegistryKey*>& CurrentKeySet,
     RegistryKey* const CurrentKey,
-    DWORD* pSubKeyCount)
+    DWORD* pSubKeyCount,
+    std::unordered_set<const void*>& visitedCells)
 {
     HRESULT hr = S_OK;
     DWORD dwCount;
@@ -897,6 +908,15 @@ HRESULT RegistryHive::ParseLfLh(
                 continue;
             }
 
+            if (!visitedCells.insert(pCurrentSubKeyHeader).second)
+            {
+                Log::Debug(
+                    "Key '{}': lf/lh hash record points to an already visited key (offset: {:#x})",
+                    CurrentKey->GetKeyName(),
+                    pCurrentHashRecord.OffsetToKeyHeader);
+                continue;
+            }
+
             std::string ClassName;
             if (bHasClassName)
             {
@@ -956,7 +976,9 @@ HRESULT RegistryHive::ParseLiRi(
     LI_RI_Header* const pRiLiHeader,
     std::vector<RegistryKey*>& CurrentKeySet,
     RegistryKey* const CurrentKey,
-    DWORD* pSubKeyCount)
+    DWORD* pSubKeyCount,
+    std::unordered_set<const void*>& visitedCells,
+    DWORD depth)
 {
     HRESULT hr = S_OK;
     DWORD dwCount, i;
@@ -997,10 +1019,21 @@ HRESULT RegistryHive::ParseLiRi(
 
         DataHeader* pHeader = (DataHeader*)FixOffset(pRiLiHeader->Records[i].OffsetToKeyHeader);
 
+        if (!visitedCells.insert(pHeader).second)
+        {
+            Log::Debug(
+                "Key '{}': li/ri record points to an already visited cell (offset: {:#x})",
+                CurrentKey->GetKeyName(),
+                pRiLiHeader->Records[i].OffsetToKeyHeader);
+            continue;
+        }
+
         // Check if subkey list is of type LF/LH
         if (!_strnicmp((CHAR*)pHeader->Data, "lh", 2) || !_strnicmp((CHAR*)pHeader->Data, "lf", 2))
         {
-            if (FAILED(hr = ParseLfLh((LF_LH_Header* const)pHeader, CurrentKeySet, CurrentKey, pSubKeyCount)))
+            if (FAILED(
+                    hr =
+                        ParseLfLh((LF_LH_Header* const)pHeader, CurrentKeySet, CurrentKey, pSubKeyCount, visitedCells)))
             {
                 Log::Debug(
                     "Key '{}': failed to parse lf/lh subkey list [{}]", CurrentKey->GetKeyName(), SystemError(hr));
@@ -1009,7 +1042,26 @@ HRESULT RegistryHive::ParseLiRi(
         // Check if subkey list is of type LI/RI
         else if (!_strnicmp((CHAR*)pHeader->Data, "li", 2) || !_strnicmp((CHAR*)pHeader->Data, "ri", 2))
         {
-            hr = ParseLiRi((LI_RI_Header* const)pHeader, CurrentKeySet, CurrentKey, pSubKeyCount);
+            if (depth >= kMaxSubkeyListDepth)
+            {
+                Log::Debug(
+                    "Key '{}': li/ri subkey lists nested deeper than {} levels (offset: {:#x})",
+                    CurrentKey->GetKeyName(),
+                    kMaxSubkeyListDepth,
+                    pRiLiHeader->Records[i].OffsetToKeyHeader);
+                CurrentKey->SetHasNonResidentSubkeys();
+                continue;
+            }
+
+            hr = ParseLiRi(
+                (LI_RI_Header* const)pHeader, CurrentKeySet, CurrentKey, pSubKeyCount, visitedCells, depth + 1);
+            if (FAILED(hr))
+            {
+                Log::Debug(
+                    "Key '{}': failed to parse nested li/ri subkey list [{}]",
+                    CurrentKey->GetKeyName(),
+                    SystemError(hr));
+            }
         }
         // Check if subkey list is of type NK
         else if (!_strnicmp((CHAR*)pHeader->Data, "nk", 2))
@@ -1081,7 +1133,10 @@ HRESULT RegistryHive::ParseLiRi(
     return S_OK;
 }
 
-HRESULT RegistryHive::ParseNks(RegistryKey* const CurrentKey, std::vector<RegistryKey*>& CurrentKeySet)
+HRESULT RegistryHive::ParseNks(
+    RegistryKey* const CurrentKey,
+    std::vector<RegistryKey*>& CurrentKeySet,
+    std::unordered_set<const void*>& visitedCells)
 {
     HRESULT hr = S_OK;
     DWORD dwCount;
@@ -1108,13 +1163,22 @@ HRESULT RegistryHive::ParseNks(RegistryKey* const CurrentKey, std::vector<Regist
 
     pHeader = (DataHeader*)FixOffset(pCurrentKeyHeader->OffsetToLFHeader);
 
+    if (!visitedCells.insert(pHeader).second)
+    {
+        Log::Debug(
+            "Key '{}': subkey-list cell was already parsed for another key (offset: {:#x})",
+            CurrentKey->GetKeyName(),
+            pCurrentKeyHeader->OffsetToLFHeader);
+        return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+    }
+
     if (!_strnicmp((CHAR*)pHeader->Data, "lh", 2) || !_strnicmp((CHAR*)pHeader->Data, "lf", 2))
     {
-        hr = ParseLfLh((LF_LH_Header* const)pHeader, CurrentKeySet, CurrentKey, &dwCount);
+        hr = ParseLfLh((LF_LH_Header* const)pHeader, CurrentKeySet, CurrentKey, &dwCount, visitedCells);
     }
     else if (!_strnicmp((CHAR*)pHeader->Data, "li", 2) || !_strnicmp((CHAR*)pHeader->Data, "ri", 2))
     {
-        hr = ParseLiRi((LI_RI_Header* const)pHeader, CurrentKeySet, CurrentKey, &dwCount);
+        hr = ParseLiRi((LI_RI_Header* const)pHeader, CurrentKeySet, CurrentKey, &dwCount, visitedCells, 0);
     }
     else
     {
@@ -1282,6 +1346,9 @@ HRESULT RegistryHive::Walk(
 
     std::vector<RegistryKey*> CurrentKeySet;
     CurrentKeySet.push_back(RootKeyRegistryKey);
+
+    std::unordered_set<const void*> visitedCells;
+    visitedCells.insert(pRegKey);
     auto keySetGuard = Guard::CreateScopeGuard([&CurrentKeySet]() {
         for (RegistryKey* pKey : CurrentKeySet)
             delete pKey;
@@ -1314,7 +1381,7 @@ HRESULT RegistryHive::Walk(
         if (pParentKey != nullptr)
             pParentKey->IncrementSubKeysSeenCount();
 
-        if ((hr = ParseNks(CurrentKey, CurrentKeySet)) != S_OK)
+        if ((hr = ParseNks(CurrentKey, CurrentKeySet, visitedCells)) != S_OK)
         {
             Log::Debug("Error during parsing of '{}' subkeys", CurrentKey->GetKeyName());
         }

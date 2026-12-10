@@ -82,6 +82,24 @@ class TestRunFleet(unittest.TestCase):
                 fleet.run_fleet(d)
             self.assertIn("no collection", str(caught.exception))
 
+    def test_the_error_names_the_subdirectory_holding_the_collections(self):
+        """A run delivered into '<run>\\output', with datasets already beside it: the datasets
+        hold a copy of their Outcome and archives and are not offered as collections."""
+        with tempfile.TemporaryDirectory() as d:
+            output = os.path.join(d, "output")
+            os.makedirs(output)
+            with open(os.path.join(output, "ORC_A_Outcome.json.7z.p7b"), "wb") as f:
+                f.write(b"sealed")
+            dataset = os.path.join(d, "a.lab_20260101_000000")
+            os.makedirs(layout.orca_dir(dataset))
+            write_collection(dataset, "ORC_A", "a.lab", "ORC_A_General.7z")
+
+            with seven_zip(), self.assertRaises(RuntimeError) as caught, \
+                    redirect_stdout(io.StringIO()):
+                fleet.run_fleet(d)
+            self.assertIn(f"there is one in '{output}'", str(caught.exception))
+            self.assertNotIn(dataset, str(caught.exception))
+
     def test_a_sealed_fleet_is_unsealed_before_it_is_grouped(self):
         """Review Focus 6: grouping first would find no Outcome and one unnamed collection."""
         with tempfile.TemporaryDirectory() as d:
@@ -108,6 +126,37 @@ class TestRunFleet(unittest.TestCase):
             # A fleet's datasets go under 'hosts', so its top level stays a few entries.
             self.assertEqual({call.kwargs["group"] for call in ens.call_args_list}, {"hosts"})
 
+    def test_a_sealed_fleet_given_out_keeps_its_unsealed_outcomes(self):
+        """Every host of an encrypted fleet with --out failed on its own Outcome ('No such
+        file'): each host's ingest moves the scratch base to --out, which cleared the scratch the
+        Outcomes had just been unsealed into."""
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as out:
+            with open(os.path.join(d, "ORC_A_Outcome.json.7z.p7b"), "wb") as f:
+                f.write(b"sealed")
+            with open(os.path.join(d, "ORC_A_General.7z.p7b"), "wb") as f:
+                f.write(b"x")
+
+            def unseal(sealed, target, seven, private_key=None, cms_backend=None):
+                write_collection(os.path.dirname(target), "ORC_A", "a.lab", "ORC_A_General.7z.p7b")
+                return target
+
+            seen = []
+
+            def ingest_like(src, out_dir, **kw):
+                fleet.scratch.use(out_dir)  # what ingest.run_ingest does first
+                seen.append(os.path.exists(kw["collection"].outcome_path))
+                return os.path.join(out, "ds")
+
+            self.addCleanup(fleet.scratch.use, None)
+            with seven_zip(), mock.patch.object(fleet.ingest, "unseal_one", unseal), \
+                    mock.patch.object(fleet.cache, "ensure_dataset", side_effect=ingest_like), \
+                    mock.patch.object(fleet, "write_database", return_value=True), \
+                    redirect_stdout(io.StringIO()):
+                code = fleet.run_fleet(d, out)
+
+            self.assertEqual(code, 0)
+            self.assertEqual(seen, [True])
+
     def test_a_second_run_ingests_only_what_changed(self):
         """Spec test 8: resume is the cache doing its job, host by host."""
         with tempfile.TemporaryDirectory() as d:
@@ -130,7 +179,8 @@ class TestRunFleet(unittest.TestCase):
                     f.write(b"more")
                 fleet.run_fleet(d)
 
-            self.assertEqual(calls, ["a.lab", "b.lab", "b.lab"])
+            # Sorted: hosts run side by side and finish in either order.
+            self.assertEqual(sorted(calls), ["a.lab", "b.lab", "b.lab"])
 
 
 class TestCoverage(unittest.TestCase):
@@ -174,6 +224,29 @@ class TestCoverage(unittest.TestCase):
             rows = self._read(os.path.join(where, "coverage.csv"))
             self.assertEqual(rows, [{"OrcComputerName": "a.lab", "table": "USNInfo",
                                      "status": "skipped"}])
+
+    def test_an_incomplete_table_is_a_gap_by_its_note_and_listed_first(self):
+        """The XP hosts of 10.4.1-005 wrote no header for any table: present, so never
+        'missing', and nothing in the fleet's record said so."""
+        with tempfile.TemporaryDirectory() as d:
+            a = os.path.join(d, "ds-a")
+            os.makedirs(a, exist_ok=True)
+            ca = ingest.Collection(os.path.join(d, "ORC_A_Outcome.json"), [], "a.lab", "{A}", "T")
+            result = fleet.FleetResult([(ca, a)], [])
+            ingest.write_notes([("NTFSInfo", ingest.HEADERLESS_NOTE),
+                                ("I30Info", "rows rejected: 1 kept in .orca\\rejected\\I30Info.csv")],
+                               a)
+
+            where = os.path.join(d, fleet.FLEET_DIR)
+            with mock.patch.object(fleet.layout, "table_names", return_value=["NTFSInfo"]), \
+                    mock.patch.object(fleet.layout, "skipped",
+                                      return_value={"USNInfo": "7z extract failed"}):
+                fleet.write_coverage(where, [ca], result)
+
+            rows = self._read(os.path.join(where, "coverage.csv"))
+            self.assertEqual([(r["table"], r["status"]) for r in rows],
+                             [("I30Info", "rows rejected"), ("NTFSInfo", "no header"),
+                              ("USNInfo", "skipped")])
 
     def test_hosts_csv_carries_the_denominator_including_failures(self):
         with tempfile.TemporaryDirectory() as d:
@@ -328,5 +401,102 @@ class TestCoverageLandsWithTheProducts(unittest.TestCase):
             self.assertFalse(os.path.exists(os.path.join(d, fleet.FLEET_DIR)))
 
 
+class TestParallelHosts(unittest.TestCase):
+    def ingest(self, d, hosts, jobs=None):
+        for stem, computer in (("ORC_A", "a.lab"), ("ORC_B", "b.lab"), ("ORC_C", "c.lab")):
+            write_collection(d, stem, computer, stem + "_General.7z")
+
+        def ensure(src, out, **kw):
+            if kw["collection"].computer_name == "b.lab":
+                raise RuntimeError("truncated archive")
+            print(f"ingested {kw['collection'].computer_name}")
+            return os.path.join(d, kw["collection"].computer_name)
+
+        out = io.StringIO()
+        with seven_zip(), mock.patch.object(fleet.cache, "ensure_dataset",
+                                            side_effect=ensure) as ens, \
+                mock.patch.object(fleet.os, "cpu_count", return_value=8), redirect_stdout(out):
+            collections, result, _keep = fleet.ingest_collections(d, hosts=hosts, jobs=jobs)
+        return collections, result, ens, out.getvalue()
+
+    def test_results_keep_the_order_of_the_collections(self):
+        with tempfile.TemporaryDirectory() as d:
+            collections, result, _ens, _out = self.ingest(d, hosts=3)
+            self.assertEqual([c.computer_name for c, _ in result.ingested], ["a.lab", "c.lab"])
+            self.assertEqual([(c.computer_name, why) for c, why in result.failed],
+                             [("b.lab", "truncated archive")])
+            self.assertEqual(len(collections), 3)
+
+    def test_every_host_shares_one_budget_of_workers(self):
+        with tempfile.TemporaryDirectory() as d:
+            _c, _r, ens, _out = self.ingest(d, hosts=2)
+            budgets = {id(call.kwargs["slots"]) for call in ens.call_args_list}
+            self.assertEqual(len(budgets), 1)
+            self.assertEqual(ens.call_args_list[0].kwargs["slots"].count, 8)
+            self.assertEqual({call.kwargs["jobs"] for call in ens.call_args_list}, {8})
+
+    def test_one_host_at_a_time_takes_every_worker(self):
+        with tempfile.TemporaryDirectory() as d:
+            _c, _r, ens, out = self.ingest(d, hosts=1, jobs=3)
+            self.assertEqual({(call.kwargs["jobs"], call.kwargs["slots"])
+                              for call in ens.call_args_list}, {(3, None)})
+            self.assertIn("host 2/3 (1 remaining): b.lab, ORC version unknown", out)
+
+    def test_a_host_s_lines_are_printed_together(self):
+        with tempfile.TemporaryDirectory() as d:
+            _c, _r, _ens, out = self.ingest(d, hosts=3)
+            lines = out.splitlines()
+            index = lines.index("host 1/3 (2 remaining): a.lab, ORC version unknown")
+            self.assertEqual(lines[index + 1], "ingested a.lab")
+            self.assertIn("hosts 3/3", out)
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestExpectedHosts(unittest.TestCase):
+    def _list(self, d, text):
+        path = os.path.join(d, "expected.txt")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+        return path
+
+    def test_one_name_per_line_without_comments_blanks_or_repeats(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = self._list(d, "# lab\nW2019\n\n  W2022  \nW2019\n")
+            self.assertEqual(fleet.read_expected(path), ["W2019", "W2022"])
+
+    def test_a_list_naming_no_host_is_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(RuntimeError):
+                fleet.read_expected(self._list(d, "# nothing\n\n"))
+
+    def test_a_short_name_matches_a_qualified_one_both_ways(self):
+        found = [ingest.Collection("o", [], "DOM-DC-W2008.dom2008.lab", "{A}", "T"),
+                 ingest.Collection("o", [], "w2019", "{B}", "T")]
+        self.assertEqual(fleet.absent_hosts(["dom-dc-w2008", "W2019.lab.local", "WXPSP2"],
+                                            found), ["WXPSP2"])
+        self.assertEqual(fleet.unexpected_collections(["W2019"], found),
+                         ["DOM-DC-W2008.dom2008.lab"])
+
+    def test_an_absent_host_is_recorded_and_fails_the_run(self):
+        """10.4.1-005: two machines of the list delivered nothing, and nothing said so."""
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as out:
+            src = os.path.join(d, "in")
+            os.makedirs(src)
+            write_collection(src, "ORC_A", "a.lab", "ORC_A_General.7z")
+            expected = self._list(d, "a\nb\n")
+
+            with seven_zip(), mock.patch.object(
+                    fleet.cache, "ensure_dataset",
+                    side_effect=lambda s, o, **kw: os.path.join(out, "ds")), \
+                    mock.patch.object(fleet, "write_database", return_value=True), \
+                    redirect_stdout(io.StringIO()) as printed:
+                code = fleet.run_fleet(src, out, expect=expected)
+
+            self.assertEqual(code, 1)
+            self.assertIn("1 of 2 expected host(s) delivered; absent: b", printed.getvalue())
+            rows = fleet.read_hosts(os.path.join(out, fleet.FLEET_DIR))
+            self.assertEqual([(r["OrcComputerName"], r["status"]) for r in rows],
+                             [("a.lab", "ingested"), ("b", "absent")])

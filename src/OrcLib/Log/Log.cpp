@@ -10,32 +10,40 @@
 
 #include "Log.h"
 
+#include "Utils/AtomicSharedPtr.h"
+
 namespace Orc {
 namespace Log {
 
-std::shared_ptr<Logger>& DefaultLogger()
+namespace {
+
+AtomicSharedPtr<Logger>& DefaultLoggerSlot() noexcept
 {
-    static std::shared_ptr<Logger> instance;
-    return instance;
+    static AtomicSharedPtr<Logger> slot;  // function-local: initialised on first use, thread-safely
+    return slot;
+}
+
+}  // namespace
+
+std::shared_ptr<Logger> DefaultLogger()
+{
+    return DefaultLoggerSlot().load(std::memory_order_acquire);
 }
 
 void SetDefaultLogger(std::shared_ptr<Logger> instance)
 {
-    auto& pInstance = DefaultLogger();
-    pInstance = std::move(instance);
+    std::shared_ptr<Logger> previous = DefaultLoggerSlot().exchange(std::move(instance), std::memory_order_acq_rel);
+    // 'previous' is released here, outside the slot; callers that loaded it keep it alive until they return.
 }
 
-const SpdlogLogger::Ptr& Get(Facility id)
+SpdlogLogger::Ptr Get(Facility id)
 {
-    static SpdlogLogger::Ptr null_ptr;
-
-    auto& instance = DefaultLogger();
-    if (instance)
+    if (auto instance = DefaultLogger())
     {
         return instance->Get(id);
     }
 
-    return null_ptr;
+    return {};
 }
 
 }  // namespace Log

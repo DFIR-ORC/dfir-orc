@@ -14,6 +14,7 @@
       <value>SignedVerified</value>
       <value>SignedNotVerified</value>
       <value>SignedTampered</value>
+      <value>NotCheckedRemotePath</value>
     </enum>
     <enum name="Loaded">
       <value index="0x00">LSUndetermined</value>

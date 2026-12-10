@@ -54,9 +54,8 @@ public:
     Writer(Writer&& other) noexcept
     {
         std::swap(m_pTermination, other.m_pTermination);
-        wcscpy_s(m_szFileName, other.m_szFileName);
+        std::swap(m_szFileName, other.m_szFileName);
         std::swap(m_buffer, other.m_buffer);
-        std::swap(m_bufferUtf8, other.m_bufferUtf8);
         std::swap(m_Options, other.m_Options);
         std::swap(m_bBOMWritten, other.m_bBOMWritten);
         std::swap(m_pByteStream, other.m_pByteStream);
@@ -230,8 +229,6 @@ protected:
 
     WCHAR m_szFileName[ORC_MAX_PATH] = {0};
 
-    std::vector<char> m_bufferUtf8;
-
     bool m_bBOMWritten = false;
     std::shared_ptr<ByteStream> m_pByteStream = nullptr;
     bool m_bCloseStream = true;
@@ -272,6 +269,15 @@ protected:
         return S_OK;
     }
 
+    // Counted before the flush: the column text is in the buffer, so it belongs to the row even when the flush fails
+    // (#171). Left uncounted, the next values of the row took the format of the column before them, which made
+    // WriteEndOfLine throw and the walker drop the rest of the record. The flush error is still returned.
+    HRESULT CountColumnAndFlush()
+    {
+        AddColumnAndCheckNumbers();
+        return CheckAndFlushBuffer();
+    }
+
     template <typename T>
     HRESULT WriteColumn(T&& value)
     {
@@ -285,19 +291,19 @@ protected:
         }
 
         // All other types go through fmt
-        if (auto hr = FormatToBuffer(col->FormatColumn, std::forward<T>(value)); FAILED(hr))
+        if (auto hr = AppendToBuffer(col->FormatColumn, std::forward<T>(value)); FAILED(hr))
         {
             AbandonColumn();
             return hr;
         }
-        AddColumnAndCheckNumbers();
-        return S_OK;
+        return CountColumnAndFlush();
     }
 
     HRESULT WriteStringColumn(std::wstring_view value);
 
+    // Formats into the buffer without flushing it: a column writer counts its column first (CountColumnAndFlush)
     template <typename... Args>
-    HRESULT FormatToBuffer(std::wstring_view formatString, Args&&... args)
+    HRESULT AppendToBuffer(std::wstring_view formatString, Args&&... args)
     {
         try
         {
@@ -309,6 +315,17 @@ protected:
             return E_INVALIDARG;
         }
 
+        return S_OK;
+    }
+
+    template <typename... Args>
+    HRESULT FormatToBuffer(std::wstring_view formatString, Args&&... args)
+    {
+        if (HRESULT hr = AppendToBuffer(formatString, std::forward<Args>(args)...); FAILED(hr))
+        {
+            return hr;
+        }
+
         return CheckAndFlushBuffer();
     }
 
@@ -318,7 +335,7 @@ protected:
 
         auto pCol = static_cast<const Column*>(&m_Schema[m_dwColumnCounter]);
 
-        return FormatToBuffer(pCol->FormatColumn, std::forward<Args>(args)...);
+        return AppendToBuffer(pCol->FormatColumn, std::forward<Args>(args)...);
     }
 
     HRESULT AddColumnAndCheckNumbers();

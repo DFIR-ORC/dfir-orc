@@ -102,7 +102,10 @@ enum AuthenticodeStatus
     NotSigned,
     SignedVerified,
     SignedNotVerified,
-    SignedTampered
+    SignedTampered,
+    // The image path is not on a local drive: it was not opened, so neither checked nor collected. Last value so
+    // that SampleStatus merging keeps it over any other.
+    NotCheckedRemotePath
 };
 
 enum LoadStatus
@@ -170,10 +173,16 @@ public:
     // absent, so there is no file to open, hash or verify.
     bool IsImageMissing;
 
+    // Set when the image path may reach another machine (CheckLocalDrivePath): opening it as SYSTEM would authenticate
+    // to that host with the computer account. Nothing opens it: no signature check, no collection; it gets no
+    // Location nor Path, so GetThis is not given it.
+    bool IsPathRefused;
+
     SampleItem()
         : Status()
         , Type(STUndertermined)
-        , IsImageMissing(false) {};
+        , IsImageMissing(false)
+        , IsPathRefused(false) {};
 
     SampleItem(SampleItem&& other)
     {
@@ -183,6 +192,8 @@ public:
         other.Type = STUndertermined;
         IsImageMissing = other.IsImageMissing;
         other.IsImageMissing = false;
+        IsPathRefused = other.IsPathRefused;
+        other.IsPathRefused = false;
         std::swap(Location, other.Location);
         std::swap(FullPath, other.FullPath);
         std::swap(Path, other.Path);

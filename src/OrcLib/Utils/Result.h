@@ -25,7 +25,22 @@ concept not_void = !std::is_same_v<T, void>;
 template <typename T>
 concept error_input = std::is_same_v<T, std::errc> || std::is_same_v<T, std::error_code>;
 
-}
+template <typename T>
+inline constexpr bool is_expected_v = false;
+template <typename T, typename E>
+inline constexpr bool is_expected_v<std::expected<T, E>> = true;
+
+// A Result or std::expected argument: it is copied or moved by the copy/move constructors, never used to build the
+// value. Without this exclusion Result<bool>'s value constructors accept a Result<bool> lvalue (bool is constructible
+// from it through explicit operator bool) and the copy holds has_value(): an error becomes false, a stored false true.
+template <typename T>
+concept expected_input = is_expected_v<std::remove_cvref_t<T>> || requires(const std::remove_cvref_t<T>& t) {
+    typename std::remove_cvref_t<T>::expected_t;
+    requires std::derived_from<std::remove_cvref_t<T>, typename std::remove_cvref_t<T>::expected_t>;
+    requires is_expected_v<typename std::remove_cvref_t<T>::expected_t>;
+};
+
+}  // namespace detail
 
 template <typename T = void>
 struct [[nodiscard]] Result : std::expected<T, std::error_code>
@@ -37,17 +52,21 @@ struct [[nodiscard]] Result : std::expected<T, std::error_code>
     using std::expected<T, std::error_code>::expected;
 
     constexpr Result(Result<T>&& value) noexcept = default;
+    constexpr Result(const Result<T>& value) = default;
 
     template <typename U = T>
     constexpr Result(U&& value) noexcept
         requires(
-            !std::is_same_v<U, void> && std::is_convertible_v<U, T> && !detail::error_input<std::remove_cvref_t<U>>)
+            !std::is_same_v<U, void> && std::is_convertible_v<U, T> && !detail::error_input<std::remove_cvref_t<U>>
+            && !detail::expected_input<U>)
         : expected_t(std::forward<U>(value)) {};
 
     template <typename... Args>
     constexpr Result(Args&&... args) noexcept
-        requires (std::constructible_from<T, Args...>
-        && !(sizeof...(Args) == 1 && (detail::error_input<std::remove_cvref_t<Args>> || ...)))
+        requires(
+            std::constructible_from<T, Args...>
+            && !(sizeof...(Args) == 1 && (detail::error_input<std::remove_cvref_t<Args>> || ...))
+            && !(sizeof...(Args) == 1 && (detail::expected_input<Args> || ...)))
         : expected_t(std::in_place, std::forward<Args>(args)...)
     {
     }
@@ -61,6 +80,7 @@ struct [[nodiscard]] Result : std::expected<T, std::error_code>
         : std::expected<T, std::error_code>(std::move(unexpected)) {};
 
     constexpr Result& operator=(Result<T>&& value) noexcept = default;
+    constexpr Result& operator=(const Result<T>& value) = default;
 
     constexpr Result& operator=(const std::errc& ec) noexcept
     {

@@ -8,6 +8,7 @@
 
 #include "StdAfx.h"
 
+#include <limits>
 #include <sstream>
 
 #include "MFTRecord.h"
@@ -286,10 +287,49 @@ MftRecordAttribute::GetNonResidentInformation(const std::shared_ptr<VolumeReader
     if (pCurAttr->m_pHeader->Form.Nonresident.LowestVcn == 0)
         m_pNonResidentInfo->DataSize = pCurAttr->m_pHeader->Form.Nonresident.FileSize;
 
+    const ULONGLONG clusterSize = pVolReader->GetBytesPerCluster();
     while (pCurAttr != NULL)
     {
+        // A continuation's extents start at its lowest vcn, whatever came before: an extension record missing before
+        // it leaves a gap, kept as zeros so the extents after it stay at their offsets
+        const LONGLONG lowestVcn = pCurAttr->m_pHeader->Form.Nonresident.LowestVcn;
+        if (clusterSize != 0 && lowestVcn >= 0
+            && static_cast<ULONGLONG>(lowestVcn) <= (std::numeric_limits<ULONGLONG>::max)() / clusterSize)
+        {
+            const ULONGLONG start = static_cast<ULONGLONG>(lowestVcn) * clusterSize;
+            if (start < m_pNonResidentInfo->ExtentsSize)
+            {
+                Log::Error(
+                    "Skipped a continuation attribute overlapping the extents before it (lowest vcn: {}, expected: {})",
+                    lowestVcn,
+                    m_pNonResidentInfo->ExtentsSize / clusterSize);
+                pCurAttr = pCurAttr->m_pContinuationAttribute.lock();
+                continue;
+            }
+
+            if (start > m_pNonResidentInfo->ExtentsSize)
+            {
+                // No ReadReport on this branch: the gap is read as zeros, this line is all that tells it
+                const ULONGLONG gapSize = start - m_pNonResidentInfo->ExtentsSize;
+                Log::Error(
+                    "Missing extents before a continuation attribute, read as zeros (lowest vcn: {}, missing: {} "
+                    "bytes)",
+                    lowestVcn,
+                    gapSize);
+                m_pNonResidentInfo->ExtentsVector.push_back(MFTUtils::NonResidentAttributeExtent(
+                    0, gapSize, gapSize, m_pNonResidentInfo->ExtentsSize / clusterSize, true));
+                m_pNonResidentInfo->ExtentsSize = start;
+            }
+        }
+
         if (FAILED(hr = MFTUtils::GetAttributeNRExtents(pCurAttr->m_pHeader, *m_pNonResidentInfo, pVolReader)))
+        {
+            Log::Debug(
+                "Failed to decode the run list (lowest vcn: {}) [{}]",
+                pCurAttr->m_pHeader->Form.Nonresident.LowestVcn,
+                SystemError(hr));
             return NULL;
+        }
 
         auto contAttr = pCurAttr->m_pContinuationAttribute.lock();
         std::swap(pCurAttr, contAttr);
@@ -535,6 +575,10 @@ HRESULT MftRecordAttribute::GetStreams(
                     Log::Error("Failed to open UncompressNTFSStream [{}]", SystemError(hr));
                     return hr;
                 }
+                else if (hr == S_FALSE && baseRecord == nullptr)
+                {
+                    Log::Debug("Issues when opening compressed file without base record");
+                }
                 else if (hr == S_FALSE)
                 {
                     auto pFN = baseRecord->GetDefaultFileName();
@@ -573,16 +617,23 @@ HRESULT MftRecordAttribute::GetStreams(
         if (FAILED(hr = stream->Open()))
             return hr;
 
-        ULONGLONG ullBytesWritten = 0LL;
-        if (FAILED(
-                hr = stream->Write(
-                    ((PBYTE)m_pHeader) + m_pHeader->Form.Resident.ValueOffset,
-                    m_pHeader->Form.Resident.ValueLength,
-                    &ullBytesWritten)))
-            return hr;
-
-        if (ullBytesWritten != m_pHeader->Form.Resident.ValueLength)
+        const BufferView value = GetResidentValue(m_pHeader);
+        if (value.size() != m_pHeader->Form.Resident.ValueLength)
         {
+            Log::Debug("Invalid resident attribute: value out of its attribute");
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        }
+
+        ULONGLONG ullBytesWritten = 0LL;
+        if (FAILED(hr = stream->Write(const_cast<uint8_t*>(value.data()), value.size(), &ullBytesWritten)))
+        {
+            Log::Debug("Failed to copy the resident value [{}]", SystemError(hr));
+            return hr;
+        }
+
+        if (ullBytesWritten != value.size())
+        {
+            Log::Debug("Failed to copy the resident value (written: {})", ullBytesWritten);
             return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
         }
 
@@ -781,10 +832,16 @@ HRESULT BitmapAttribute::LoadBitField(const std::shared_ptr<VolumeReader>& volre
 
     if (m_pHeader->FormCode == RESIDENT_FORM)
     {
-        m_bitset = BitsetFromContainer<decltype(m_bitset)::block_type>(std::string_view(
-            reinterpret_cast<const char*>(
-                reinterpret_cast<const uint8_t*>(m_pHeader) + m_pHeader->Form.Resident.ValueOffset),
-            m_pHeader->Form.Resident.ValueLength));
+        // An empty view is legitimate only for a zero-length value, otherwise the value lies out of its attribute
+        const BufferView value = GetResidentValue(m_pHeader);
+        if (value.empty() && m_pHeader->Form.Resident.ValueLength != 0)
+        {
+            Log::Debug("Invalid $BITMAP: resident value out of its attribute");
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        }
+
+        m_bitset = BitsetFromContainer<decltype(m_bitset)::block_type>(
+            std::string_view(reinterpret_cast<const char*>(value.data()), value.size()));
 
         return S_OK;
     }
@@ -908,7 +965,11 @@ HRESULT ExtendedAttribute::CleanCachedData()
 
 REPARSE_POINT_TYPE_AND_FLAGS Orc::ReparsePointAttribute::GetReparsePointType(PATTRIBUTE_RECORD_HEADER pHeader)
 {
-    const BufferView value = GetResidentValue(pHeader);
+    return GetReparsePointType(GetResidentValue(pHeader));
+}
+
+REPARSE_POINT_TYPE_AND_FLAGS Orc::ReparsePointAttribute::GetReparsePointType(BufferView value)
+{
     if (value.size() < sizeof(REPARSE_POINT_ATTRIBUTE::TypeAndFlags))
         return (REPARSE_POINT_TYPE_AND_FLAGS)0L;
 
@@ -918,13 +979,12 @@ REPARSE_POINT_TYPE_AND_FLAGS Orc::ReparsePointAttribute::GetReparsePointType(PAT
 
 HRESULT ReparsePointAttribute::Parse()
 {
-    if (m_pHeader->FormCode != RESIDENT_FORM)
-        return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
-
-    m_Flags = GetReparsePointType(m_pHeader);
-
     // Bounded by the value, not the attribute record: the bytes after ValueLength are not reparse data.
-    const BufferView value = GetResidentValue(m_pHeader);
+    const BufferView value =
+        m_pHeader->FormCode == RESIDENT_FORM ? GetResidentValue(m_pHeader) : BufferView(m_nonResidentValue);
+
+    m_Flags = GetReparsePointType(value);
+
     if (value.size() < FIELD_OFFSET(REPARSE_POINT_ATTRIBUTE, Data))
     {
         Log::Debug("Forged $REPARSE_POINT: header out of bounds");
@@ -976,11 +1036,20 @@ HRESULT ReparsePointAttribute::CleanCachedData()
 }
 
 WOFReparseAttribute::WOFReparseAttribute(PATTRIBUTE_RECORD_HEADER pHeader, MFTRecord* pRecord, std::error_code& ec)
+    : WOFReparseAttribute(pHeader, pRecord, GetResidentValue(pHeader), ec)
+{
+}
+
+WOFReparseAttribute::WOFReparseAttribute(
+    PATTRIBUTE_RECORD_HEADER pHeader,
+    MFTRecord* pRecord,
+    BufferView value,
+    std::error_code& ec)
     : ReparsePointAttribute(pHeader, pRecord)
+    , m_provider(Ntfs::WofProviderType::kFile)
     , m_algorithm(Ntfs::WofAlgorithm::kUnknown)
 {
     // DataLength is read from disk: the WOF header it announces must lie inside the attribute value.
-    const BufferView value = GetResidentValue(Header());
     if (value.size() < FIELD_OFFSET(REPARSE_POINT_ATTRIBUTE, Data))
     {
         Log::Debug("Forged wof $REPARSE_POINT: header out of bounds (value length: {})", value.size());
@@ -1009,6 +1078,7 @@ WOFReparseAttribute::WOFReparseAttribute(PATTRIBUTE_RECORD_HEADER pHeader, MFTRe
         return;
     }
 
+    m_provider = wofHeader.value().Provider();
     m_algorithm = wofHeader.value().CompressionFormat();
 };
 
@@ -1017,6 +1087,12 @@ HRESULT WOFReparseAttribute::GetStreams(
     std::shared_ptr<ByteStream>& rawStream,
     std::shared_ptr<ByteStream>& dataStream)
 {
+    if (m_provider != Ntfs::WofProviderType::kFile)
+    {
+        Log::Debug("WOF WIM provider: the content is in a WIM file outside the volume, not read");
+        return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+    }
+
     auto baseRecord = GetBaseRecord();
     if (!baseRecord)
     {
@@ -1052,22 +1128,28 @@ HRESULT WOFReparseAttribute::GetStreams(
             return hr;
         }
 
-        ULONGLONG ullBytesWritten = 0LL;
-        hr = bufferStream->Write(
-            ((PBYTE)wofAttribute->Header()) + wofAttribute->Header()->Form.Resident.ValueOffset,
-            wofAttribute->Header()->Form.Resident.ValueLength,
-            &ullBytesWritten);
-        if (FAILED(hr))
+        const BufferView value = GetResidentValue(wofAttribute->Header());
+        if (value.size() != wofAttribute->Header()->Form.Resident.ValueLength)
         {
-            return hr;
-        }
-
-        if (ullBytesWritten != wofAttribute->Header()->Form.Resident.ValueLength)
-        {
+            Log::Error("Invalid WOF record: 'WofCompressedData' value out of its attribute");
             return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
         }
 
-        wofCompressedSize = wofAttribute->Header()->Form.Resident.ValueLength;
+        ULONGLONG ullBytesWritten = 0LL;
+        hr = bufferStream->Write(const_cast<uint8_t*>(value.data()), value.size(), &ullBytesWritten);
+        if (FAILED(hr))
+        {
+            Log::Debug("Failed to copy the resident 'WofCompressedData' value [{}]", SystemError(hr));
+            return hr;
+        }
+
+        if (ullBytesWritten != value.size())
+        {
+            Log::Debug("Failed to copy the resident 'WofCompressedData' value (written: {})", ullBytesWritten);
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        }
+
+        wofCompressedSize = value.size();
         rawStream = bufferStream;
     }
     else

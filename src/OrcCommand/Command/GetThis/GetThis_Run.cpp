@@ -887,7 +887,7 @@ std::unique_ptr<Main::SampleRef> Main::CreateSample(
     const auto lastFileName = ::GetLastFileName(match->MatchingNames);
     if (!lastFileName)
     {
-        Log::Error(L"Failed to retrieve sample file name for '{}'", sample->SampleName);
+        Log::Error(L"Failed to retrieve sample file name for '{}'", sample->SourcePath);
         return nullptr;
     }
 
@@ -1103,7 +1103,7 @@ HRESULT Main::WriteSample(
     auto sample = std::shared_ptr<SampleRef>(std::move(pSample));
 
     auto onItemArchivedCb = [this, sample, writtenCb](const std::error_code& ec) {
-        FinalizeHashes(*sample);
+        FinalizeHashes(*sample, !ec);
 
         HRESULT hrTable = AddSampleRefToCSV(*m_tableWriter, *sample);
         if (FAILED(hrTable))
@@ -1155,7 +1155,7 @@ HRESULT Main::WriteSample(
         }
     }
 
-    FinalizeHashes(*sample);
+    FinalizeHashes(*sample, SUCCEEDED(hrCopy));
 
     hrCsv = AddSampleRefToCSV(*m_tableWriter, *sample);
     if (FAILED(hrCsv))
@@ -1179,26 +1179,39 @@ HRESULT Main::WriteSample(
     return hr;
 }
 
-void Main::FinalizeHashes(const Main::SampleRef& sample) const
+void Main::FinalizeHashes(const Main::SampleRef& sample, bool collected) const
 {
     if (!sample.HashStream)
     {
         return;
     }
 
-    if (sample.IsOfflimits() && config.bReportAll && config.CryptoHashAlgs != CryptoHashStream::Algorithm::Undefined)
+    // The hashes are reported only for a sample read to its end: without this a sample not collected (no reportall)
+    // reported the hashes of no data, and a failed copy those of the part read
+    if (sample.IsOfflimits())
     {
+        if (!config.bReportAll)
+        {
+            Log::Debug(L"No hashes for '{}': not collected", sample.SampleName);
+            return;
+        }
+
         // Stream that were not collected must be read for HashStream
         ULONGLONG ullBytesWritten = 0LL;
 
         auto nullstream = DevNullStream();
         HRESULT hr = sample.CopyStream->CopyTo(nullstream, &ullBytesWritten);
+        sample.CopyStream->Close();
         if (FAILED(hr))
         {
             Log::Error(L"Failed while computing hash of '{}' [{}]", sample.SampleName, SystemError(hr));
+            return;
         }
-
-        sample.CopyStream->Close();
+    }
+    else if (!collected)
+    {
+        Log::Debug(L"No hashes for '{}': not read to its end", sample.SampleName);
+        return;
     }
 
     sample.HashStream->GetMD5(const_cast<CBinaryBuffer&>(sample.MD5));
@@ -1459,6 +1472,12 @@ void Main::OnMatchingSample(const std::shared_ptr<FileFind::Match>& aMatch, bool
         }
 
         auto sample = CreateSample(aMatch, i, sampleSpec, m_sampleNames);
+        if (sample == nullptr)
+        {
+            // CreateSample logged why
+            continue;
+        }
+
         UpdateSamplesLimits(sampleSpec, *sample);
 
         // TODO: memory optimization: check that sampleIds is reset when volume changes

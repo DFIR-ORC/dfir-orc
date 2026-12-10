@@ -40,7 +40,8 @@ void Main::PrintUsage()
         Usage::Parameter {
             "/Autoruns=<autoruns.xml>", "Create autoruns.xml or use it as input to avoid running autoruns"},
         Usage::Parameter {"/GetThisArgs=<...>", "Arguments to be forwarded to 'GetThis' (ex: '/nolimits')"},
-        Usage::Parameter {"/NoSigCheck", "Check only sample signatures from autoruns output"}};
+        Usage::Parameter {"/NoSigCheck", "Check only sample signatures from autoruns output"},
+        Usage::Parameter {"/SampleNameFormat=<Default|QualifierThenFrn>", "Sample name format forwarded to 'GetThis'"}};
     Usage::PrintParameters(usageNode, "PARAMETERS", kSpecificParameters);
 
     Usage::PrintLimitsParameters(usageNode);
@@ -92,6 +93,7 @@ void Main::PrintParameters()
     PrintValue(node, L"Temporary output", config.tmpdirOutput);
 
     PrintValue(node, L"Ignore signatures", Traits::Boolean(config.bNoSigCheck));
+    PrintValue(node, L"Sample name format", config.strSampleNameFormat.value_or(L"default"));
 
     m_console.PrintNewLine();
 }

@@ -24,3 +24,6 @@ const wchar_t* kProductNameStringW = ORC_PRODUCTNAME_STRINGW;
 
 const wchar_t* kOrcMetaVersionW = ORC_META_VERSION_STRINGW;
 const wchar_t* kOrcMetaNameW = ORC_META_NAME_STRINGW;
+
+const char* kOrcCommitString = ORC_COMMIT_STRING;
+const wchar_t* kOrcCommitStringW = ORC_COMMIT_STRINGW;

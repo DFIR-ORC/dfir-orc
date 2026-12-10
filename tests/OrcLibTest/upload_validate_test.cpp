@@ -1738,12 +1738,13 @@ private:
     }
 
     // BITS, for the async rules: REST refuses mode="async" on its own, so a REST fixture could not tell
-    // the retry rule apart from that older refusal.
+    // the retry rule apart from that older refusal. With credentials, which BITS over HTTPS requires.
     static std::string MakeBitsXml(const std::string& attrs)
     {
         return "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
                "<dfir-orc>\n"
-               "  <upload method=\"BITS\" server=\"https://host.example\" " + attrs + "/>\n"
+               "  <upload method=\"BITS\" server=\"https://host.example\" user=\"orcupload\" password=\"secret\" "
+               + attrs + "/>\n"
                "</dfir-orc>\n";
     }
 
@@ -1984,6 +1985,828 @@ public:
         const auto auth = MakeServerAuthenticator(MakeConfig(HttpAuthScheme::Basic, L"orc"));
         Assert::IsTrue(auth != nullptr, L"precondition: Basic builds an authenticator");
         Assert::IsTrue(auth->ApplyToHandle(nullptr).has_error(), L"a null request handle must be an error");
+    }
+};
+
+// An SMB upload (FileCopy, BITS with a file:// server) connects anonymously without credentials; half of them is
+// refused, as SmbConnection refuses it at runtime
+TEST_CLASS(UploadValidateSmbTest)
+{
+private:
+    static OutputSpec::Upload MakeSmbUpload(OutputSpec::UploadMethod method)
+    {
+        OutputSpec::Upload u;
+        u.Method = method;
+        u.Mode = OutputSpec::UploadMode::Synchronous;
+        u.bitsMode = OutputSpec::BITSMode::SMB;
+        u.ServerName = L"host.example";
+        u.RootPath = L"\\share";
+        return u;
+    }
+
+    static constexpr OutputSpec::UploadMethod kSmbMethods[] = {
+        OutputSpec::UploadMethod::FileCopy,
+        OutputSpec::UploadMethod::BITS};
+
+public:
+    TEST_METHOD(WithoutCredentialsIsOk)
+    {
+        for (const OutputSpec::UploadMethod method : kSmbMethods)
+        {
+            const auto v = MakeSmbUpload(method).Validate();
+            Assert::IsTrue(v.verdict == OutputSpec::Upload::Verdict::Ok, v.message.c_str());
+        }
+    }
+
+    TEST_METHOD(WithCredentialsIsOk)
+    {
+        for (const OutputSpec::UploadMethod method : kSmbMethods)
+        {
+            auto u = MakeSmbUpload(method);
+            u.UserName = L"ORCTEST\\orcupload";
+            u.Password = L"secret";
+            const auto v = u.Validate();
+            Assert::IsTrue(v.verdict == OutputSpec::Upload::Verdict::Ok, v.message.c_str());
+        }
+    }
+
+    TEST_METHOD(UserWithoutPasswordRefused)
+    {
+        for (const OutputSpec::UploadMethod method : kSmbMethods)
+        {
+            auto u = MakeSmbUpload(method);
+            u.UserName = L"ORCTEST\\orcupload";
+            const auto v = u.Validate();
+            Assert::IsTrue(v.verdict == OutputSpec::Upload::Verdict::Refuse, L"a 'user' without 'password' refused");
+        }
+    }
+
+    TEST_METHOD(PasswordWithoutUserRefused)
+    {
+        for (const OutputSpec::UploadMethod method : kSmbMethods)
+        {
+            auto u = MakeSmbUpload(method);
+            u.Password = L"secret";
+            const auto v = u.Validate();
+            Assert::IsTrue(v.verdict == OutputSpec::Upload::Verdict::Refuse, L"a 'password' without 'user' refused");
+        }
+    }
+
+    // Checked live on Windows 11 (build 26300): NetUseAdd with NTLM blocked refuses a null session with
+    // ERROR_NTLM_BLOCKED, so an anonymous upload asking for Kerberos can never reach the share there
+    TEST_METHOD(AnonymousWithKerberosRefused)
+    {
+        for (const OutputSpec::UploadMethod method : kSmbMethods)
+        {
+            auto u = MakeSmbUpload(method);
+            u.AuthScheme = OutputSpec::UploadAuthScheme::Kerberos;
+            const auto v = u.Validate();
+            Assert::IsTrue(v.verdict == OutputSpec::Upload::Verdict::Refuse, L"anonymous with Kerberos refused");
+
+            u.UserName = L"ORCTEST\\orcupload";
+            u.Password = L"secret";
+            const auto withCredentials = u.Validate();
+            Assert::IsTrue(
+                withCredentials.verdict == OutputSpec::Upload::Verdict::Ok, withCredentials.message.c_str());
+        }
+    }
+
+    // The rule is scoped to SMB: BITS over HTTP(S) with a 'user' alone keeps its verdict (Warn for clear-text HTTP)
+    TEST_METHOD(BitsHttpWithUserOnlyUnchanged)
+    {
+        OutputSpec::Upload u;
+        u.Method = OutputSpec::UploadMethod::BITS;
+        u.Mode = OutputSpec::UploadMode::Synchronous;
+        u.ServerName = L"host.example";
+        u.UserName = L"ORCTEST\\orcupload";
+
+        u.bitsMode = OutputSpec::BITSMode::HTTP;
+        const auto http = u.Validate();
+        Assert::IsTrue(http.verdict == OutputSpec::Upload::Verdict::Warn, http.message.c_str());
+
+        u.bitsMode = OutputSpec::BITSMode::HTTPS;
+        const auto https = u.Validate();
+        Assert::IsTrue(https.verdict == OutputSpec::Upload::Verdict::Ok, https.message.c_str());
+    }
+};
+
+// A BITS upload over HTTP(S) without credentials would answer a server challenge with ORC's own identity: refused
+// unless the scheme is Anonymous, explicitly or by default (no 'user', 'password' nor 'authscheme')
+TEST_CLASS(UploadBitsHttpValidateTest)
+{
+private:
+    static OutputSpec::Upload MakeBitsHttpUpload(OutputSpec::BITSMode mode)
+    {
+        OutputSpec::Upload u;
+        u.Method = OutputSpec::UploadMethod::BITS;
+        u.Mode = OutputSpec::UploadMode::Synchronous;
+        u.bitsMode = mode;
+        u.ServerName = L"host.example";
+        u.AuthScheme = OutputSpec::UploadAuthScheme::Negotiate;
+        return u;
+    }
+
+    // Parse an inline <upload> the way the config engine does, without a fixture on disk.
+    static HRESULT ReadInlineUpload(const std::string& xmlUtf8, OutputSpec::Upload& upload)
+    {
+        ConfigItem root;
+        root.strName = L"dfir-orc";
+        root.Flags = ConfigItem::MANDATORY;
+        root.dwIndex = 0L;
+        root.Status = ConfigItem::MISSING;
+
+        HRESULT hr = Orc::Config::Common::upload(root, 0);
+        if (FAILED(hr))
+        {
+            return hr;
+        }
+
+        auto stream = std::make_shared<MemoryStream>();
+        hr = stream->OpenForReadOnly(const_cast<char*>(xmlUtf8.data()), xmlUtf8.size());
+        if (FAILED(hr))
+        {
+            return hr;
+        }
+
+        ConfigFileReader reader;
+        hr = reader.ReadConfig(stream, root);
+        if (FAILED(hr))
+        {
+            return hr;
+        }
+
+        return upload.Configure(root.SubItems[0]);
+    }
+
+public:
+    TEST_METHOD(BitsHttpWithoutCredentialsRefused)
+    {
+        const auto u = MakeBitsHttpUpload(OutputSpec::BITSMode::HTTPS);
+
+        const auto v = u.Validate();
+        Assert::IsTrue(
+            v.verdict == OutputSpec::Upload::Verdict::Refuse, L"BITS HTTPS without credentials must be refused");
+        Assert::IsTrue(v.message.find(L"'user'") != std::wstring::npos, v.message.c_str());
+    }
+
+    TEST_METHOD(BitsHttpWithoutPasswordRefused)
+    {
+        auto u = MakeBitsHttpUpload(OutputSpec::BITSMode::HTTPS);
+        u.UserName = L"ORCTEST\\orcupload";
+
+        const auto v = u.Validate();
+        Assert::IsTrue(
+            v.verdict == OutputSpec::Upload::Verdict::Refuse, L"BITS HTTPS without a password must be refused");
+        Assert::IsTrue(v.message.find(L"'password'") != std::wstring::npos, v.message.c_str());
+    }
+
+    TEST_METHOD(BitsPlainHttpWithoutCredentialsRefused)
+    {
+        const auto u = MakeBitsHttpUpload(OutputSpec::BITSMode::HTTP);
+
+        const auto v = u.Validate();
+        Assert::IsTrue(
+            v.verdict == OutputSpec::Upload::Verdict::Refuse, L"BITS HTTP without credentials must be refused");
+        Assert::IsTrue(v.message.find(L"'user'") != std::wstring::npos, v.message.c_str());
+    }
+
+    // The configuration as written: with no 'authscheme' and no credentials a BITS upload is anonymous, so it is not
+    // refused, like an explicit authscheme="Anonymous"
+    TEST_METHOD(BitsHttpDefaultSchemeFromXml)
+    {
+        OutputSpec::Upload defaulted;
+        Assert::IsTrue(
+            SUCCEEDED(ReadInlineUpload(
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+                "<dfir-orc>\n"
+                "  <upload method=\"bits\" server=\"http://nas/\" />\n"
+                "</dfir-orc>\n",
+                defaulted)),
+            L"the default-scheme fixture must parse");
+        Assert::IsTrue(
+            defaulted.AuthScheme == OutputSpec::UploadAuthScheme::Anonymous,
+            L"BITS without credentials defaults to Anonymous");
+        const auto defaultedVerdict = defaulted.Validate();
+        Assert::IsTrue(
+            defaultedVerdict.verdict != OutputSpec::Upload::Verdict::Refuse, defaultedVerdict.message.c_str());
+
+        OutputSpec::Upload anonymous;
+        Assert::IsTrue(
+            SUCCEEDED(ReadInlineUpload(
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+                "<dfir-orc>\n"
+                "  <upload method=\"bits\" server=\"http://nas/\" authscheme=\"Anonymous\" />\n"
+                "</dfir-orc>\n",
+                anonymous)),
+            L"the anonymous fixture must parse");
+        Assert::IsTrue(
+            anonymous.Validate().verdict != OutputSpec::Upload::Verdict::Refuse,
+            L"BITS HTTP with authscheme=\"Anonymous\" must not be refused");
+    }
+
+    TEST_METHOD(BitsHttpAwsV4Refused)
+    {
+        auto u = MakeBitsHttpUpload(OutputSpec::BITSMode::HTTPS);
+        u.AuthScheme = OutputSpec::UploadAuthScheme::AWSv4;
+        u.UserName = L"AKIAEXAMPLE";
+        u.Password = L"secret";
+
+        const auto v = u.Validate();
+        Assert::IsTrue(v.verdict == OutputSpec::Upload::Verdict::Refuse, L"BITS with AWSv4 must be refused");
+        Assert::IsTrue(v.message.find(L"AWSv4") != std::wstring::npos, v.message.c_str());
+    }
+
+    TEST_METHOD(BitsHttpAnonymousAccepted)
+    {
+        auto u = MakeBitsHttpUpload(OutputSpec::BITSMode::HTTPS);
+        u.AuthScheme = OutputSpec::UploadAuthScheme::Anonymous;
+
+        const auto v = u.Validate();
+        Assert::IsTrue(v.verdict == OutputSpec::Upload::Verdict::Ok, v.message.c_str());
+    }
+
+    TEST_METHOD(BitsHttpWithCredentialsAccepted)
+    {
+        auto u = MakeBitsHttpUpload(OutputSpec::BITSMode::HTTPS);
+        u.AuthScheme = OutputSpec::UploadAuthScheme::NTLM;
+        u.UserName = L"ORCTEST\\orcupload";
+        u.Password = L"secret";
+
+        const auto v = u.Validate();
+        Assert::IsTrue(v.verdict == OutputSpec::Upload::Verdict::Ok, v.message.c_str());
+    }
+
+    // An explicit non-anonymous scheme without credentials is still refused: only the absent attribute is anonymous
+    TEST_METHOD(BitsHttpExplicitNegotiateWithoutCredentialsFromXmlRefused)
+    {
+        OutputSpec::Upload u;
+        Assert::IsTrue(
+            SUCCEEDED(ReadInlineUpload(
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+                "<dfir-orc>\n"
+                "  <upload method=\"bits\" server=\"https://nas/\" authscheme=\"Negotiate\" />\n"
+                "</dfir-orc>\n",
+                u)),
+            L"the explicit-scheme fixture must parse");
+        Assert::IsTrue(u.AuthScheme == OutputSpec::UploadAuthScheme::Negotiate, L"the explicit scheme is kept");
+
+        const auto v = u.Validate();
+        Assert::IsTrue(v.verdict == OutputSpec::Upload::Verdict::Refuse, L"explicit Negotiate without credentials");
+        Assert::IsTrue(v.message.find(L"Negotiate") != std::wstring::npos, v.message.c_str());
+        Assert::IsTrue(v.message.find(L"'user'") != std::wstring::npos, v.message.c_str());
+    }
+
+    // Half of the credentials defaults to Negotiate and stays refused, whichever half is given
+    TEST_METHOD(BitsHttpHalfCredentialsFromXmlRefused)
+    {
+        for (const char* credentials : {"user=\"u\"", "password=\"p\""})
+        {
+            OutputSpec::Upload u;
+            Assert::IsTrue(
+                SUCCEEDED(ReadInlineUpload(
+                    std::string("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+                                "<dfir-orc>\n"
+                                "  <upload method=\"bits\" server=\"https://nas/\" ")
+                        + credentials + " />\n</dfir-orc>\n",
+                    u)),
+                L"the half-credentials fixture must parse");
+            Assert::IsTrue(u.AuthScheme == OutputSpec::UploadAuthScheme::Negotiate, L"half credentials mean Negotiate");
+
+            const auto v = u.Validate();
+            Assert::IsTrue(v.verdict == OutputSpec::Upload::Verdict::Refuse, L"half credentials are refused");
+            Assert::IsTrue(v.message.find(L"together") != std::wstring::npos, v.message.c_str());
+        }
+    }
+};
+
+// Without an 'authscheme' attribute, BITS and FileCopy follow the credentials: Anonymous without 'user' and 'password',
+// Negotiate as soon as one is set. REST never guesses: Anonymous, and a 'user' or a 'password' then needs an explicit
+// 'authscheme' or the upload is refused. An explicit 'authscheme' is kept as written.
+TEST_CLASS(UploadDefaultAuthSchemeTest)
+{
+private:
+    // Parse an inline <upload> the way the config engine does, without a fixture on disk.
+    static HRESULT ReadInlineUpload(const std::string& xmlUtf8, OutputSpec::Upload& upload)
+    {
+        ConfigItem root;
+        root.strName = L"dfir-orc";
+        root.Flags = ConfigItem::MANDATORY;
+        root.dwIndex = 0L;
+        root.Status = ConfigItem::MISSING;
+
+        HRESULT hr = Orc::Config::Common::upload(root, 0);
+        if (FAILED(hr))
+        {
+            return hr;
+        }
+
+        auto stream = std::make_shared<MemoryStream>();
+        hr = stream->OpenForReadOnly(const_cast<char*>(xmlUtf8.data()), xmlUtf8.size());
+        if (FAILED(hr))
+        {
+            return hr;
+        }
+
+        ConfigFileReader reader;
+        hr = reader.ReadConfig(stream, root);
+        if (FAILED(hr))
+        {
+            return hr;
+        }
+
+        return upload.Configure(root.SubItems[0]);
+    }
+
+    // The <upload> attributes of each method and transport: REST, BITS over HTTPS, BITS over file://, FileCopy
+    static constexpr const char* kTargets[] = {
+        "method=\"rest\" server=\"https://nas\"",
+        "method=\"bits\" server=\"https://nas\"",
+        "method=\"bits\" server=\"file://nas\" path=\"\\drop\"",
+        "method=\"filecopy\" server=\"file://nas\" path=\"\\drop\""};
+
+    static OutputSpec::Upload ReadUpload(const std::string& attributes)
+    {
+        const std::string xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<dfir-orc>\n  <upload " + attributes
+            + " />\n</dfir-orc>\n";
+
+        OutputSpec::Upload upload;
+        const HRESULT hr = ReadInlineUpload(xml, upload);
+        Assert::IsTrue(SUCCEEDED(hr), L"the inline <upload> must parse");
+        return upload;
+    }
+
+    // A body step, so that only the auth rules decide the verdict of a REST upload
+    static void AddBodyStep(OutputSpec::Upload& u)
+    {
+        RESTStep body;
+        body.method = L"PUT";
+        body.path = L"/{upload.filename}";
+        body.hasBody = true;
+        u.rest.RestSteps.push_back(std::move(body));
+    }
+
+    // A REST upload as written, validated with a body step
+    static OutputSpec::Upload::Validation ValidateRestUpload(const std::string& authAttributes)
+    {
+        OutputSpec::Upload u = ReadUpload("method=\"rest\" server=\"https://nas\" " + authAttributes);
+        AddBodyStep(u);
+        return u.Validate();
+    }
+
+    // Asserts a REST upload is refused for a credential without an explicit scheme, naming 'authscheme'
+    static void AssertRefusedForMissingAuthScheme(const OutputSpec::Upload::Validation& v, const wchar_t* what)
+    {
+        Assert::IsTrue(v.verdict == OutputSpec::Upload::Verdict::Refuse, what);
+        Assert::IsTrue(v.message.find(L"'authscheme'") != std::wstring::npos, v.message.c_str());
+    }
+
+public:
+    TEST_METHOD(DefaultFollowsTheCredentialsExceptForRest)
+    {
+        using Scheme = OutputSpec::UploadAuthScheme;
+        using Method = OutputSpec::UploadMethod;
+        for (const Method method : {Method::BITS, Method::FileCopy})
+        {
+            Assert::IsTrue(DefaultUploadAuthScheme(method, false, false) == Scheme::Anonymous, L"no credential");
+            Assert::IsTrue(DefaultUploadAuthScheme(method, true, true) == Scheme::Negotiate, L"user and password");
+            Assert::IsTrue(DefaultUploadAuthScheme(method, true, false) == Scheme::Negotiate, L"user alone");
+            Assert::IsTrue(DefaultUploadAuthScheme(method, false, true) == Scheme::Negotiate, L"password alone");
+        }
+
+        Assert::IsTrue(DefaultUploadAuthScheme(Method::REST, false, false) == Scheme::Anonymous, L"REST, none");
+        Assert::IsTrue(DefaultUploadAuthScheme(Method::REST, true, true) == Scheme::Anonymous, L"REST, both");
+        Assert::IsTrue(DefaultUploadAuthScheme(Method::REST, true, false) == Scheme::Anonymous, L"REST, user");
+        Assert::IsTrue(DefaultUploadAuthScheme(Method::REST, false, true) == Scheme::Anonymous, L"REST, password");
+    }
+
+    TEST_METHOD(WithoutCredentialsIsAnonymousOnEveryMethod)
+    {
+        for (const char* target : kTargets)
+        {
+            const OutputSpec::Upload u = ReadUpload(target);
+            Assert::IsTrue(u.AuthScheme == OutputSpec::UploadAuthScheme::Anonymous, L"no credential: Anonymous");
+        }
+    }
+
+    // BITS over HTTPS, BITS over file:// and FileCopy: a credential without 'authscheme' means Negotiate
+    TEST_METHOD(WithCredentialsIsNegotiateExceptForRest)
+    {
+        for (const char* credentials : {"user=\"u\" password=\"p\"", "user=\"u\"", "password=\"p\""})
+        {
+            for (const char* target : kTargets)
+            {
+                const OutputSpec::Upload u = ReadUpload(std::string(target) + " " + credentials);
+                const OutputSpec::UploadAuthScheme expected = u.Method == OutputSpec::UploadMethod::REST
+                    ? OutputSpec::UploadAuthScheme::Anonymous
+                    : OutputSpec::UploadAuthScheme::Negotiate;
+                Assert::IsTrue(u.AuthScheme == expected, L"Negotiate, or Anonymous (then refused) for REST");
+            }
+        }
+    }
+
+    TEST_METHOD(RestWithoutCredentialsNorAuthSchemeAccepted)
+    {
+        const auto v = ValidateRestUpload("");
+        Assert::IsTrue(v.verdict == OutputSpec::Upload::Verdict::Ok, v.message.c_str());
+    }
+
+    // REST does not guess a scheme: Basic would send the password to whoever answers, Negotiate fails against most
+    // non-Windows servers
+    TEST_METHOD(RestUserAndPasswordWithoutAuthSchemeRefused)
+    {
+        AssertRefusedForMissingAuthScheme(ValidateRestUpload("user=\"u\" password=\"p\""), L"REST user and password");
+    }
+
+    TEST_METHOD(RestUserOnlyWithoutAuthSchemeRefused)
+    {
+        AssertRefusedForMissingAuthScheme(ValidateRestUpload("user=\"u\""), L"REST 'user' alone");
+    }
+
+    TEST_METHOD(RestPasswordOnlyWithoutAuthSchemeRefused)
+    {
+        AssertRefusedForMissingAuthScheme(ValidateRestUpload("password=\"p\""), L"REST 'password' alone");
+    }
+
+    // The credentials of a 'uri' count like the 'user'/'password' attributes
+    TEST_METHOD(RestUriCredentialsWithoutAuthSchemeRefused)
+    {
+        OutputSpec::Upload u = ReadUpload("method=\"rest\" uri=\"https://u:p@nas/drop\"");
+        Assert::IsTrue(!u.UserName.empty() && !u.Password.empty(), L"the uri credentials are read");
+
+        AddBodyStep(u);
+        AssertRefusedForMissingAuthScheme(u.Validate(), L"REST uri credentials");
+    }
+
+    // An explicit Anonymous would drop the credentials: refused like the AWS keys under another scheme
+    TEST_METHOD(RestExplicitAnonymousWithCredentialsRefused)
+    {
+        AssertRefusedForMissingAuthScheme(
+            ValidateRestUpload("authscheme=\"Anonymous\" user=\"u\" password=\"p\""), L"REST explicit Anonymous");
+    }
+
+    // A token in a literal Authorization header is not a 'user'/'password': no scheme needed
+    TEST_METHOD(RestBearerHeaderWithoutCredentialsAccepted)
+    {
+        OutputSpec::Upload u = ReadUpload("method=\"rest\" server=\"https://nas\"");
+        u.rest.HttpHeaders.push_back(L"Authorization: Bearer token");
+
+        AddBodyStep(u);
+        const auto v = u.Validate();
+        Assert::IsTrue(v.verdict == OutputSpec::Upload::Verdict::Ok, v.message.c_str());
+    }
+
+    TEST_METHOD(ExplicitSchemeIsKept)
+    {
+        for (const char* target : kTargets)
+        {
+            const OutputSpec::Upload ntlm = ReadUpload(std::string(target) + " authscheme=\"NTLM\"");
+            Assert::IsTrue(ntlm.AuthScheme == OutputSpec::UploadAuthScheme::NTLM, L"explicit NTLM without credentials");
+
+            const OutputSpec::Upload anonymous =
+                ReadUpload(std::string(target) + " authscheme=\"Anonymous\" user=\"u\" password=\"p\"");
+            Assert::IsTrue(
+                anonymous.AuthScheme == OutputSpec::UploadAuthScheme::Anonymous,
+                L"explicit Anonymous with credentials");
+
+            const OutputSpec::Upload basic =
+                ReadUpload(std::string(target) + " authscheme=\"Basic\" user=\"u\" password=\"p\"");
+            Assert::IsTrue(basic.AuthScheme == OutputSpec::UploadAuthScheme::Basic, L"explicit Basic is not Negotiate");
+        }
+    }
+
+    // REST with an explicit Negotiate presents 'user' and 'password' through an integrated authenticator
+    TEST_METHOD(RestExplicitNegotiateBuildsAnIntegratedAuthenticator)
+    {
+        const std::string attributes = "authscheme=\"Negotiate\" user=\"u\" password=\"p\"";
+        const auto v = ValidateRestUpload(attributes);
+        Assert::IsTrue(v.verdict == OutputSpec::Upload::Verdict::Ok, v.message.c_str());
+
+        const OutputSpec::Upload u = ReadUpload("method=\"rest\" server=\"https://nas\" " + attributes);
+        const HttpClientConfig config = BuildHttpClientConfig(u);
+        Assert::IsTrue(config.serverScheme == HttpAuthScheme::Negotiate, L"the transport is asked for Negotiate");
+        Assert::IsTrue(MakeServerAuthenticator(config) != nullptr, L"the credentials are presented");
+    }
+
+    // An integrated scheme with a 'user' alone would sign in with an empty password: refused like BITS and SMB
+    TEST_METHOD(RestUserOnlyWithNtlmRefused)
+    {
+        const auto v = ValidateRestUpload("user=\"u\" authscheme=\"NTLM\"");
+        Assert::IsTrue(v.verdict == OutputSpec::Upload::Verdict::Refuse, L"REST NTLM with 'user' alone refused");
+        Assert::IsTrue(v.message.find(L"together") != std::wstring::npos, v.message.c_str());
+    }
+
+    // Basic with a user and no password stays accepted: an API token can be sent as the user name
+    TEST_METHOD(RestBasicUserOnlyAccepted)
+    {
+        const auto v = ValidateRestUpload("user=\"u\" authscheme=\"Basic\"");
+        Assert::IsTrue(v.verdict == OutputSpec::Upload::Verdict::Ok, v.message.c_str());
+    }
+};
+
+// A BITS job over a file:// server outlives DFIR-ORC in async mode: kept async with 'user' and 'password', whose stored
+// credential BITS then uses, run synchronously without them (#158), where it would reconnect as the account running
+// ORC. Half of the credentials stays refused; HTTP(S) and FileCopy are not touched by that rule. FileCopy has its own
+// switch (#160): mode="async" always runs synchronously.
+TEST_CLASS(UploadBitsSmbModeValidateTest)
+{
+private:
+    static OutputSpec::Upload MakeBitsSmbUpload(OutputSpec::UploadMode mode)
+    {
+        OutputSpec::Upload u;
+        u.Method = OutputSpec::UploadMethod::BITS;
+        u.Mode = mode;
+        u.bitsMode = OutputSpec::BITSMode::SMB;
+        u.ServerName = L"host";
+        u.RootPath = L"\\share";
+        u.UserName = L"ORCTEST\\orcupload";
+        u.Password = L"secret";
+        return u;
+    }
+
+    static OutputSpec::Upload MakeAnonymousBitsSmbUpload(OutputSpec::UploadMode mode)
+    {
+        OutputSpec::Upload u = MakeBitsSmbUpload(mode);
+        u.UserName.clear();
+        u.Password.clear();
+        return u;
+    }
+
+    static OutputSpec::Upload MakeBitsHttpUpload(OutputSpec::BITSMode mode)
+    {
+        OutputSpec::Upload u;
+        u.Method = OutputSpec::UploadMethod::BITS;
+        u.Mode = OutputSpec::UploadMode::Synchronous;
+        u.bitsMode = mode;
+        u.ServerName = L"host.example";
+        u.AuthScheme = OutputSpec::UploadAuthScheme::Negotiate;
+        return u;
+    }
+
+    // Parse an inline <upload> the way the config engine does, without a fixture on disk.
+    static HRESULT ReadInlineUpload(const std::string& xmlUtf8, OutputSpec::Upload& upload)
+    {
+        ConfigItem root;
+        root.strName = L"dfir-orc";
+        root.Flags = ConfigItem::MANDATORY;
+        root.dwIndex = 0L;
+        root.Status = ConfigItem::MISSING;
+
+        HRESULT hr = Orc::Config::Common::upload(root, 0);
+        if (FAILED(hr))
+        {
+            return hr;
+        }
+
+        auto stream = std::make_shared<MemoryStream>();
+        hr = stream->OpenForReadOnly(const_cast<char*>(xmlUtf8.data()), xmlUtf8.size());
+        if (FAILED(hr))
+        {
+            return hr;
+        }
+
+        ConfigFileReader reader;
+        hr = reader.ReadConfig(stream, root);
+        if (FAILED(hr))
+        {
+            return hr;
+        }
+
+        return upload.Configure(root.SubItems[0]);
+    }
+
+    static std::string MakeUploadXml(const std::string& mode, const std::string& credentials)
+    {
+        return MakeUploadXml("bits", "file://nas/drop$", mode, credentials);
+    }
+
+    static std::string MakeUploadXml(
+        const std::string& method, const std::string& server, const std::string& mode, const std::string& credentials)
+    {
+        return "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+               "<dfir-orc>\n"
+               "  <upload method=\"" + method + "\" mode=\"" + mode + "\" server=\"" + server + "\" " + credentials
+            + "/>\n"
+               "</dfir-orc>\n";
+    }
+
+public:
+    TEST_METHOD(AsyncWithFileServerAndCredentialsStaysAsync)
+    {
+        auto u = MakeBitsSmbUpload(OutputSpec::UploadMode::Asynchronous);
+
+        Assert::IsFalse(IsBitsSmbAsyncWithoutCredentials(u));
+        Assert::IsFalse(ApplyBitsSmbSyncMode(u));
+        Assert::IsTrue(u.Mode == OutputSpec::UploadMode::Asynchronous, L"the stored credential keeps it async");
+        Assert::IsFalse(u.bitsSmbAsyncRunsSync);
+
+        const auto v = u.Validate();
+        Assert::IsTrue(v.verdict != OutputSpec::Upload::Verdict::Refuse, v.message.c_str());
+    }
+
+    // The switch Configure applies: accepted, and synchronous
+    TEST_METHOD(AsyncWithFileServerWithoutCredentialsRunsSync)
+    {
+        auto u = MakeAnonymousBitsSmbUpload(OutputSpec::UploadMode::Asynchronous);
+
+        Assert::IsTrue(IsBitsSmbAsyncWithoutCredentials(u));
+        Assert::IsTrue(ApplyBitsSmbSyncMode(u));
+        Assert::IsTrue(u.Mode == OutputSpec::UploadMode::Synchronous, L"must run synchronously");
+        Assert::IsTrue(u.bitsSmbAsyncRunsSync, L"the configured async must stay known for the warnings");
+        Assert::IsFalse(IsBitsSmbAsyncWithoutCredentials(u));
+
+        const auto v = u.Validate();
+        Assert::IsTrue(v.verdict != OutputSpec::Upload::Verdict::Refuse, v.message.c_str());
+    }
+
+    // Fail closed: an Upload that reaches the agent gate still async, without the switch, is refused
+    TEST_METHOD(AsyncWithFileServerWithoutCredentialsNotSwitchedRefused)
+    {
+        const auto u = MakeAnonymousBitsSmbUpload(OutputSpec::UploadMode::Asynchronous);
+
+        const auto v = u.Validate();
+        Assert::IsTrue(
+            v.verdict == OutputSpec::Upload::Verdict::Refuse, L"anonymous BITS async over file:// must not run async");
+        Assert::IsTrue(v.message.find(L"async") != std::wstring::npos, v.message.c_str());
+    }
+
+    TEST_METHOD(AsyncWithFileServerAndHalfCredentialsRefused)
+    {
+        auto userOnly = MakeBitsSmbUpload(OutputSpec::UploadMode::Asynchronous);
+        userOnly.Password.clear();
+        Assert::IsFalse(ApplyBitsSmbSyncMode(userOnly));
+        Assert::IsTrue(userOnly.Mode == OutputSpec::UploadMode::Asynchronous);
+        Assert::IsTrue(userOnly.Validate().verdict == OutputSpec::Upload::Verdict::Refuse);
+
+        auto passwordOnly = MakeBitsSmbUpload(OutputSpec::UploadMode::Asynchronous);
+        passwordOnly.UserName.clear();
+        Assert::IsFalse(ApplyBitsSmbSyncMode(passwordOnly));
+        Assert::IsTrue(passwordOnly.Validate().verdict == OutputSpec::Upload::Verdict::Refuse);
+    }
+
+    TEST_METHOD(SyncWithFileServerAccepted)
+    {
+        auto anonymous = MakeAnonymousBitsSmbUpload(OutputSpec::UploadMode::Synchronous);
+        Assert::IsFalse(ApplyBitsSmbSyncMode(anonymous));
+        Assert::IsFalse(anonymous.bitsSmbAsyncRunsSync, L"a sync upload was not switched");
+
+        Assert::IsTrue(
+            MakeBitsSmbUpload(OutputSpec::UploadMode::Synchronous).Validate().verdict
+            != OutputSpec::Upload::Verdict::Refuse);
+        Assert::IsTrue(anonymous.Validate().verdict != OutputSpec::Upload::Verdict::Refuse);
+    }
+
+    // Over HTTP(S) the credential is carried by the job: async keeps working as before
+    TEST_METHOD(AsyncWithHttpsServerUnaffected)
+    {
+        auto u = MakeBitsHttpUpload(OutputSpec::BITSMode::HTTPS);
+        u.Mode = OutputSpec::UploadMode::Asynchronous;
+        u.AuthScheme = OutputSpec::UploadAuthScheme::NTLM;
+        u.UserName = L"ORCTEST\\orcupload";
+        u.Password = L"secret";
+
+        const auto v = u.Validate();
+        Assert::IsTrue(v.verdict != OutputSpec::Upload::Verdict::Refuse, v.message.c_str());
+    }
+
+    // An anonymous BITS job over HTTPS answers no challenge: it stays async
+    TEST_METHOD(AnonymousAsyncWithHttpsServerStaysAsync)
+    {
+        auto u = MakeBitsHttpUpload(OutputSpec::BITSMode::HTTPS);
+        u.Mode = OutputSpec::UploadMode::Asynchronous;
+        u.AuthScheme = OutputSpec::UploadAuthScheme::Anonymous;
+
+        Assert::IsFalse(IsBitsSmbAsyncWithoutCredentials(u));
+        Assert::IsFalse(ApplyBitsSmbSyncMode(u));
+        Assert::IsTrue(u.Mode == OutputSpec::UploadMode::Asynchronous);
+
+        const auto v = u.Validate();
+        Assert::IsTrue(v.verdict != OutputSpec::Upload::Verdict::Refuse, v.message.c_str());
+    }
+
+    // The BITS rule ignores FileCopy (ApplyFileCopySyncMode handles it, see FileCopyAsyncRunsSync)
+    TEST_METHOD(FileCopyAsyncUnaffected)
+    {
+        auto u = MakeAnonymousBitsSmbUpload(OutputSpec::UploadMode::Asynchronous);
+        u.Method = OutputSpec::UploadMethod::FileCopy;
+
+        Assert::IsFalse(IsBitsSmbAsyncWithoutCredentials(u));
+        Assert::IsFalse(ApplyBitsSmbSyncMode(u));
+        Assert::IsTrue(u.Mode == OutputSpec::UploadMode::Asynchronous);
+        Assert::IsFalse(u.bitsSmbAsyncRunsSync);
+
+        const auto v = u.Validate();
+        Assert::IsTrue(v.verdict != OutputSpec::Upload::Verdict::Refuse, v.message.c_str());
+    }
+
+    // The configuration as written: Configure switches only BITS file:// async without credentials
+    TEST_METHOD(AsyncWithFileServerFromXml)
+    {
+        OutputSpec::Upload withCredentials;
+        Assert::IsTrue(SUCCEEDED(ReadInlineUpload(MakeUploadXml("async", "user=\"u\" password=\"p\""), withCredentials)));
+        Assert::IsTrue(withCredentials.bitsMode == OutputSpec::BITSMode::SMB, L"a file:// server is BITS over SMB");
+        Assert::IsTrue(withCredentials.Mode == OutputSpec::UploadMode::Asynchronous);
+        Assert::IsFalse(withCredentials.bitsSmbAsyncRunsSync);
+        const auto accepted = withCredentials.Validate();
+        Assert::IsTrue(accepted.verdict != OutputSpec::Upload::Verdict::Refuse, accepted.message.c_str());
+
+        OutputSpec::Upload anonymous;
+        Assert::IsTrue(SUCCEEDED(ReadInlineUpload(MakeUploadXml("async", ""), anonymous)));
+        Assert::IsTrue(anonymous.Mode == OutputSpec::UploadMode::Synchronous, L"must run synchronously");
+        Assert::IsTrue(anonymous.bitsSmbAsyncRunsSync, L"the configured async must stay known for the warnings");
+        const auto switched = anonymous.Validate();
+        Assert::IsTrue(switched.verdict != OutputSpec::Upload::Verdict::Refuse, switched.message.c_str());
+
+        OutputSpec::Upload userOnly;
+        Assert::IsTrue(SUCCEEDED(ReadInlineUpload(MakeUploadXml("async", "user=\"u\""), userOnly)));
+        Assert::IsFalse(userOnly.bitsSmbAsyncRunsSync);
+        Assert::IsTrue(userOnly.Validate().verdict == OutputSpec::Upload::Verdict::Refuse);
+
+        OutputSpec::Upload syncUpload;
+        Assert::IsTrue(SUCCEEDED(ReadInlineUpload(MakeUploadXml("sync", ""), syncUpload)));
+        Assert::IsTrue(syncUpload.Mode == OutputSpec::UploadMode::Synchronous);
+        Assert::IsFalse(syncUpload.bitsSmbAsyncRunsSync);
+        const auto syncVerdict = syncUpload.Validate();
+        Assert::IsTrue(syncVerdict.verdict != OutputSpec::Upload::Verdict::Refuse, syncVerdict.message.c_str());
+    }
+
+    TEST_METHOD(AsyncOtherThanBitsFileServerFromXmlUnaffected)
+    {
+        OutputSpec::Upload https;
+        Assert::IsTrue(SUCCEEDED(ReadInlineUpload(MakeUploadXml("bits", "https://host.example", "async", ""), https)));
+        Assert::IsTrue(https.bitsMode == OutputSpec::BITSMode::HTTPS);
+        Assert::IsTrue(https.Mode == OutputSpec::UploadMode::Asynchronous, L"anonymous BITS over HTTPS stays async");
+        Assert::IsFalse(https.bitsSmbAsyncRunsSync);
+        const auto v = https.Validate();
+        Assert::IsTrue(v.verdict != OutputSpec::Upload::Verdict::Refuse, v.message.c_str());
+
+        Assert::IsFalse(https.fileCopyAsyncRunsSync, L"the FileCopy switch must not touch BITS");
+
+        OutputSpec::Upload fileCopy;
+        Assert::IsTrue(SUCCEEDED(ReadInlineUpload(MakeUploadXml("filecopy", "file://nas/drop$", "async", ""), fileCopy)));
+        Assert::IsFalse(fileCopy.bitsSmbAsyncRunsSync, L"the BITS switch must not flag a FileCopy entry");
+    }
+
+    // #160: a file copy has no asynchronous mode, and CopyFileAgent refuses any mode but synchronous. Configure runs
+    // a FileCopy async entry synchronously, with or without credentials, and keeps the configured async for the warnings
+    TEST_METHOD(FileCopyAsyncRunsSync)
+    {
+        auto anonymous = MakeAnonymousBitsSmbUpload(OutputSpec::UploadMode::Asynchronous);
+        anonymous.Method = OutputSpec::UploadMethod::FileCopy;
+        Assert::IsTrue(IsFileCopyAsync(anonymous));
+        Assert::IsTrue(ApplyFileCopySyncMode(anonymous));
+        Assert::IsTrue(anonymous.Mode == OutputSpec::UploadMode::Synchronous, L"must run synchronously");
+        Assert::IsTrue(anonymous.fileCopyAsyncRunsSync, L"the configured async must stay known for the warnings");
+        Assert::IsFalse(anonymous.bitsSmbAsyncRunsSync);
+        Assert::IsFalse(IsFileCopyAsync(anonymous));
+        Assert::IsFalse(ApplyFileCopySyncMode(anonymous), L"a second call has nothing to switch");
+        Assert::IsTrue(anonymous.fileCopyAsyncRunsSync, L"a second call must not clear the flag");
+
+        auto withCredentials = MakeBitsSmbUpload(OutputSpec::UploadMode::Asynchronous);
+        withCredentials.Method = OutputSpec::UploadMethod::FileCopy;
+        Assert::IsTrue(ApplyFileCopySyncMode(withCredentials), L"credentials do not matter to a file copy");
+        Assert::IsTrue(withCredentials.Mode == OutputSpec::UploadMode::Synchronous);
+        Assert::IsTrue(withCredentials.fileCopyAsyncRunsSync);
+
+        const auto v = withCredentials.Validate();
+        Assert::IsTrue(v.verdict != OutputSpec::Upload::Verdict::Refuse, v.message.c_str());
+    }
+
+    TEST_METHOD(FileCopySyncAndOtherMethodsNotSwitched)
+    {
+        auto fileCopySync = MakeAnonymousBitsSmbUpload(OutputSpec::UploadMode::Synchronous);
+        fileCopySync.Method = OutputSpec::UploadMethod::FileCopy;
+        Assert::IsFalse(IsFileCopyAsync(fileCopySync));
+        Assert::IsFalse(ApplyFileCopySyncMode(fileCopySync));
+        Assert::IsFalse(fileCopySync.fileCopyAsyncRunsSync, L"a sync upload was not switched");
+
+        auto bitsAsync = MakeBitsSmbUpload(OutputSpec::UploadMode::Asynchronous);
+        Assert::IsFalse(IsFileCopyAsync(bitsAsync));
+        Assert::IsFalse(ApplyFileCopySyncMode(bitsAsync));
+        Assert::IsTrue(bitsAsync.Mode == OutputSpec::UploadMode::Asynchronous, L"BITS with credentials stays async");
+        Assert::IsFalse(bitsAsync.fileCopyAsyncRunsSync);
+    }
+
+    // The configuration as written: method="filecopy" mode="async" reaches CopyFileAgent as synchronous
+    TEST_METHOD(FileCopyAsyncFromXml)
+    {
+        OutputSpec::Upload anonymous;
+        Assert::IsTrue(SUCCEEDED(ReadInlineUpload(MakeUploadXml("filecopy", "file://nas/drop$", "async", ""), anonymous)));
+        Assert::IsTrue(anonymous.Method == OutputSpec::UploadMethod::FileCopy);
+        Assert::IsTrue(anonymous.Mode == OutputSpec::UploadMode::Synchronous, L"must run synchronously");
+        Assert::IsTrue(anonymous.fileCopyAsyncRunsSync, L"the configured async must stay known for the warnings");
+        const auto v = anonymous.Validate();
+        Assert::IsTrue(v.verdict != OutputSpec::Upload::Verdict::Refuse, v.message.c_str());
+
+        OutputSpec::Upload withCredentials;
+        Assert::IsTrue(SUCCEEDED(ReadInlineUpload(
+            MakeUploadXml("filecopy", "file://nas/drop$", "async", "user=\"u\" password=\"p\""), withCredentials)));
+        Assert::IsTrue(withCredentials.Mode == OutputSpec::UploadMode::Synchronous);
+        Assert::IsTrue(withCredentials.fileCopyAsyncRunsSync);
+
+        OutputSpec::Upload syncUpload;
+        Assert::IsTrue(SUCCEEDED(ReadInlineUpload(MakeUploadXml("filecopy", "file://nas/drop$", "sync", ""), syncUpload)));
+        Assert::IsTrue(syncUpload.Mode == OutputSpec::UploadMode::Synchronous);
+        Assert::IsFalse(syncUpload.fileCopyAsyncRunsSync);
     }
 };
 

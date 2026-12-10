@@ -13,7 +13,7 @@ import os
 import shutil
 from typing import NamedTuple
 
-from . import extract, ingest, scratch, sevenzip
+from . import extract, ingest, orcversion, scratch, sevenzip
 from .outcome import read_outcome
 
 OK = "ok"
@@ -353,6 +353,9 @@ def run_check(source: str, *, password=None, private_key=None, cms_backend=None,
     outcome_path = next((found for found in map(ingest.find_outcome_json,
                                                 ingest.sidecar_dirs(source, work)) if found),
                        None)
+
+    if not (one_line or as_json):
+        print(orcversion.describe(orcversion.from_files([outcome_path])))
 
     findings = []
     if outcome:

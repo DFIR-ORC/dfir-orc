@@ -8,6 +8,9 @@
 #include "stdafx.h"
 #include "FileMappingStream.h"
 
+#include <algorithm>
+#include <limits>
+
 #include "Text/Fmt/std_error_code.h"
 
 using namespace Orc;
@@ -159,6 +162,54 @@ HRESULT FileMappingStream::Write_(
     return S_OK;
 }
 
+HRESULT FileMappingStream::ReadAt_(
+    __in ULONG64 offset,
+    __out_bcount_part(cbBytes, *pcbBytesRead) PVOID pBuffer,
+    __in ULONGLONG cbBytes,
+    __out PULONGLONG pcbBytesRead)
+{
+    *pcbBytesRead = 0;
+    if (pBuffer == nullptr)
+        return E_INVALIDARG;
+    if (m_pMapped == nullptr || offset >= m_ullDataSize)
+        return S_OK;
+
+    const ULONGLONG toRead = std::min<ULONGLONG>(cbBytes, m_ullDataSize - offset);
+    CopyMemory(pBuffer, m_pMapped + offset, static_cast<size_t>(toRead));
+    *pcbBytesRead = toRead;
+    return S_OK;
+}
+
+HRESULT FileMappingStream::WriteAt_(
+    __in ULONG64 offset,
+    __in_bcount(cbBytes) const PVOID pBuffer,
+    __in ULONGLONG cbBytes,
+    __out PULONGLONG pcbBytesWritten)
+{
+    *pcbBytesWritten = 0;
+    if (pBuffer == nullptr)
+        return E_INVALIDARG;
+    if (m_pMapped == nullptr || m_dwProtect != PAGE_READWRITE)
+        return E_ACCESSDENIED;
+    if (cbBytes == 0)
+        return S_OK;
+    if (cbBytes > (std::numeric_limits<ULONG64>::max)() - offset)
+        return HRESULT_FROM_WIN32(ERROR_BUFFER_OVERFLOW);
+
+    const ULONGLONG end = offset + cbBytes;
+    if (end > m_ullDataSize)
+    {
+        if (HRESULT hr = CommitSize(end); FAILED(hr))
+            return hr;
+    }
+
+    CopyMemory(m_pMapped + offset, pBuffer, static_cast<size_t>(cbBytes));
+    if (end > m_ullDataSize)
+        m_ullDataSize = end;
+
+    *pcbBytesWritten = cbBytes;
+    return S_OK;
+}
 HRESULT FileMappingStream::SetFilePointer(
     __in LONGLONG DistanceToMove,
     __in DWORD dwMoveMethod,

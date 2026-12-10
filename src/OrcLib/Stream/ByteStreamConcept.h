@@ -41,6 +41,29 @@ public:
         return processed;
     }
 
+    size_t ReadAt(uint64_t offset, gsl::span<uint8_t> output, std::error_code& ec)
+    {
+        if (m_stream->CanReadAt() == S_OK)
+        {
+            uint64_t processed = 0;
+            HRESULT hr = m_stream->ReadAt(offset, output.data(), output.size(), &processed);
+            if (FAILED(hr))
+            {
+                ec.assign(hr, std::system_category());
+                Log::Debug("Failed to read byte stream at offset {} [{}]", offset, ec);
+                return processed;
+            }
+            return processed;
+        }
+
+        Seek(SeekDirection::kBegin, offset, ec);
+        if (ec)
+        {
+            return 0;
+        }
+        return Read(output, ec);
+    }
+
     size_t Write(BufferView& input, std::error_code& ec)
     {
         uint64_t processed = 0;

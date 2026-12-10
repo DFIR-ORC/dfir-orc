@@ -172,7 +172,7 @@ void FormatToWithoutEOL(OutputIt out, FmtArg0&& arg0, FmtArgs&&... args)
     }
     catch (const fmt::format_error& e)
     {
-        assert(nullptr && "Formatting error");
+        assert(false && "Formatting error");
         std::cerr << "Failed to format: " << e.what() << std::endl;
 
 #ifdef DEBUG

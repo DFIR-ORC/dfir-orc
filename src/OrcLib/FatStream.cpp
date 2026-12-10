@@ -135,60 +135,15 @@ FatStream::SetFilePointer(__in LONGLONG distanceToMove, __in DWORD dwMoveMethod,
     if (m_FatFileEntry == nullptr)
         return E_FAIL;
 
-    ULONGLONG ullNewFilePointer = 0;
     const SegmentDetailsMap& map(m_FatFileEntry->m_SegmentDetailsMap);
-    SegmentDetailsMap::const_iterator begin = map.begin();
-    SegmentDetailsMap::const_iterator end = map.end();
-
-    if (begin == end || GetSize() == 0)
+    if (map.empty() || GetSize() == 0)
         return E_FAIL;
 
+    ULONGLONG ullNewFilePointer = 0;
     switch (dwMoveMethod)
     {
         case FILE_CURRENT:
             ullNewFilePointer = m_CurrentPosition + distanceToMove;
-
-            if (ullNewFilePointer > GetSize())
-            {
-                m_CurrentPosition = GetSize();
-                m_CurrentSegmentDetails = end;
-            }
-            else
-            {
-                // find the right segment
-                if (distanceToMove > 0)
-                {
-                    for (SegmentDetailsMap::const_iterator it = m_CurrentSegmentDetails; it != end; it++)
-                    {
-                        const SegmentDetails& segmentDetails(it->second);
-
-                        if (it->first <= ullNewFilePointer && ullNewFilePointer < it->first + segmentDetails.mSize)
-                        {
-                            m_CurrentPosition = ullNewFilePointer;
-                            m_CurrentSegmentDetails = it;
-                            break;
-                        }
-                    }
-                }
-                else if (distanceToMove < 0)
-                {
-                    for (SegmentDetailsMap::const_iterator it = m_CurrentSegmentDetails; it != begin; it--)
-                    {
-                        if (it != end)
-                        {
-                            const SegmentDetails& segmentDetails(it->second);
-
-                            if (it->first <= ullNewFilePointer && ullNewFilePointer < it->first + segmentDetails.mSize)
-                            {
-                                m_CurrentPosition = ullNewFilePointer;
-                                m_CurrentSegmentDetails = it;
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-
             break;
 
         case FILE_END:
@@ -199,23 +154,6 @@ FatStream::SetFilePointer(__in LONGLONG distanceToMove, __in DWORD dwMoveMethod,
             }
 
             ullNewFilePointer = GetSize() + distanceToMove;
-            m_CurrentSegmentDetails = end;
-
-            for (SegmentDetailsMap::const_iterator it = m_CurrentSegmentDetails; it != begin; it--)
-            {
-                if (it != end)
-                {
-                    const SegmentDetails& segmentDetails(it->second);
-
-                    if (it->first <= ullNewFilePointer && ullNewFilePointer < it->first + segmentDetails.mSize)
-                    {
-                        m_CurrentPosition = ullNewFilePointer;
-                        m_CurrentSegmentDetails = it;
-                        break;
-                    }
-                }
-            }
-
             break;
 
         case FILE_BEGIN:
@@ -226,42 +164,36 @@ FatStream::SetFilePointer(__in LONGLONG distanceToMove, __in DWORD dwMoveMethod,
             }
 
             ullNewFilePointer = distanceToMove;
-            m_CurrentSegmentDetails = begin;
-
-            if (ullNewFilePointer > 0LL)
-            {
-                if (ullNewFilePointer <= GetSize())
-                {
-                    for (SegmentDetailsMap::const_iterator it = begin; it != end; it++)
-                    {
-                        const SegmentDetails& segmentDetails(it->second);
-
-                        if (it->first <= ullNewFilePointer && ullNewFilePointer < it->first + segmentDetails.mSize)
-                        {
-                            m_CurrentPosition = ullNewFilePointer;
-                            m_CurrentSegmentDetails = it;
-                            break;
-                        }
-                    }
-                }
-                else
-                {
-                    m_CurrentPosition = GetSize();
-                    m_CurrentSegmentDetails = end;
-                }
-            }
-            else
-            {
-                m_CurrentPosition = 0LL;
-            }
-
             break;
 
         default:
             return E_INVALIDARG;
     }
 
-    m_CurrentPosition = std::min(GetSize(), m_CurrentPosition);
+    // A position out of the file is clamped to its end, where a read returns nothing
+    if (ullNewFilePointer > GetSize())
+    {
+        ullNewFilePointer = GetSize();
+    }
+
+    // The segment holding the position: the last one starting at or before it. The first segment and the end of the
+    // file must be found too, a linear walk used to miss them and kept the previous position.
+    auto it = map.upper_bound(ullNewFilePointer);
+    if (it != map.begin())
+    {
+        --it;
+        if (ullNewFilePointer >= it->first + it->second.mSize)
+        {
+            it = map.end();
+        }
+    }
+    else
+    {
+        it = map.end();
+    }
+
+    m_CurrentPosition = ullNewFilePointer;
+    m_CurrentSegmentDetails = it;
 
     if (pCurrPointer)
         *pCurrPointer = m_CurrentPosition;

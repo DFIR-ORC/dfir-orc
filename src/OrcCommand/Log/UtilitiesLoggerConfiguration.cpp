@@ -414,7 +414,7 @@ void ApplyConsoleSinkLevel(UtilitiesLogger& logger, const UtilitiesLoggerConfigu
 
 void ApplyConsoleBacktraceTrigger(UtilitiesLogger& utilitiesLogger, const UtilitiesLoggerConfiguration& config)
 {
-    auto& console = utilitiesLogger.logger().Get(Logger::Facility::kConsole);
+    auto console = utilitiesLogger.logger().Get(Logger::Facility::kConsole);
     if (!console)
     {
         Log::Debug("Failed to retrieve console facility");
@@ -478,7 +478,7 @@ void ApplyFileSinkLevel(UtilitiesLogger& logger, const UtilitiesLoggerConfigurat
 
 void ApplyFileBacktraceTrigger(UtilitiesLogger& utilitiesLogger, const UtilitiesLoggerConfiguration& config)
 {
-    auto& file = utilitiesLogger.logger().Get(Logger::Facility::kLogFile);
+    auto file = utilitiesLogger.logger().Get(Logger::Facility::kLogFile);
     if (!file)
     {
         Log::Debug("Failed to retrieve log file facility");
@@ -560,7 +560,7 @@ Orc::Result<void> ApplySyslogConfiguration(UtilitiesLogger& utilitiesLogger, con
 {
     ApplySyslogSinkLevel(utilitiesLogger, config);
 
-    auto& syslog = utilitiesLogger.logger().Get(Logger::Facility::kSyslog);
+    auto syslog = utilitiesLogger.logger().Get(Logger::Facility::kSyslog);
     if (!syslog)
     {
         Log::Debug("Failed to retrieve journal facility");

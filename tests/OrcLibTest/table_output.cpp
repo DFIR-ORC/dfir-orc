@@ -24,6 +24,39 @@ using namespace std;
 using namespace Orc;
 using namespace Orc::Test;
 
+namespace {
+
+// A memory stream whose next write fails once armed, as on a full disk
+class FailOnceMemoryStream : public Orc::MemoryStream
+{
+public:
+    bool failNextWrite = false;
+
+    STDMETHOD(Write_)
+    (const PVOID pWriteBuffer, ULONGLONG cbBytesToWrite, PULONGLONG pcbBytesWritten) override
+    {
+        if (!failNextWrite)
+        {
+            return MemoryStream::Write_(pWriteBuffer, cbBytesToWrite, pcbBytesWritten);
+        }
+
+        failNextWrite = false;
+        if (pcbBytesWritten != nullptr)
+        {
+            *pcbBytesWritten = 0;
+        }
+        return HRESULT_FROM_WIN32(ERROR_DISK_FULL);
+    }
+};
+
+std::string MemoryStreamText(const Orc::MemoryStream& stream)
+{
+    const CBinaryBuffer content = stream.GetConstBuffer();
+    return std::string(reinterpret_cast<const char*>(content.GetData()), content.GetCount());
+}
+
+}  // namespace
+
 namespace Orc::Test {
 TEST_CLASS(TableOutput)
 {
@@ -195,6 +228,174 @@ public:
         {
             Log::Info(L"Table has {} bytes", stream->GetSize());
         }
+    }
+
+    // Close() flushes after rows were already flushed: a flush of the empty buffer must succeed and write nothing,
+    // converting 0 characters to UTF-8 used to fail and log "the last rows were not written" on every close
+    TEST_METHOD(CsvFlushEmptyBuffer)
+    {
+        using namespace Orc::TableOutput;
+        using namespace std::string_view_literals;
+
+        auto writer = GetCSVWriter(std::make_unique<CSV::Options>());
+        Assert::IsTrue((bool)writer, L"Failed to instantiate CSV writer");
+
+        auto memStream = std::make_shared<MemoryStream>();
+        Assert::IsTrue(SUCCEEDED(memStream->OpenForReadWrite()), L"Failed to open memory stream");
+        Assert::IsTrue(SUCCEEDED(writer->WriteToStream(memStream, false)), L"Failed to attach memory stream");
+
+        Schema schema {{ColumnType::UInt32Type, L"Id"}, {ColumnType::UTF16Type, L"Name"}};
+        Assert::IsTrue(SUCCEEDED(writer->SetSchema(schema)), L"Failed to set schema");
+
+        writer->WriteInteger(static_cast<DWORD>(1));
+        writer->WriteString(L"one"sv);
+        writer->WriteEndOfLine();
+        writer->WriteInteger(static_cast<DWORD>(2));
+        writer->WriteString(L"two"sv);
+        writer->WriteEndOfLine();
+
+        Assert::AreEqual(S_OK, writer->Flush(), L"Flush of the rows failed");
+        Assert::AreEqual(S_OK, writer->Flush(), L"Flush of the empty buffer failed");
+        Assert::AreEqual(S_OK, writer->Close(), L"Close failed");
+
+        const CBinaryBuffer content = memStream->GetConstBuffer();
+        const std::string_view expected = "\xEF\xBB\xBFId,Name\r\n1,\"one\"\r\n2,\"two\"\r\n"sv;
+        const std::string_view actual(reinterpret_cast<const char*>(content.GetData()), content.GetCount());
+        Assert::IsTrue(actual == expected, L"CSV content differs");
+    }
+
+    // #171: a name holding a lone surrogate (NTFS does not validate names) failed the UTF-8 conversion of the whole
+    // buffer, and every row of it was lost. The invalid unit is now written as U+FFFD, the other rows are kept.
+    TEST_METHOD(CsvInvalidUtf16KeepsTheRows)
+    {
+        using namespace Orc::TableOutput;
+        using namespace std::string_view_literals;
+
+        auto writer = GetCSVWriter(std::make_unique<CSV::Options>());
+        Assert::IsTrue((bool)writer, L"Failed to instantiate CSV writer");
+
+        auto memStream = std::make_shared<MemoryStream>();
+        Assert::IsTrue(SUCCEEDED(memStream->OpenForReadWrite()), L"Failed to open memory stream");
+        Assert::IsTrue(SUCCEEDED(writer->WriteToStream(memStream, false)), L"Failed to attach memory stream");
+
+        Schema schema {{ColumnType::UInt32Type, L"Id"}, {ColumnType::UTF16Type, L"Name"}};
+        Assert::IsTrue(SUCCEEDED(writer->SetSchema(schema)), L"Failed to set schema");
+
+        writer->WriteInteger(static_cast<DWORD>(1));
+        writer->WriteString(L"one"sv);
+        writer->WriteEndOfLine();
+        writer->WriteInteger(static_cast<DWORD>(2));
+        writer->WriteString(L"a\xD800" L"b"sv);
+        writer->WriteEndOfLine();
+        writer->WriteInteger(static_cast<DWORD>(3));
+        writer->WriteString(L"three"sv);
+        writer->WriteEndOfLine();
+
+        Assert::AreEqual(S_OK, writer->Close(), L"Close failed");
+
+        const std::string expected =
+            "\xEF\xBB\xBFId,Name\r\n1,\"one\"\r\n2,\"a\xEF\xBF\xBD" "b\"\r\n3,\"three\"\r\n";
+        Assert::IsTrue(MemoryStreamText(*memStream) == expected, L"CSV content differs");
+    }
+
+    // #171: the same, with the buffer flushed mid-row by the column holding the lone surrogate. Before, the flush
+    // failed, the column was not counted, the next values took the format of the column before them and
+    // WriteEndOfLine threw 'Too few columns'.
+    TEST_METHOD(CsvInvalidUtf16FlushedMidRow)
+    {
+        using namespace Orc::TableOutput;
+        using namespace std::string_view_literals;
+
+        auto options = std::make_unique<CSV::Options>();
+        options->dwBufferSize = 1;  // the smallest buffer, 2 pages: the long name below crosses its flush threshold
+        auto writer = GetCSVWriter(std::move(options));
+        Assert::IsTrue((bool)writer, L"Failed to instantiate CSV writer");
+
+        auto memStream = std::make_shared<MemoryStream>();
+        Assert::IsTrue(SUCCEEDED(memStream->OpenForReadWrite()), L"Failed to open memory stream");
+        Assert::IsTrue(SUCCEEDED(writer->WriteToStream(memStream, false)), L"Failed to attach memory stream");
+
+        Schema schema {{ColumnType::UInt32Type, L"Id"},
+                       {ColumnType::UTF16Type, L"Name"},
+                       {ColumnType::UInt64Type, L"Size"},
+                       {ColumnType::TimeStampType, L"Time"}};
+        Assert::IsTrue(SUCCEEDED(writer->SetSchema(schema)), L"Failed to set schema");
+
+        const FILETIME epoch {0, 0};
+        const std::wstring longName = std::wstring(4000, L'x') + L'\xD800';
+
+        writer->WriteInteger(static_cast<DWORD>(1));
+        writer->WriteString(L"one"sv);
+        writer->WriteInteger(static_cast<ULONGLONG>(10));
+        writer->WriteFileTime(epoch);
+        writer->WriteEndOfLine();
+        Assert::AreEqual(S_OK, writer->WriteInteger(static_cast<DWORD>(2)), L"Id of row 2");
+        Assert::AreEqual(S_OK, writer->WriteString(longName), L"Name of row 2 (flushed)");
+        Assert::AreEqual(S_OK, writer->WriteInteger(static_cast<ULONGLONG>(20)), L"Size of row 2");
+        Assert::AreEqual(S_OK, writer->WriteFileTime(epoch), L"Time of row 2");
+        writer->WriteEndOfLine();
+        writer->WriteInteger(static_cast<DWORD>(3));
+        writer->WriteString(L"three"sv);
+        writer->WriteInteger(static_cast<ULONGLONG>(30));
+        writer->WriteFileTime(epoch);
+        writer->WriteEndOfLine();
+
+        Assert::AreEqual(S_OK, writer->Close(), L"Close failed");
+
+        const std::string expected = "\xEF\xBB\xBFId,Name,Size,Time\r\n1,\"one\",10,1601-01-01 00:00:00.000\r\n2,\""
+            + std::string(4000, 'x') + "\xEF\xBF\xBD\",20,1601-01-01 00:00:00.000\r\n"
+            + "3,\"three\",30,1601-01-01 00:00:00.000\r\n";
+        Assert::IsTrue(MemoryStreamText(*memStream) == expected, L"CSV content differs");
+    }
+
+    // #171: a column write whose flush fails (here the stream write) still counts the column, its text was in the
+    // buffer: the rest of the row keeps its own formats and the next row is intact. The rows of the failed buffer
+    // are lost, the error is returned.
+    TEST_METHOD(CsvFailedFlushKeepsTheColumnCount)
+    {
+        using namespace Orc::TableOutput;
+        using namespace std::string_view_literals;
+
+        auto options = std::make_unique<CSV::Options>();
+        options->dwBufferSize = 1;  // the smallest buffer, 2 pages: the long name below crosses its flush threshold
+        auto writer = GetCSVWriter(std::move(options));
+        Assert::IsTrue((bool)writer, L"Failed to instantiate CSV writer");
+
+        auto memStream = std::make_shared<FailOnceMemoryStream>();
+        Assert::IsTrue(SUCCEEDED(memStream->OpenForReadWrite()), L"Failed to open memory stream");
+        Assert::IsTrue(SUCCEEDED(writer->WriteToStream(memStream, false)), L"Failed to attach memory stream");
+
+        Schema schema {{ColumnType::UInt32Type, L"Id"},
+                       {ColumnType::UTF16Type, L"Name"},
+                       {ColumnType::UInt64Type, L"Size"},
+                       {ColumnType::TimeStampType, L"Time"}};
+        Assert::IsTrue(SUCCEEDED(writer->SetSchema(schema)), L"Failed to set schema");
+
+        const FILETIME epoch {0, 0};
+
+        writer->WriteInteger(static_cast<DWORD>(1));
+        writer->WriteString(L"one"sv);
+        writer->WriteInteger(static_cast<ULONGLONG>(10));
+        writer->WriteFileTime(epoch);
+        writer->WriteEndOfLine();
+
+        memStream->failNextWrite = true;
+        Assert::AreEqual(S_OK, writer->WriteInteger(static_cast<DWORD>(2)), L"Id of row 2");
+        Assert::IsTrue(FAILED(writer->WriteString(std::wstring(4000, L'x'))), L"the flush of the name must fail");
+        Assert::AreEqual(S_OK, writer->WriteInteger(static_cast<ULONGLONG>(20)), L"Size of row 2");
+        Assert::AreEqual(S_OK, writer->WriteFileTime(epoch), L"Time of row 2");
+        Assert::AreEqual(S_OK, writer->WriteEndOfLine(), L"End of row 2");  // threw 'Too few columns' before
+        writer->WriteInteger(static_cast<DWORD>(3));
+        writer->WriteString(L"three"sv);
+        writer->WriteInteger(static_cast<ULONGLONG>(30));
+        writer->WriteFileTime(epoch);
+        writer->WriteEndOfLine();
+
+        Assert::AreEqual(S_OK, writer->Close(), L"Close failed");
+
+        const std::string expected =
+            "\xEF\xBB\xBF,20,1601-01-01 00:00:00.000\r\n3,\"three\",30,1601-01-01 00:00:00.000\r\n";
+        Assert::IsTrue(MemoryStreamText(*memStream) == expected, L"CSV content differs");
     }
 
     std::wstring GetFilePath(const std::wstring& strFileName)

@@ -23,3 +23,6 @@ extern const wchar_t* kProductNameStringW;
 
 extern const wchar_t* kOrcMetaVersionW;
 extern const wchar_t* kOrcMetaNameW;
+
+extern const char* kOrcCommitString;
+extern const wchar_t* kOrcCommitStringW;

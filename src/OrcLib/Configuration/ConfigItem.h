@@ -243,6 +243,10 @@ constexpr auto CONFIG_UPLOAD_AWS_CLOCK = 33U;
 constexpr auto CONFIG_UPLOAD_RETRY = 34U;
 constexpr auto CONFIG_UPLOAD_RETRY_DELAY = 35U;
 
+// keep_former_jobs (BITS, default off): a new run leaves the BITS jobs and stored credentials of former runs.
+// Appended to the shared upload tail like everything above, so no existing index moves.
+constexpr auto CONFIG_UPLOAD_KEEP_FORMER_JOBS = 36U;
+
 // <uploads>: several destinations, each one an <upload> fallback chain of its own. Attributes first,
 // then the <destination> list: AddAttribute and AddChildNodeList both require
 // dwIndex == SubItems.size(), so the order of these constants IS the registration order.

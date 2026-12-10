@@ -53,6 +53,8 @@ private:
     DWORD m_dwMaxCompressionUnit;
     ULONGLONG m_ullPosition;
     ULONGLONG m_uncompressedSize;
+    // In decoded bytes: the decoded data after it reads as zeros
+    ULONGLONG m_validDataSize;
 
     std::vector<boost::logic::tribool> m_IsBlockCompressed;
 

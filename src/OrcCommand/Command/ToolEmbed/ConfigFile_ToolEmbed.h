@@ -16,6 +16,7 @@
 
 constexpr auto TOOLEMBED_FILE2ARCHIVE_NAME = 0L;
 constexpr auto TOOLEMBED_FILE2ARCHIVE_PATH = 1L;
+constexpr auto TOOLEMBED_FILE2ARCHIVE_URL = 2L;
 
 constexpr auto TOOLEMBED_ARCHIVE_NAME = 0L;
 constexpr auto TOOLEMBED_ARCHIVE_FORMAT = 1L;
@@ -24,6 +25,7 @@ constexpr auto TOOLEMBED_FILE2ARCHIVE = 3L;
 
 constexpr auto TOOLEMBED_FILENAME = 0L;
 constexpr auto TOOLEMBED_FILEPATH = 1L;
+constexpr auto TOOLEMBED_FILE_URL = 2L;
 
 constexpr auto TOOLEMBED_PAIRNAME = 0L;
 constexpr auto TOOLEMBED_PAIRVALUE = 1L;

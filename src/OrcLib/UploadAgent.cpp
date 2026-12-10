@@ -13,6 +13,16 @@
 
 using namespace Orc;
 
+namespace {
+
+// 'authscheme="Kerberos"' means Kerberos only; the other schemes keep Negotiate and its fallback to NTLM
+SmbNtlmPolicy ToSmbNtlmPolicy(OutputSpec::UploadAuthScheme scheme)
+{
+    return scheme == OutputSpec::UploadAuthScheme::Kerberos ? SmbNtlmPolicy::Block : SmbNtlmPolicy::Allow;
+}
+
+}  // namespace
+
 void UploadAgent::run()
 {
     HRESULT hr = E_FAIL;
@@ -350,4 +360,108 @@ std::shared_ptr<UploadAgent> UploadAgent::CreateUploadAgent(
         return nullptr;
     }
     return retval;
+}
+
+namespace {
+
+std::wstring UploadRemote(const OutputSpec::Upload& config)
+{
+    return L"\\\\" + config.ServerName + config.RootPath;
+}
+
+std::wstring ConfiguredSmbAccount(const OutputSpec::Upload& config)
+{
+    return config.UserName.empty() ? std::wstring(L"anonymous (null session)") : config.UserName;
+}
+
+// The identity that writes the files changes: one warning, naming the account when Windows says it
+void WarnBorrowedSmbConnection(
+    const OutputSpec::Upload& config,
+    std::wstring_view agentName,
+    const std::wstring& remote)
+{
+    const std::wstring account = ReadSmbConnectionAccount(remote);
+    const std::wstring accountText = account.empty() ? std::wstring(L"an unknown account") : account;
+    const std::wstring configured = config.UserName.empty()
+        ? std::wstring(L"not through an anonymous session (null session)")
+        : fmt::format(L"without signing in as '{}'", config.UserName);
+
+    // An asynchronous job outlives DFIR-ORC: once that connection and its session are gone, Windows signs it in with
+    // the credential BITSAgent stored for the server, never with the identity running DFIR-ORC
+    const bool storedCredentialAfterwards =
+        UsesStoredSmbCredential(config) && config.Mode == OutputSpec::UploadMode::Asynchronous;
+    if (storedCredentialAfterwards)
+    {
+        Log::Warn(
+            L"{}: this session already has a connection to the server of '{}' under another account and Windows "
+            L"allows only one: the job goes through that connection while it lasts, {}, as {}, and with the stored "
+            L"credential of '{}' afterwards. Files are written as the account in use at that time",
+            agentName,
+            remote,
+            configured,
+            accountText,
+            config.UserName);
+        return;
+    }
+
+    Log::Warn(
+        L"{}: this session already has a connection to the server of '{}' under another account and Windows allows "
+        L"only one: the upload goes through that connection, {}, as {}. Files are written as that account",
+        agentName,
+        remote,
+        configured,
+        accountText);
+}
+
+}  // namespace
+
+void Orc::LogSmbConnectionConflict(
+    const OutputSpec::Upload& config,
+    std::wstring_view agentName,
+    std::wstring_view reason,
+    const std::error_code& ec)
+{
+    Log::Error(
+        L"{} cannot upload to '{}' as '{}': a connection to that server is already open in this session under another "
+        L"account and Windows allows only one; {}. Run DFIR-ORC from a local copy, name the server differently for the "
+        L"upload (DNS name instead of IP address, or the reverse), or remove the other connection [{}]",
+        agentName,
+        UploadRemote(config),
+        ConfiguredSmbAccount(config),
+        reason,
+        ec);
+}
+
+HRESULT
+Orc::OpenUploadSmbConnection(const OutputSpec::Upload& config, std::wstring_view agentName, SmbConnection& connection)
+{
+    const std::wstring remote = ::UploadRemote(config);
+    const SmbNtlmPolicy policy = ::ToSmbNtlmPolicy(config.AuthScheme);
+
+    const Result<void> opened = SmbConnection::Open(remote, config.UserName, config.Password, policy, connection);
+    if (!opened.has_error())
+    {
+        if (connection.IsBorrowed())
+        {
+            ::WarnBorrowedSmbConnection(config, agentName, remote);
+        }
+
+        return S_OK;
+    }
+
+    if (connection.State() == SmbConnectionState::Conflict)
+    {
+        LogSmbConnectionConflict(config, agentName, L"DFIR-ORC could not use that connection", opened.error());
+        connection.Close();
+        return ToHRESULT(opened.error());
+    }
+
+    // Fail closed: without this connection, the uploads would reach the share as this process (see the header)
+    Log::Error(
+        L"{} failed to add a connection to '{}' as '{}', nothing is uploaded [{}]",
+        agentName,
+        remote,
+        config.UserName.empty() ? std::wstring(L"anonymous (null session)") : config.UserName,
+        opened.error());
+    return ToHRESULT(opened.error());
 }

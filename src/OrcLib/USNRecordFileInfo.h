@@ -12,11 +12,17 @@
 #include "Utils/BufferView.h"
 
 #include <cstdint>
+#include <string_view>
 #include <vector>
 
 #pragma managed(push, off)
 
 namespace Orc {
+
+// A name from the root of its volume, as the MFT walker names files: 'C:\Windows\INF\acpi.PNF' read through 'C:' is
+// '\Windows\INF\acpi.PNF'. A name under a parent the journal did not resolve starts with a placeholder, not with the
+// root, and is kept.
+std::wstring_view VolumeRelativeName(std::wstring_view fullName, std::wstring_view rootPath);
 
 struct FILE_STREAM_INFORMATION
 {
@@ -74,6 +80,9 @@ public:
 
     virtual HRESULT WriteSecDescrID(ITableOutput& output);
 
+    HRESULT HandleIntentions(const Intentions& intention, ITableOutput& output) override;
+
+    // 'szFullFileName' opens the file: it starts with the volume's short name ('C:'), the root it is mounted on
     USNRecordFileInfo(
         LPCWSTR szComputerName,
         const std::shared_ptr<VolumeReader>& pVolReader,

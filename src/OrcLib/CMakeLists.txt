@@ -660,7 +660,11 @@ source_group(Filesystem
 set(SRC_STREAM
     "Stream/BasicStreamReader.h"
     "Stream/BufferStreamConcept.h"
+    "Stream/BufferStreamReader.h"
+    "Stream/BufferStreamReader.cpp"
     "Stream/ByteStreamConcept.h"
+    "Stream/PageFaultMapping.h"
+    "Stream/PageFaultMapping.cpp"
     "Stream/SeekDirection.h"
     "Stream/SpanStreamConcept.h"
     "Stream/Stream.h"
@@ -800,6 +804,16 @@ set(SRC_NETWORK_HTTP
 
 source_group(Network\\Http FILES ${SRC_NETWORK_HTTP})
 
+# SMB connections (net use) with explicit credentials, NTLM allowed or blocked
+set(SRC_NETWORK_SMB
+    "Network/Smb/SmbConnection.cpp"
+    "Network/Smb/SmbConnection.h"
+    "Network/Smb/SmbStoredCredential.cpp"
+    "Network/Smb/SmbStoredCredential.h"
+)
+
+source_group(Network\\Smb FILES ${SRC_NETWORK_SMB})
+
 set(SRC_LOG
     "Log/BackTraceSink.h"
     "Log/FileSink.h"
@@ -881,6 +895,8 @@ set(SRC_UTILITIES
     "OrcException.h"
     "Flags.cpp"
     "Flags.h"
+    "Utils/AtomicSharedPtr.h"
+    "Utils/BigEndian.h"
     "Utils/BufferView.h"
     "Utils/BufferSpan.h"
     "Utils/ComparisonOperator.h"
@@ -888,6 +904,7 @@ set(SRC_UTILITIES
     "Utils/EnumFlags.h"
     "Utils/Guard.h"
     "Utils/Guard/Com.h"
+    "Utils/Guard/NetApi.h"
     "Utils/Guard/Winsock.h"
     "Utils/Guard/Winsock.cpp"
     "Utils/Locker.h"
@@ -895,6 +912,8 @@ set(SRC_UTILITIES
     "Utils/MapFile.h"
     "Utils/MapFile.cpp"
     "Utils/MetaPtr.h"
+    "Utils/RemotePath.cpp"
+    "Utils/RemotePath.h"
     "Utils/Result.h"
     "Utils/Round.h"
     "Utils/StackStash.h"
@@ -1067,6 +1086,7 @@ add_library(OrcLib
         ${SRC_TEXT_PRINT}
         ${SRC_INOUT_UPLOAD}
         ${SRC_NETWORK_HTTP}
+        ${SRC_NETWORK_SMB}
         ${SRC_LOG}
         ${SRC_OBJECT}
         ${SRC_REGISTRY}

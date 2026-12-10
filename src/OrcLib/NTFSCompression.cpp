@@ -13,6 +13,8 @@
 #include "Log/Log.h"
 #include "Text/Fmt/ByteQuantity.h"
 
+#include <algorithm>
+
 /* uncompression values */
 constexpr auto NTFS_TOKEN_MASK = 1;
 constexpr auto NTFS_SYMBOL_TOKEN = 0;
@@ -94,6 +96,11 @@ HRESULT Orc::ntfs_uncompress_done(NTFS_COMP_INFO* comp)
  */
 HRESULT Orc::ntfs_uncompress_compunit(NTFS_COMP_INFO* comp)
 {
+    // Every chunk stands for 4096 bytes of output: a chunk that decodes shorter is zero padded, else the chunks after
+    // it are shifted (ntfs-3g pads the same way)
+    constexpr size_t kChunkSize = 4096;
+    size_t chunkIndex = 0;
+
     comp->uncomp_idx = 0;
 
     /* Cycle through the compressed data
@@ -122,19 +129,41 @@ HRESULT Orc::ntfs_uncompress_compunit(NTFS_COMP_INFO* comp)
 
         Log::Trace(L"ntfs_uncompress_compunit: Block size is {}", Traits::ByteQuantity(blk_size));
 
-        /* The MSB identifies if the block is compressed */
-        UCHAR iscomp;  // set to 1 if block is compressed
-        if ((comp->comp_buf[cl_index + 1] & 0x8000) == 0)
-            iscomp = 0;
-        else
-            iscomp = 1;
+        const size_t chunkStart = chunkIndex * kChunkSize;
+        if (comp->uncomp_idx > chunkStart || chunkStart > comp->buf_size_b)
+        {
+            Log::Debug(
+                "ntfs_uncompress_compunit: chunk #{} out of place (output: {}, chunk start: {}, buffer: {})",
+                chunkIndex,
+                comp->uncomp_idx,
+                chunkStart,
+                comp->buf_size_b);
+            return E_FAIL;
+        }
+
+        std::fill(comp->uncomp_buf + comp->uncomp_idx, comp->uncomp_buf + chunkStart, 0);
+        comp->uncomp_idx = chunkStart;
+        ++chunkIndex;
+
+        // The high bit of the 16-bit chunk header, so of its second byte, tells a compressed chunk. A chunk stored
+        // uncompressed always holds its whole 4096 bytes.
+        bool iscomp = (comp->comp_buf[cl_index + 1] & 0x80) != 0;
+        if (!iscomp && blk_size - 2 != kChunkSize)
+        {
+            // Decoded as compressed, as 10.4.0 does: such a header is what a unit with zeroed or lost clusters shows
+            // (snapshot of #150). Failing the unit made the caller copy it raw, dropping the chunks already decoded.
+            Log::Debug(
+                "ntfs_uncompress_compunit: chunk #{} of {} bytes not flagged compressed, decoded as compressed",
+                chunkIndex - 1,
+                blk_size - 2);
+            iscomp = true;
+        }
 
         // keep track of where this block started in the buffer
         size_t blk_st_uncomp = comp->uncomp_idx;  // index into uncompressed buffer where block started
         cl_index += 2;
 
-        // the 4096 size seems to occur at the same times as no compression
-        if ((iscomp) || (blk_size - 2 != 4096))
+        if (iscomp)
         {
 
             // cycle through the block

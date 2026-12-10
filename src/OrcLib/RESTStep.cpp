@@ -1217,7 +1217,7 @@ std::wstring ResolveUploadTemplate(
     return result;
 }
 
-bool Orc::IsSafeRequestPath(const std::wstring& resolvedPath)
+bool IsSafeRequestPath(const std::wstring& resolvedPath)
 {
     if (resolvedPath.empty() || resolvedPath[0] != L'/')
     {
@@ -1269,7 +1269,7 @@ bool Orc::IsSafeRequestPath(const std::wstring& resolvedPath)
     return true;
 }
 
-bool Orc::IsSafeHeaderLine(const std::wstring& resolvedHeader)
+bool IsSafeHeaderLine(const std::wstring& resolvedHeader)
 {
     if (HasControlCharacter(resolvedHeader))
     {
@@ -1287,7 +1287,7 @@ bool Orc::IsSafeHeaderLine(const std::wstring& resolvedHeader)
     return true;
 }
 
-bool Orc::IsAcceptableCaptureValue(const std::wstring& value, RESTResponseCapture::Source source)
+bool IsAcceptableCaptureValue(const std::wstring& value, RESTResponseCapture::Source source)
 {
     if (value.size() > kMaxCaptureValueChars)
     {

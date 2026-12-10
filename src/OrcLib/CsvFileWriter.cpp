@@ -19,6 +19,8 @@
 
 #include "ByteStream.h"
 #include "FileStream.h"
+#include "Text/Iconv.h"
+#include "Utils/BufferSpan.h"
 
 #include "OrcException.h"
 
@@ -45,6 +47,19 @@ struct WriterT : public Orc::TableOutput::CSV::Writer
     {
     }
 };
+
+// Copies 'source' into 'target', truncated to fit and always terminated: the writer keeps its own copy of the name,
+// the caller's string does not outlive the call
+void CopyTruncated(std::wstring_view source, BasicBufferSpan<WCHAR> target)
+{
+    if (target.empty())
+    {
+        return;
+    }
+
+    const size_t copied = source.copy(target.data(), target.size() - 1);
+    target[copied] = L'\0';
+}
 
 // Returns the format string for a non-string column, e.g. L",{:02X}" or L",{}".
 // 'leadingDelimiter' is either the CSV delimiter or an empty string for the
@@ -110,7 +125,10 @@ HRESULT Orc::TableOutput::CSV::WriterTermination::operator()()
 {
     if (auto pWriter = m_pWriter.lock(); pWriter)
     {
-        pWriter->Flush();
+        if (HRESULT hr = pWriter->Flush(); FAILED(hr))
+        {
+            Log::Error(L"CSV: the last rows were not written at termination [{}]", SystemError(hr));
+        }
     }
     return S_OK;
 }
@@ -187,8 +205,8 @@ STDMETHODIMP Orc::TableOutput::CSV::Writer::SetSchema(const Schema& schema)
     {
         if (auto hr = WriteHeaders(m_Schema); FAILED(hr))
         {
-            if (wcslen(m_szFileName) > 0)
-                Log::Error(L"Could not write headers to file '{}'", m_szFileName);
+            if (const std::wstring_view fileName(m_szFileName); !fileName.empty())
+                Log::Error(L"Could not write headers to file '{}'", fileName);
             else
                 Log::Error(L"Could not write headers to stream");
             return hr;
@@ -213,7 +231,6 @@ STDMETHODIMP Orc::TableOutput::CSV::Writer::InitializeBuffer(DWORD dwBufferSize)
 
     DWORD dwBytesToAlloc = dwPagesToAlloc * PageSize();
     m_buffer.reserve(dwBytesToAlloc / sizeof(decltype(m_buffer)::value_type));
-    m_bufferUtf8.reserve(dwBytesToAlloc);
 
     return S_OK;
 }
@@ -275,7 +292,10 @@ HRESULT Orc::TableOutput::CSV::Writer::WriteToFile(const WCHAR* szFileName)
         return hr;
     }
 
-    return WriteToStream(pFileStream, true);
+    // Named after WriteToStream, which clears the name of the former stream
+    hr = WriteToStream(pFileStream, true);
+    CopyTruncated(szFileName, m_szFileName);
+    return hr;
 }
 
 STDMETHODIMP Orc::TableOutput::CSV::Writer::WriteToStream(const std::shared_ptr<ByteStream>& pStream, bool bCloseStream)
@@ -287,6 +307,9 @@ STDMETHODIMP Orc::TableOutput::CSV::Writer::WriteToStream(const std::shared_ptr<
 
     m_bCloseStream = bCloseStream;
     m_pByteStream = pStream;
+
+    // A bare stream (e.g. the pipe to an archive) has no name: WriteToFile names its file afterwards
+    m_szFileName[0] = L'\0';
 
     if (auto hr = WriteBOM(); FAILED(hr))
         return hr;
@@ -313,37 +336,33 @@ STDMETHODIMP Orc::TableOutput::CSV::Writer::Flush()
         return S_OK;
     }
 
+    // Close() and the termination handler flush what is left, often nothing: converting 0 characters fails with
+    // ERROR_INVALID_PARAMETER, which reported lost rows on every CSV close
+    if (m_buffer.size() == 0)
+    {
+        return S_OK;
+    }
+
+    std::string utf8;
     std::string_view writeBuffer;
     ULONGLONG bytesToWrite = 0;
 
     switch (m_Options->Encoding)
     {
         case OutputSpec::Encoding::UTF8: {
-            // Worst case: 3 UTF-8 bytes per UTF-16 code unit (BMP ceiling)
-            // Surrogate pairs (4 UTF-16 bytes) also produce 4 UTF-8 bytes, so 3x is the safe multiplier
-            const size_t kMaxUtf8Cb = m_buffer.size() * 3 + 1;
-
-            m_bufferUtf8.resize(kMaxUtf8Cb);
-
-            constexpr DWORD kWcErrInvalidChars = 0x00000080;
-            const int written = WideCharToMultiByte(
-                CP_UTF8,
-                kWcErrInvalidChars,  // fail on invalid UTF-16, never silently corrupt
-                m_buffer.data(),
-                static_cast<int>(m_buffer.size()),
-                m_bufferUtf8.data(),
-                static_cast<int>(m_bufferUtf8.size()),
-                nullptr,
-                nullptr);
-
-            if (written == 0)
+            // Not strict (no WC_ERR_INVALID_CHARS): XP and 2003 refuse that flag, which left every CSV empty (#170),
+            // and invalid UTF-16 (a file name with an unpaired surrogate) lost every row of the buffer (#171). The
+            // invalid unit is written as U+FFFD instead.
+            std::error_code ec;
+            utf8 = ToUtf8(std::wstring_view(m_buffer.data(), m_buffer.size()), ec);
+            if (ec)
             {
-                Log::Debug("Flush: WideCharToMultiByte failed (error: {})", GetLastError());
-                return HRESULT_FROM_WIN32(GetLastError());
+                Log::Debug(L"Flush: UTF-16 to UTF-8 conversion failed [{}]", ec);
+                return ToHRESULT(ec);
             }
 
-            bytesToWrite = static_cast<ULONGLONG>(written);
-            writeBuffer = std::string_view(m_bufferUtf8.data(), bytesToWrite);
+            bytesToWrite = static_cast<ULONGLONG>(utf8.size());
+            writeBuffer = utf8;
             break;
         }
 
@@ -383,7 +402,12 @@ STDMETHODIMP Orc::TableOutput::CSV::Writer::Close()
         m_pTermination = nullptr;
     }
 
-    Flush();
+    // Said at Error: a table that lost its last rows looks complete otherwise, and on XP every CSV was empty with
+    // nothing above Debug in the logs (#170)
+    if (HRESULT hr = Flush(); FAILED(hr))
+    {
+        Log::Error(L"CSV '{}': the last rows were not written [{}]", std::wstring_view(m_szFileName), SystemError(hr));
+    }
 
     if (m_pByteStream != nullptr && m_bCloseStream)
     {
@@ -401,14 +425,7 @@ HRESULT Orc::TableOutput::CSV::Writer::WriteStringColumn(std::wstring_view value
     AppendCsvEscaped(m_buffer, value);
     m_buffer.append(col->Suffix.data(), col->Suffix.data() + col->Suffix.size());
 
-    if (auto hr = CheckAndFlushBuffer(); FAILED(hr))
-    {
-        AbandonColumn();
-        return hr;
-    }
-
-    AddColumnAndCheckNumbers();
-    return S_OK;
+    return CountColumnAndFlush();
 }
 
 HRESULT Orc::TableOutput::CSV::Writer::AddColumnAndCheckNumbers()
@@ -458,11 +475,10 @@ STDMETHODIMP Orc::TableOutput::CSV::Writer::WriteNothing()
 {
     if (m_dwColumnCounter > 0)  // First column does not need the ",", second column will be prepended with it
     {
-        if (auto hr = FormatToBuffer(m_Options->Delimiter); FAILED(hr))
+        if (auto hr = AppendToBuffer(m_Options->Delimiter); FAILED(hr))
             return hr;
     }
-    AddColumnAndCheckNumbers();
-    return S_OK;
+    return CountColumnAndFlush();
 }
 
 HRESULT
@@ -503,9 +519,13 @@ STDMETHODIMP Orc::TableOutput::CSV::Writer::WriteAttributes(DWORD dwFileAttribut
 
 HRESULT Orc::TableOutput::CSV::Writer::WriteFileTime(FILETIME fileTime)
 {
-    // Convert the Create time to System time.
-    SYSTEMTIME stUTC;
-    FileTimeToSystemTime(&fileTime, &stUTC);
+    // Convert the time to system time. A FILETIME outside the representable range (2^63 and above) does not
+    // convert: write an empty column rather than formatting an unset SYSTEMTIME.
+    SYSTEMTIME stUTC {};
+    if (!FileTimeToSystemTime(&fileTime, &stUTC))
+    {
+        return WriteNothing();
+    }
 
     if (auto hr = FormatColumn(
             fmt::arg(L"YYYY", stUTC.wYear),
@@ -520,8 +540,7 @@ HRESULT Orc::TableOutput::CSV::Writer::WriteFileTime(FILETIME fileTime)
         AbandonColumn();
         return hr;
     }
-    AddColumnAndCheckNumbers();
-    return S_OK;
+    return CountColumnAndFlush();
 }
 
 STDMETHODIMP Orc::TableOutput::CSV::Writer::WriteFileTime(LONGLONG fileTime)
@@ -557,8 +576,7 @@ STDMETHODIMP Orc::TableOutput::CSV::Writer::WriteTimeStamp(tm tmStamp)
         AbandonColumn();
         return hr;
     }
-    AddColumnAndCheckNumbers();
-    return S_OK;
+    return CountColumnAndFlush();
 }
 
 STDMETHODIMP Orc::TableOutput::CSV::Writer::WriteFileSize(LARGE_INTEGER fileSize)

@@ -35,6 +35,9 @@ constexpr auto GETSAMPLES_AUTORUNS = 11L;
 constexpr auto GETSAMPLES_NOLIMITS = 12L;
 constexpr auto GETSAMPLES_NOSIGCHECK = 13L;
 
+// 'samples' node attributes after the common CONFIG_MAXTOTALBYTES..CONFIG_MAXSAMPLECOUNT ones
+constexpr auto GETSAMPLES_SAMPLES_SAMPLE_NAME_FORMAT = 3L;
+
 namespace Orc::Config::GetSamples {
 HRESULT root(ConfigItem& item);
 }

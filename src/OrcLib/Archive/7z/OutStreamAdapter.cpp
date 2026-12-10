@@ -15,7 +15,7 @@
 
 using namespace Orc::Archive;
 
-STDMETHODIMP OutStreamAdapter::Write(const void* data, UInt32 size, UInt32* processedSize)
+STDMETHODIMP OutStreamAdapter::Write(const void* data, UInt32 size, UInt32* processedSize) throw()
 {
     ULARGE_INTEGER written = {0};
     HRESULT hr = m_stream->Write((const PVOID)data, size, &written.QuadPart);
@@ -27,7 +27,7 @@ STDMETHODIMP OutStreamAdapter::Write(const void* data, UInt32 size, UInt32* proc
     return hr;
 }
 
-STDMETHODIMP OutStreamAdapter::Seek(Int64 offset, UInt32 seekOrigin, UInt64* newPosition)
+STDMETHODIMP OutStreamAdapter::Seek(Int64 offset, UInt32 seekOrigin, UInt64* newPosition) throw()
 {
     LARGE_INTEGER move;
     ULARGE_INTEGER newPos;
@@ -42,7 +42,7 @@ STDMETHODIMP OutStreamAdapter::Seek(Int64 offset, UInt32 seekOrigin, UInt64* new
     return hr;
 }
 
-STDMETHODIMP OutStreamAdapter::SetSize(UInt64 newSize)
+STDMETHODIMP OutStreamAdapter::SetSize(UInt64 newSize) throw()
 {
     ULARGE_INTEGER size;
     size.QuadPart = newSize;

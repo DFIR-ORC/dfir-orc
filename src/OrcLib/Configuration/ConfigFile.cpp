@@ -706,6 +706,22 @@ HRESULT ConfigFile::AddSampleName(ConfigItem& item, const std::wstring& sampleNa
     return S_OK;
 }
 
+HRESULT ConfigFile::AddSample(ConfigItem& item, const std::wstring& samplePath, const std::wstring& sampleFileName)
+{
+    if (!samplePath.empty())
+    {
+        return AddSamplePath(item, samplePath);
+    }
+
+    if (!sampleFileName.empty())
+    {
+        return AddSampleName(item, sampleFileName);
+    }
+
+    Log::Debug(L"Sample has neither a path nor a file name, not added to the configuration");
+    return S_FALSE;
+}
+
 HRESULT ConfigFile::SetLocations(ConfigItem& item, const std::vector<std::shared_ptr<Location>>& locs)
 {
     if (item.Type != ConfigItem::NODELIST)

@@ -58,7 +58,7 @@ std::ios_base::openmode ToOpenMode(FileDisposition disposition)
         case FileDisposition::Truncate:
             return std::ios_base::trunc;
         default:
-            assert(nullptr);
+            assert(false);
             return std::ios_base::ate;
     }
 }

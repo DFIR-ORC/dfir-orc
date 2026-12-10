@@ -82,6 +82,10 @@ public:
     HRESULT AddSampleName(ConfigItem& item, const std::wstring& sampleName);
     HRESULT AddSamplePath(ConfigItem& item, const std::wstring& samplePath);
 
+    // Adds a path entry when samplePath is set, else a name entry: a sample with no volume location found
+    // is only known by its file name. Returns S_FALSE and adds nothing when both are empty.
+    HRESULT AddSample(ConfigItem& item, const std::wstring& samplePath, const std::wstring& sampleFileName);
+
     HRESULT GetSampleNames(const ConfigItem& item, std::vector<std::wstring>& sampleNames);
 
     HRESULT SetLocations(ConfigItem& item, const std::vector<std::shared_ptr<Location>>& locs);

@@ -34,6 +34,11 @@ add_executable(FastFind
 	"Compatibility.manifest"
 )
 
+orc_add_rc_binary_depends("${CMAKE_CURRENT_SOURCE_DIR}/FastFind.rc")
+
+# OrcCommand.rc comes with OrcCommand and is compiled here too
+orc_add_rc_binary_depends("${ORC_ROOT}/src/OrcCommand/OrcCommand.rc")
+
 target_include_directories(FastFind
     PRIVATE
         ${Boost_INCLUDE_DIRS}

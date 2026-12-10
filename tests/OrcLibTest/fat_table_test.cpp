@@ -83,5 +83,23 @@ public:
             Assert::IsTrue(true == entry.IsFree());
         }
     }
+
+    // A chain looping back on one of its clusters stops at the loop and fails, keeping the clusters before it
+    TEST_METHOD(FatTableChainLoopTest)
+    {
+        // 2 -> 3 -> 4 -> 3, and 5 -> 5
+        uint32_t entries[] = {0x0FFFFFF8, 0x0FFFFFFF, 3, 4, 3, 5};
+
+        FatTable fatTable(FatTable::FAT32);
+        CBinaryBuffer buffer(reinterpret_cast<unsigned char*>(entries), sizeof(entries));
+        fatTable.AddChunk(std::make_shared<CBinaryBuffer>(buffer));
+
+        FatTable::ClusterChain clusterChain;
+        Assert::IsTrue(HRESULT_FROM_WIN32(ERROR_FILE_CORRUPT) == fatTable.FillClusterChain(2, clusterChain));
+        Assert::AreEqual(size_t(3), clusterChain.size());
+
+        Assert::IsTrue(HRESULT_FROM_WIN32(ERROR_FILE_CORRUPT) == fatTable.FillClusterChain(5, clusterChain));
+        Assert::AreEqual(size_t(1), clusterChain.size());
+    }
 };
 }  // namespace Orc::Test

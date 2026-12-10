@@ -10,6 +10,9 @@
 
 #include "MemoryStream.h"
 
+#include <algorithm>
+#include <limits>
+
 #include "Temporary.h"
 #include "BinaryBuffer.h"
 
@@ -271,8 +274,38 @@ HRESULT MemoryStream::SetBufferSize(size_t dwCommitSize, size_t dwReserveSize)
     return S_OK;
 }
 
-/*
+HRESULT MemoryStream::EnsureCapacity(size_t end)
+{
+    if (m_pBuffer != NULL && m_cbBufferCommitSize >= end)
+        return S_OK;
 
+    size_t dwAllocSize = std::max(MEMORY_STREAM_MIN_ALLOC, m_cbBufferCommitSize);
+
+    if (dwAllocSize < MEMORY_STREAM_EXPONENTIAL_THRESHOLD)
+    {
+        // Exponentially increase the size of the buffer by rounding up the
+        // number of needed bytes to a power of 2
+        while (dwAllocSize < end && dwAllocSize < dwAllocSize * 2)
+        {
+            dwAllocSize *= 2;
+        }
+
+        if (dwAllocSize < end)
+        {
+            Log::Error("Alloc size overflowed while rounding up");
+            return E_OUTOFMEMORY;
+        }
+    }
+    else
+    {
+        // Threshold was reached, start growing the buffer linearly.
+        dwAllocSize = end + MEMORY_STREAM_THRESHOLD_INCREMENT;
+    }
+
+    return SetBufferSize(dwAllocSize, m_cbReservedBytes);
+}
+
+/*
 MemoryStream::Write
 
 Writes data to the memory stream. The buffer grows to accomidate data
@@ -289,8 +322,6 @@ HRESULT MemoryStream::Write_(
     __out_opt PULONGLONG pcbBytesWritten)
 {
     HRESULT hr = E_FAIL;
-    PBYTE pNewBuffer = NULL;
-    size_t dwAllocSize = 0;
 
     if (pWriteBuffer == NULL)
         return E_INVALIDARG;
@@ -308,37 +339,15 @@ HRESULT MemoryStream::Write_(
         return hr;
     }
 
-    // Check whether we need to expand the buffer
-    if (m_pBuffer == NULL || m_cbBufferCommitSize < cbBytesToWrite + m_dwCurrFilePointer)
+    // The sum is computed in 64 bits; it must fit size_t before it is narrowed (it cannot on x86 for a >= 4 GiB write).
+    if (cbBytesToWrite + m_dwCurrFilePointer > static_cast<ULONGLONG>((std::numeric_limits<size_t>::max)()))
     {
-        // Expand the buffer
-        pNewBuffer = NULL;
-        dwAllocSize = std::max(MEMORY_STREAM_MIN_ALLOC, m_cbBufferCommitSize);
-
-        if (dwAllocSize < MEMORY_STREAM_EXPONENTIAL_THRESHOLD)
-        {
-            // Exponentially increase the size of the buffer by rounding up the
-            // number of needed bytes to a power of 2
-            while (dwAllocSize < cbBytesToWrite + m_dwCurrFilePointer && dwAllocSize < dwAllocSize * 2)
-            {
-                dwAllocSize *= 2;
-            }
-
-            if (dwAllocSize < cbBytesToWrite + m_dwCurrFilePointer)
-            {
-                Log::Error("Alloc size overflowed while rounding up");
-                return E_OUTOFMEMORY;
-            }
-        }
-        else
-        {
-            // Threshold was reached, start growing the buffer linearly.
-            dwAllocSize = static_cast<size_t>(cbBytesToWrite) + m_dwCurrFilePointer + MEMORY_STREAM_THRESHOLD_INCREMENT;
-        }
-
-        if (FAILED(hr = SetBufferSize(dwAllocSize, m_cbReservedBytes)))
-            return hr;
+        Log::Error("Write would exceed the addressable buffer size");
+        return HRESULT_FROM_WIN32(ERROR_BUFFER_OVERFLOW);
     }
+
+    if (FAILED(hr = EnsureCapacity(static_cast<size_t>(cbBytesToWrite + m_dwCurrFilePointer))))
+        return hr;
 
     // Copy data into the stream buffer
     CopyMemory(m_pBuffer + m_dwCurrFilePointer, pWriteBuffer, (size_t)cbBytesToWrite);
@@ -350,6 +359,74 @@ HRESULT MemoryStream::Write_(
     {
         *pcbBytesWritten = cbBytesToWrite;
     }
+    return S_OK;
+}
+
+STDMETHODIMP MemoryStream::CanReadAt()
+{
+    return m_pBuffer != NULL ? S_OK : S_FALSE;
+}
+
+STDMETHODIMP MemoryStream::CanWriteAt()
+{
+    return (m_pBuffer != NULL && !m_bReadOnly) ? S_OK : S_FALSE;
+}
+
+HRESULT MemoryStream::ReadAt_(
+    __in ULONG64 offset,
+    __out_bcount_part(cbBytes, *pcbBytesRead) PVOID pReadBuffer,
+    __in ULONGLONG cbBytes,
+    __out PULONGLONG pcbBytesRead)
+{
+    *pcbBytesRead = 0;
+
+    if (pReadBuffer == NULL)
+        return E_INVALIDARG;
+    if (m_pBuffer == NULL || offset >= m_cbBuffer)
+        return S_OK;
+
+    const size_t available = m_cbBuffer - static_cast<size_t>(offset);
+    const size_t toRead = static_cast<size_t>(std::min<ULONGLONG>(cbBytes, available));
+    CopyMemory(pReadBuffer, m_pBuffer + static_cast<size_t>(offset), toRead);
+
+    *pcbBytesRead = toRead;
+    return S_OK;
+}
+
+HRESULT MemoryStream::WriteAt_(
+    __in ULONG64 offset,
+    __in_bcount(cbBytesToWrite) const PVOID pWriteBuffer,
+    __in ULONGLONG cbBytesToWrite,
+    __out PULONGLONG pcbBytesWritten)
+{
+    *pcbBytesWritten = 0;
+
+    if (pWriteBuffer == NULL)
+        return E_INVALIDARG;
+    if (m_bReadOnly)
+    {
+        Log::Debug("Invalid positional write to read-only memory stream");
+        return E_ACCESSDENIED;
+    }
+    if (cbBytesToWrite == 0)
+        return S_OK;
+
+    constexpr ULONG64 kMaxSize = (std::numeric_limits<size_t>::max)();
+    if (offset > kMaxSize || cbBytesToWrite > kMaxSize - offset)
+    {
+        Log::Debug(
+            "Positional write would overflow the memory stream (offset: {:#x}, bytes: {})", offset, cbBytesToWrite);
+        return HRESULT_FROM_WIN32(ERROR_BUFFER_OVERFLOW);
+    }
+
+    const size_t end = static_cast<size_t>(offset + cbBytesToWrite);
+    if (HRESULT hr = EnsureCapacity(end); FAILED(hr))
+        return hr;
+
+    CopyMemory(m_pBuffer + static_cast<size_t>(offset), pWriteBuffer, static_cast<size_t>(cbBytesToWrite));
+    m_cbBuffer = std::max(m_cbBuffer, end);
+
+    *pcbBytesWritten = cbBytesToWrite;
     return S_OK;
 }
 

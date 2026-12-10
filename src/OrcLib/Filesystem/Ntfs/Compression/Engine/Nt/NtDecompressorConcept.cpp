@@ -6,8 +6,6 @@
 // Author(s): fabienfl (ANSSI)
 //
 
-#pragma once
-
 #include "NtDecompressorConcept.h"
 
 #include "Filesystem/Ntfs/Compression/Engine/Nt/NtApi.h"

@@ -35,6 +35,7 @@
 #include "SystemDetails.h"
 #include "Log/Log.h"
 #include "MemoryStream.h"
+#include "Utils/Guard.h"
 
 constexpr const unsigned int FILESPEC_FILENAME_INDEX = 1;
 constexpr const unsigned int FILESPEC_SPEC_INDEX = 3;
@@ -44,6 +45,19 @@ using namespace std;
 using namespace Orc;
 
 namespace {
+
+// The data stream of an attribute is shared by the matchers and by the sample streams: a matcher puts it back at its
+// start whatever the result, or a sample configured before it is copied from where the matcher stopped
+auto RewindOnExit(const std::shared_ptr<ByteStream>& stream)
+{
+    return Guard::CreateScopeGuard([stream]() {
+        const HRESULT hr = stream->SetFilePointer(0LL, FILE_BEGIN, nullptr);
+        if (FAILED(hr))
+        {
+            Log::Error("Failed to put a matched data stream back at its start [{}]", SystemError(hr));
+        }
+    });
+}
 
 std::wstring GetFileName(const Orc::MFTRecord& record, const Orc::DataAttribute& dataAttribute)
 {
@@ -328,7 +342,7 @@ HRESULT FileFind::Match::Write(ITableOutput& output)
     {
         for (auto name_it = begin(MatchingNames); name_it != end(MatchingNames); ++name_it)
         {
-            SystemDetails::WriteComputerName(output);
+            SystemDetails::WriteOrcComputerName(output);
 
             output.WriteInteger(VolumeReader->VolumeSerialNumber());
 
@@ -393,7 +407,7 @@ HRESULT FileFind::Match::Write(ITableOutput& output)
         {
             for (auto name_it = begin(MatchingNames); name_it != end(MatchingNames); ++name_it)
             {
-                SystemDetails::WriteComputerName(output);
+                SystemDetails::WriteOrcComputerName(output);
                 output.WriteInteger(VolumeReader->VolumeSerialNumber());
 
                 output.WriteString(name_it->FullPathName.c_str());
@@ -447,7 +461,7 @@ HRESULT FileFind::Match::Write(IStructuredOutput& pWriter, LPCWSTR szElement)
     {
         LARGE_INTEGER* pLI = (LARGE_INTEGER*)&FRN;
         pWriter.WriteNamed(L"frn", (ULONGLONG)pLI->QuadPart, true);
-        pWriter.WriteNamed(L"record_in_use", DeletedRecord ? "N" : "Y", true);
+        pWriter.WriteNamed(L"record_in_use", DeletedRecord ? L"N" : L"Y");
 
         pWriter.WriteNamed(L"volume_id", VolumeReader->VolumeSerialNumber(), true);
 
@@ -1275,11 +1289,10 @@ wstring FileFind::SearchTerm::GetDescription() const
 
         if (bContainsIsHex)
         {
-            stream << L"Contains=0x" << hex;
-
+            // Two digits per byte: a byte under 0x10 printed alone made '50450000' read '504500'
+            stream << L"Contains=0x";
             for (DWORD i = 0; i < Contains.GetCount(); i++)
-                stream << Contains.Get<BYTE>(i);
-            stream << dec;
+                stream << fmt::format(L"{:02x}", Contains.Get<BYTE>(i));
         }
         else
         {
@@ -1297,10 +1310,9 @@ wstring FileFind::SearchTerm::GetDescription() const
     {
         if (!bFirst)
             stream << L", ";
-        stream << "Header=" << hex;
-
+        stream << "Header=";
         for (DWORD i = 0; i < Header.GetCount(); i++)
-            stream << Header.Get<BYTE>(i);
+            stream << fmt::format(L"{:02x}", Header.Get<BYTE>(i));
         bFirst = false;
     }
     if (Required & SearchTerm::Criteria::HEADER_REGEX)
@@ -3011,6 +3023,7 @@ FileFind::SearchTerm::Criteria FileFind::MatchContains(
         auto pDataStream = pDataAttr->GetDataStream(m_pVolReader);
         if (pDataStream == nullptr)
             return SearchTerm::Criteria::NONE;
+        const auto rewind = ::RewindOnExit(pDataStream);
 
         if (FAILED(hr = pDataStream->SetFilePointer(0LL, SEEK_SET, nullptr)))
         {
@@ -3104,6 +3117,7 @@ FileFind::FileFindMatchAllYaraRules(const Orc::MFTRecord& record, size_t dataAtt
     {
         return std::errc::io_error;
     }
+    const auto rewind = ::RewindOnExit(dataStream);
 
     HRESULT hr = dataStream->SetFilePointer(0LL, SEEK_SET, nullptr);
     if (FAILED(hr = dataStream->SetFilePointer(0LL, SEEK_SET, nullptr)))
@@ -3113,7 +3127,7 @@ FileFind::FileFindMatchAllYaraRules(const Orc::MFTRecord& record, size_t dataAtt
         return ec;
     }
 
-    auto stream = ::GetOptimalStream(dataStream, 1024 * 1024 * 32);
+    auto stream = m_YaraScan->MapsStream() ? dataStream : ::GetOptimalStream(dataStream, 1024 * 1024 * 32);
 
     auto [hrScan, matchingRules] = m_YaraScan->Scan(stream);
     if (FAILED(hrScan))
@@ -3202,6 +3216,7 @@ std::pair<Orc::FileFind::SearchTerm::Criteria, std::optional<MatchingRuleCollect
         auto pDataStream = pDataAttr->GetDataStream(m_pVolReader);
         if (pDataStream == nullptr)
             return {SearchTerm::Criteria::NONE, std::nullopt};
+        const auto rewind = ::RewindOnExit(pDataStream);
 
         if (FAILED(hr = pDataStream->SetFilePointer(0LL, SEEK_SET, nullptr)))
         {
@@ -3210,8 +3225,9 @@ std::pair<Orc::FileFind::SearchTerm::Criteria, std::optional<MatchingRuleCollect
             return {SearchTerm::Criteria::NONE, std::nullopt};
         }
 
-        // Yara seeks a lot, mapping to memory makes execution x3 faster (Yara v4.2.0 and comparison done with NVMe)
-        auto stream = GetOptimalStream(pDataStream, 1024 * 1024 * 32);
+        // Yara seeks a lot, memory makes execution x3 faster (Yara v4.2.0 and comparison done with NVMe): the default
+        // method maps the stream itself, the others get it loaded
+        auto stream = m_YaraScan->MapsStream() ? pDataStream : GetOptimalStream(pDataStream, 1024 * 1024 * 32);
 
         auto [hr, matchingRules] = m_YaraScan->Scan(stream);
         if (FAILED(hr))
@@ -3263,6 +3279,7 @@ FileFind::SearchTerm::Criteria FileFind::MatchHeader(
         auto pDataStream = pDataAttr->GetDataStream(m_pVolReader);
         if (pDataStream == nullptr)
             return SearchTerm::Criteria::NONE;
+        const auto rewind = ::RewindOnExit(pDataStream);
 
         if (FAILED(hr = pDataStream->SetFilePointer(0LL, SEEK_SET, nullptr)))
         {
@@ -3304,6 +3321,7 @@ FileFind::RegExHeader(const std::shared_ptr<SearchTerm>& aTerm, const std::share
         auto pDataStream = pDataAttr->GetDataStream(m_pVolReader);
         if (pDataStream == nullptr)
             return SearchTerm::Criteria::NONE;
+        const auto rewind = ::RewindOnExit(pDataStream);
 
         if (FAILED(hr = pDataStream->SetFilePointer(0LL, SEEK_SET, nullptr)))
         {
@@ -3311,8 +3329,10 @@ FileFind::RegExHeader(const std::shared_ptr<SearchTerm>& aTerm, const std::share
             return SearchTerm::Criteria::NONE;
         }
 
+        // A data shorter than the header leaves zeroes in the end of the buffer, not what the heap held
         CBinaryBuffer buffer;
         buffer.SetCount(aTerm->HeaderLen);
+        buffer.ZeroMe();
         ULONGLONG ullBytesRead = 0;
         ULONGLONG ullBytesToRead = aTerm->HeaderLen;
 
@@ -3347,6 +3367,7 @@ FileFind::HexHeader(const std::shared_ptr<SearchTerm>& aTerm, const std::shared_
         auto pDataStream = pDataAttr->GetDataStream(m_pVolReader);
         if (pDataStream == nullptr)
             return SearchTerm::Criteria::NONE;
+        const auto rewind = ::RewindOnExit(pDataStream);
 
         if (FAILED(hr = pDataStream->SetFilePointer(0LL, SEEK_SET, nullptr)))
         {

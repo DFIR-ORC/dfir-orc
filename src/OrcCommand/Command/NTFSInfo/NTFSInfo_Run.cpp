@@ -144,6 +144,7 @@ HRESULT Main::RunThroughUSNJournal()
             }
             else
             {
+                // Critical although the loop goes on: a volume that is not walked must always be raised
                 Log::Critical(L"Failed to init walk for '{}' [{}]", loc->GetLocation(), SystemError(hr));
                 hasSomeFailure = true;
             }
@@ -954,6 +955,7 @@ HRESULT Main::RunThroughMFT()
             else
             {
                 hasSomeFailure = true;
+                // Critical although the loop goes on: a volume that is not walked must always be raised
                 Log::Critical(L"Failed to init walk for '{}' [{}]", loc->GetLocation(), SystemError(hr));
             }
         }

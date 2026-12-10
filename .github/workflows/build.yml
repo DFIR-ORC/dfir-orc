@@ -10,32 +10,57 @@ on:
       - 'v[0-9]+.[0-9]+.[0-9]+*'
   workflow_dispatch:
 
+# No permissions by default. Each job asks only for what it needs.
+permissions: {}
+
+env:
+  # The repository with full release protection. In this repository:
+  #   - the build provenance attestation is mandatory and verified;
+  #   - the release job fails if a release is not immutable.
+  # In other repositories (for example, a private repository without
+  # GitHub Enterprise Cloud), these checks are skipped with a notice.
+  # The name is fixed here, not detected, so nobody can disable a check
+  # with a settings change only. Change this value with a reviewed commit.
+  PROTECTED_RELEASE_REPO: 'DFIR-ORC/dfir-orc'
+
+# Do not run two releases for the same ref at the same time.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build:
     name: Build DFIR-ORC
     runs-on: windows-2022
 
     permissions:
-      contents: write
+      contents: read          # Checkout only. The build has no write access.
+      id-token: write         # Sign the attestation (Sigstore OIDC)
+      attestations: write     # Store the attestation
 
     steps:
       - name: Detect Visual Studio install path
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path $vswhere)) { throw "vswhere.exe not found: $vswhere" }
+
           $vsPath = & $vswhere -latest -products * -requires Microsoft.Component.MSBuild -property installationPath
-          echo "VSINSTALLDIR=$vsPath" >> $env:GITHUB_ENV
+          if ([string]::IsNullOrWhiteSpace($vsPath) -or -not (Test-Path $vsPath)) {
+            throw "No Visual Studio installation with MSBuild found"
+          }
+          "VSINSTALLDIR=$vsPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Install v141_xp toolset and other VS dependencies
         shell: pwsh
-        timeout-minutes: 15
         run: |
+          $ErrorActionPreference = 'Stop'
           $installer = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\setup.exe"
+          if (-not (Test-Path $installer)) { throw "VS installer not found: $installer" }
 
-          Write-Host "Using installer: $installer"
-          Write-Host "Install path: $env:VSINSTALLDIR"
-
-          $args = @(
+          # Do not use $args: it is an automatic variable in PowerShell.
+          $vsArgs = @(
             "modify",
             "--quiet",
             "--norestart",
@@ -47,40 +72,40 @@ jobs:
             "--add", "Microsoft.VisualStudio.Component.VC.UnitTest"
           )
 
-          Write-Host "Args: $($args -join ' ')"
-
-          $proc = Start-Process -FilePath $installer -ArgumentList $args -Wait -PassThru
-
-          Write-Host "Installer exit code: $($proc.ExitCode)"
-          if ($proc.ExitCode -ne 0 -and $proc.ExitCode -ne 3010) {
+          Write-Host "Args: $($vsArgs -join ' ')"
+          $proc = Start-Process -FilePath $installer -ArgumentList $vsArgs -Wait -PassThru
+          if ($proc.ExitCode -ne 0) {
             throw "VS installer failed with exit code $($proc.ExitCode)"
           }
 
       - name: Checkout repository (with submodules)
+        # Fork of actions/checkout. SHA is identical to upstream tag v6.1.0.
         uses: DFIR-ORC/actions-checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
-          ref: ${{ github.ref }}
           submodules: recursive
           clean: true
+          persist-credentials: false   # Do not keep the token in .git/config
 
       - name: Build DFIR-ORC
         shell: pwsh
-        working-directory: ${{ github.workspace }}
         env:
           VCPKG_BUILD_TYPE: release
           VCPKG_DEFAULT_BINARY_CACHE: ${{ runner.temp }}\vcpkg-archives
           VCPKG_VISUAL_STUDIO_PATH: ${{ env.VSINSTALLDIR }}
         run: |
+          $ErrorActionPreference = 'Stop'
+          Set-Location $env:GITHUB_WORKSPACE
           New-Item -ItemType Directory -Force -Path $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
           .\Build-Orc.ps1 -BuildConfig MinSizeRel -FastFind
+          if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { throw "Build-Orc.ps1 failed: $LASTEXITCODE" }
 
       - name: Collect intermediate artefacts into staging directory
         shell: pwsh
         run: |
-          $workspace   = "${{ github.workspace }}"
-          $buildDir    = Join-Path $workspace "build"
+          $ErrorActionPreference = 'Stop'
+          $buildDir    = Join-Path $env:GITHUB_WORKSPACE "build"
           $buildConfig = "MinSizeRel"
-          $staging     = Join-Path $workspace "staging"
+          $staging     = Join-Path $env:GITHUB_WORKSPACE "staging"
 
           New-Item -ItemType Directory -Force -Path $staging | Out-Null
 
@@ -92,16 +117,14 @@ jobs:
 
           foreach ($dir in $intermediateDirs) {
             $src = Join-Path $buildDir "$dir\$buildConfig"
-            if (-not (Test-Path $src)) {
-              Write-Warning "Directory not found, skipping: $src"
-              continue
-            }
+            # A missing directory means an incomplete build: stop.
+            if (-not (Test-Path $src)) { throw "Directory not found: $src" }
+
             Get-ChildItem -Path $src -Recurse -Include "*.exe", "*.pdb" | ForEach-Object {
               $target = Join-Path $staging $_.Name
-              if (Test-Path $target) {
-                Write-Warning "Name collision, overwriting: $($_.Name) (from $dir)"
-              }
-              Copy-Item -Path $_.FullName -Destination $target -Force
+              # Never overwrite: the zip could contain the wrong architecture.
+              if (Test-Path $target) { throw "Name collision: $($_.Name) (from $dir)" }
+              Copy-Item -Path $_.FullName -Destination $target
             }
           }
 
@@ -109,6 +132,7 @@ jobs:
           Get-ChildItem -Path $staging | ForEach-Object { Write-Host "  $($_.Name)" }
 
       - name: Publish DFIR-ORC.exe
+        # Fork of actions/upload-artifact. SHA is identical to upstream tag v6.0.0.
         uses: DFIR-ORC/actions-upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
         with:
           name: DFIR-ORC.exe
@@ -129,32 +153,162 @@ jobs:
           path: ${{ github.workspace }}\staging\*
           if-no-files-found: error
 
-      - name: Build DFIR-ORC-binaries.zip for release upload
+      - name: Prepare release files and checksums
         if: startsWith(github.ref, 'refs/tags/')
         shell: pwsh
         run: |
-          $zip = "${{ github.workspace }}\DFIR-ORC-binaries.zip"
-          Compress-Archive -Path "${{ github.workspace }}\staging\*" -DestinationPath $zip -Force
-          Write-Host "Archive created: $zip"
+          $ErrorActionPreference = 'Stop'
+          $workspace = $env:GITHUB_WORKSPACE
+          $out = Join-Path $workspace "release"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+
+          Copy-Item "$workspace\build\MinSizeRel\DFIR-ORC.exe" $out
+          Copy-Item "$workspace\build\MinSizeRel\FastFind.exe" $out
+          Compress-Archive -Path "$workspace\staging\*" -DestinationPath "$out\DFIR-ORC-binaries.zip"
+
+          # Same format as 'sha256sum': "<lowercase hash>  <name>".
+          # Use LF line endings: CRLF makes 'sha256sum --check' fail on Linux.
+          $lines = Get-ChildItem $out -File | Sort-Object Name | ForEach-Object {
+            "{0}  {1}" -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant(), $_.Name
+          }
+          [System.IO.File]::WriteAllText("$out\SHA256SUMS", (($lines -join "`n") + "`n"))
+          Get-Content "$out\SHA256SUMS"
+
+      # gh cannot sign attestations ('gh attestation' only verifies), so this action stays.
+      # Attestations in private repositories need GitHub Enterprise Cloud.
+      # '==' in expressions is case-insensitive for strings.
+      - name: Attest build provenance
+        if: startsWith(github.ref, 'refs/tags/') && github.repository == env.PROTECTED_RELEASE_REPO
+        uses: DFIR-ORC/actions-attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8  # v4.2.2
+        with:
+          subject-path: |
+            release/DFIR-ORC.exe
+            release/FastFind.exe
+            release/DFIR-ORC-binaries.zip
+            release/SHA256SUMS
+
+      # gh cannot upload workflow artifacts, so this action stays.
+      - name: Upload release files for the release job
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: DFIR-ORC/actions-upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: release-files
+          path: ${{ github.workspace }}\release\*
+          if-no-files-found: error
+          retention-days: 7
+
+  # This job uses only gh (preinstalled on the runner): no third-party action.
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    environment: release      # Add required reviewers to this environment
+
+    permissions:
+      contents: write         # Create the release and read release-notes.md
+      actions: read           # Download the artifact of this run
+      attestations: read      # Read the attestations for verification
+
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}   # gh uses this repository for all commands
+      TAG: ${{ github.ref_name }}          # Env var, never inline: prevents script injection
+      WORKFLOW_REF: ${{ github.workflow_ref }}
+
+    steps:
+      - name: Get release files and release notes
+        run: |
+          set -euo pipefail
+          # Replaces actions/download-artifact
+          gh run download "$GITHUB_RUN_ID" --name release-files --dir release
+          # Replaces actions/checkout: get only the notes, at the exact commit of the tag
+          gh api -H "Accept: application/vnd.github.raw" \
+            "repos/$GH_REPO/contents/release-notes.md?ref=$GITHUB_SHA" > release-notes.md
+          [[ -s release-notes.md ]] || { echo "::error::release-notes.md is empty"; exit 1; }
+
+      - name: Verify files before publication
+        working-directory: release
+        run: |
+          set -euo pipefail
+
+          # 1. Exact set of files: nothing missing, nothing added.
+          expected=$'DFIR-ORC-binaries.zip\nDFIR-ORC.exe\nFastFind.exe\nSHA256SUMS'
+          actual=$(find . -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort)
+          if [[ "$actual" != "$expected" ]]; then
+            echo "::error::Unexpected file set:"; echo "$actual"; exit 1
+          fi
+
+          # 2. Checksums.
+          sha256sum --check --strict SHA256SUMS
+
+          # 3. Attestations: built by this workflow, from this tag, on a GitHub runner.
+          #    Only in the protected repository (see PROTECTED_RELEASE_REPO).
+          if [[ "${GH_REPO,,}" != "${PROTECTED_RELEASE_REPO,,}" ]]; then
+            echo "::notice::$GH_REPO is not $PROTECTED_RELEASE_REPO: build provenance check skipped."
+            exit 0
+          fi
+          for f in DFIR-ORC.exe FastFind.exe DFIR-ORC-binaries.zip SHA256SUMS; do
+            gh attestation verify "$f" \
+              --repo "$GH_REPO" \
+              --signer-workflow "${WORKFLOW_REF%@*}" \
+              --source-ref "$GITHUB_REF" \
+              --deny-self-hosted-runners
+          done
 
       - name: Publish to GitHub Release
-        if: startsWith(github.ref, 'refs/tags/')
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          $tag = "${{ github.ref_name }}"
-          $isPrerelease = $tag -match '-(alpha|beta|rc)\d*$'
+          set -euo pipefail
 
-          $ghArgs = @(
-            "release", "create", $tag,
-            "--title", $tag,
-            "--notes-file", "${{ github.workspace }}\release-notes.md",
-            "${{ github.workspace }}\build\MinSizeRel\DFIR-ORC.exe",
-            "${{ github.workspace }}\build\MinSizeRel\FastFind.exe",
-            "${{ github.workspace }}\DFIR-ORC-binaries.zip"
-          )
+          # gh uploads the assets to a draft, then publishes.
+          # With immutable releases enabled, the assets lock at publication.
+          args=(release create "$TAG" --verify-tag --title "$TAG" --notes-file release-notes.md
+                release/DFIR-ORC.exe release/FastFind.exe
+                release/DFIR-ORC-binaries.zip release/SHA256SUMS)
 
-          if ($isPrerelease) { $ghArgs += "--prerelease" }
+          if [[ "$TAG" =~ -(alpha|beta|rc)[0-9]*$ ]]; then
+            args+=(--prerelease)
+          fi
 
-          gh @ghArgs
+          gh "${args[@]}"
+
+      - name: Verify the published release
+        run: |
+          set -euo pipefail
+
+          # Compare case-insensitive: GitHub repository names are not case-sensitive.
+          require_immutable=false
+          if [[ "${GH_REPO,,}" == "${PROTECTED_RELEASE_REPO,,}" ]]; then
+            require_immutable=true
+          fi
+
+          # A missing field counts as "not immutable" (fail-closed).
+          immutable=$(gh api "repos/$GH_REPO/releases/tags/$TAG" --jq '.immutable // false')
+
+          if [[ "$immutable" != "true" ]]; then
+            if [[ "$require_immutable" == "true" ]]; then
+              echo "::error::Release $TAG in $GH_REPO is not immutable. Enable it in Settings > General > Releases."
+              exit 1
+            fi
+            echo "::notice::$GH_REPO does not use immutable releases: release attestation check skipped."
+            exit 0
+          fi
+
+          # Check the bytes that users download, not the local copies.
+          gh release download "$TAG" --dir published
+
+          expected=$'DFIR-ORC-binaries.zip\nDFIR-ORC.exe\nFastFind.exe\nSHA256SUMS'
+          actual=$(find published -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort)
+          if [[ "$actual" != "$expected" ]]; then
+            echo "::error::Unexpected published file set:"; echo "$actual"; exit 1
+          fi
+
+          (cd published && sha256sum --check --strict SHA256SUMS)
+
+          # The release attestation is signed by GitHub, not by this workflow.
+          for f in DFIR-ORC.exe FastFind.exe DFIR-ORC-binaries.zip SHA256SUMS; do
+            gh attestation verify "published/$f" \
+              --repo "$GH_REPO" \
+              --predicate-type https://in-toto.io/attestation/release/v0.2 \
+              --cert-identity https://dotcom.releases.github.com
+          done

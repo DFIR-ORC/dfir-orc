@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <string_view>
 #include <system_error>
 #include <cassert>
@@ -22,7 +23,7 @@ namespace Details {
 
 struct NibbleTable
 {
-    uint8_t table[255] = {0};
+    uint8_t table[256] = {0};
 
     constexpr NibbleTable()
         : table {}
@@ -46,6 +47,12 @@ struct NibbleTable
 
     constexpr uint8_t operator[](const uint8_t idx) const { return table[idx]; }
 };
+
+template <typename IntT>
+constexpr bool IsHexDigit(IntT c)
+{
+    return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
 
 }  // namespace Details
 
@@ -86,6 +93,16 @@ Output FromHexToLittleEndian(std::basic_string_view<CharT> input, std::error_cod
     // handle 0x0000000000000000000...
     if (input.size() == 0)
     {
+        return out;
+    }
+
+    // The nibble table would read any other character as 0, and a wide one truncated to its low byte
+    const bool isHex = std::all_of(std::cbegin(input), std::cend(input), [](CharT c) {
+        return Details::IsHexDigit(std::char_traits<CharT>::to_int_type(c));
+    });
+    if (!isHex)
+    {
+        ec = std::make_error_code(std::errc::invalid_argument);
         return out;
     }
 

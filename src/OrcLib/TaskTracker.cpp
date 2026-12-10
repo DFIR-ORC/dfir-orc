@@ -26,6 +26,7 @@
 
 #include "CaseInsensitive.h"
 #include "Utils/WinApi.h"
+#include "Utils/RemotePath.h"
 
 using namespace std;
 
@@ -428,6 +429,18 @@ shared_ptr<SampleItem> TaskTracker::InsertSampleInformation(SampleItem& sample)
     auto iter = m_Fullmap.find(sample.FullPath);
     if (iter == m_Fullmap.end())
     {
+        // Classified once per path, before anything opens it. The callers ran ReParsePath first, so the local
+        // '\Device\HarddiskVolumeN' forms are drive letters by now.
+        if (auto local = CheckLocalDrivePath(sample.FullPath); !local)
+        {
+            Log::Warn(
+                L"Sample path refused, not on a local drive, it is not checked nor collected: '{}' [{}]",
+                sample.FullPath,
+                local.error());
+            sample.IsPathRefused = true;
+            sample.Status.Authenticode = NotCheckedRemotePath;
+        }
+
         // item not found, easy! we add it
         sample.FileName = std::move(filename);
 
@@ -446,9 +459,13 @@ shared_ptr<SampleItem> TaskTracker::InsertSampleInformation(SampleItem& sample)
         result = iter->second;
     }
 
-    // now determine the location of the sample
+    // now determine the location of the sample. A refused one gets none: GetThis would be given its path to collect
     for (const auto& loc : m_AltitudeLocations)
     {
+        if (result->IsPathRefused)
+        {
+            break;
+        }
 
         if (equalCaseInsensitive(sample.FullPath, loc->GetLocation(), loc->GetLocation().size()))
         {
@@ -611,7 +628,7 @@ HRESULT TaskTracker::CoalesceResults(vector<shared_ptr<SampleItem>>& samplesinfo
                         if (!item.IsImageFound)
                             result->IsImageMissing = true;
 
-                        if (item.IsVerified)
+                        if (item.IsVerified && !result->IsPathRefused)
                             result->Status.Authenticode = SignedVerified;
                     }
                 }
@@ -899,6 +916,14 @@ HRESULT TaskTracker::CoalesceResults(vector<shared_ptr<SampleItem>>& samplesinfo
 HRESULT TaskTracker::CheckSampleSignatureStatus(const std::shared_ptr<SampleItem>& sample, AuthenticodeStatus& status)
 {
     HRESULT hr = E_FAIL;
+
+    // Opening the path would authenticate to the host it names
+    if (sample->IsPathRefused)
+    {
+        Log::Debug(L"Skipping signature check, path refused: '{}'", sample->FullPath);
+        status = sample->Status.Authenticode;
+        return S_OK;
+    }
 
     if (sample->Status.Authenticode != ASUndetermined)
     {

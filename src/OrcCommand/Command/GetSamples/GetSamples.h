@@ -51,6 +51,9 @@ public:
         LocationSet locs;
         Limits limits;
 
+        // Forwarded verbatim to the generated GetThis configuration
+        std::optional<std::wstring> strSampleNameFormat;
+
         OutputSpec::Encoding csvEncoding = OutputSpec::Encoding::UTF8;
         bool bLoadAutoruns = false;
         bool bRunAutoruns = true;

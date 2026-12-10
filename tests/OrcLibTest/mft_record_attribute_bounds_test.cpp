@@ -95,10 +95,10 @@ TEST_CLASS(MftRecordAttributeBoundsTest)
         return data;
     }
 
-    static std::vector<BYTE> MakeWofData(DWORD algorithm = 0)
+    static std::vector<BYTE> MakeWofData(DWORD algorithm = 0, DWORD provider = 2)
     {
-        // version, provider (file), provider version, compression format (XPRESS4K by default)
-        const std::array<DWORD, 4> layout {1, 2, 1, algorithm};
+        // version, provider (file by default), provider version, compression format (XPRESS4K by default)
+        const std::array<DWORD, 4> layout {1, provider, 1, algorithm};
 
         std::vector<BYTE> data(layout.size() * sizeof(DWORD), 0);
         const BufferSpan bytes(data.data(), data.size());
@@ -231,6 +231,40 @@ public:
             std::error_code ec;
             WOFReparseAttribute wof(guard.Place(MakeResident($REPARSE_POINT, value, kValueOffset + value.size())), nullptr, ec);
             Assert::IsTrue(static_cast<bool>(ec), std::to_wstring(algorithm).c_str());
+        }
+    }
+
+    // A WIMBoot file has a WOF reparse point of the WIM provider: it parses, with no compression format, and
+    // its content is not read since it lives in a WIM file outside the volume. Any other provider is refused.
+    TEST_METHOD(WofReparseKeepsTheWimProvider)
+    {
+        GuardedBuffer guard;
+        const DWORD kWofTag = 0x80000017;
+
+        {
+            // The WIM provider data follows with flags where the file provider has its compression format
+            const std::vector<BYTE> data = MakeWofData(0x5, 1);
+            const std::vector<BYTE> value = MakeReparseValue(kWofTag, data, static_cast<USHORT>(data.size()));
+            std::error_code ec;
+            WOFReparseAttribute wof(
+                guard.Place(MakeResident($REPARSE_POINT, value, kValueOffset + value.size())), nullptr, ec);
+            Assert::IsFalse(static_cast<bool>(ec));
+            Assert::AreEqual(static_cast<int>(Ntfs::WofProviderType::kWim), static_cast<int>(wof.Provider()));
+            Assert::AreEqual(static_cast<int>(Ntfs::WofAlgorithm::kUnknown), static_cast<int>(wof.Algorithm()));
+
+            std::shared_ptr<ByteStream> rawStream;
+            std::shared_ptr<ByteStream> dataStream;
+            Assert::AreEqual(HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED), wof.GetStreams(nullptr, rawStream, dataStream));
+        }
+
+        for (const DWORD provider : {0u, 3u})
+        {
+            const std::vector<BYTE> data = MakeWofData(0, provider);
+            const std::vector<BYTE> value = MakeReparseValue(kWofTag, data, static_cast<USHORT>(data.size()));
+            std::error_code ec;
+            WOFReparseAttribute wof(
+                guard.Place(MakeResident($REPARSE_POINT, value, kValueOffset + value.size())), nullptr, ec);
+            Assert::IsTrue(static_cast<bool>(ec), std::to_wstring(provider).c_str());
         }
     }
 

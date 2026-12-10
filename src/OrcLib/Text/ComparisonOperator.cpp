@@ -26,8 +26,8 @@ constexpr std::array<std::tuple<ComparisonOperator, std::string_view>, enum_coun
     std::make_tuple(ComparisonOperator::LessThan, "<"sv),
     std::make_tuple(ComparisonOperator::LessThanOrEqual, "<="sv),
     std::make_tuple(ComparisonOperator::Equal, "=="sv),
-    std::make_tuple(ComparisonOperator::GreaterThan, ">"sv),
     std::make_tuple(ComparisonOperator::GreaterThanOrEqual, ">="sv),
+    std::make_tuple(ComparisonOperator::GreaterThan, ">"sv),
     std::make_tuple(ComparisonOperator::NotEqual, "!="sv),
     std::make_tuple(ComparisonOperator::EnumCount, "<Unknown>"sv)};
 
@@ -37,10 +37,28 @@ constexpr std::array<std::tuple<ComparisonOperator, std::wstring_view>, enum_cou
     std::make_tuple(ComparisonOperator::LessThan, L"<"sv),
     std::make_tuple(ComparisonOperator::LessThanOrEqual, L"<="sv),
     std::make_tuple(ComparisonOperator::Equal, L"=="sv),
-    std::make_tuple(ComparisonOperator::GreaterThan, L">"sv),
     std::make_tuple(ComparisonOperator::GreaterThanOrEqual, L">="sv),
+    std::make_tuple(ComparisonOperator::GreaterThan, L">"sv),
     std::make_tuple(ComparisonOperator::NotEqual, L"!="sv),
     std::make_tuple(ComparisonOperator::EnumCount, L"<Unknown>"sv)};
+
+// The arrays are indexed by the enum value: an entry out of place prints another operator ('>' for '>=')
+template <typename Array>
+constexpr bool IsIndexedByEnumValue(const Array& entries)
+{
+    for (size_t i = 0; i < entries.size(); ++i)
+    {
+        if (static_cast<size_t>(std::get<0>(entries[i])) != i)
+        {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+static_assert(IsIndexedByEnumValue(kStringViewArray), "kStringViewArray must follow the ComparisonOperator order");
+static_assert(IsIndexedByEnumValue(kWStringViewArray), "kWStringViewArray must follow the ComparisonOperator order");
 
 template <typename T>
 Result<std::pair<ComparisonOperator, std::basic_string_view<T>>>

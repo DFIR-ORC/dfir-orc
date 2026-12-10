@@ -29,8 +29,9 @@ namespace Log {
 //
 // FileSinkWin32 will cache some logs into a MemorySink until the log file is opened
 //
-// BEWARE: Synchronization is made by the base_sink code but only for overriden methods. For other methods it needs to
-// be done manually like it is the case for Open.
+// Thread-safety: base_sink serialises the overridden methods (log, flush, set_pattern, set_formatter) on its mutex.
+// Every public method of this class takes that same lock as well (Open, Close, IsOpen); OutputPath reads a value
+// written only by Open.
 //
 template <typename Mutex>
 class FileSinkWin32 final : public spdlog::sinks::base_sink<Mutex>
@@ -88,7 +89,7 @@ public:
             nullptr);
         if (!handle)
         {
-            std::wcerr << L"Failed SetFilePointerEx on " << path << L" " << handle.error() << std::endl;
+            std::wcerr << L"Failed CreateFile on " << path << L" " << handle.error() << std::endl;
             return handle.error();
         }
 
@@ -127,10 +128,23 @@ public:
 
     ~FileSinkWin32() override {}
 
-    inline bool IsOpen() const { return m_handle.value() != INVALID_HANDLE_VALUE; }
+    /// True while a log file is open. Takes the sink's lock (base_sink::mutex_ is not mutable; the sink is never a
+    /// const object, so the const_cast only lets a const caller lock it).
+    inline bool IsOpen() const
+    {
+        std::lock_guard<Mutex> lock(const_cast<Mutex&>(spdlog::sinks::base_sink<Mutex>::mutex_));
+        return IsOpenUnlocked();
+    }
+
+    /// Flushes and closes the log file, under the sink's lock. Calls the sink's own flush_(): the unqualified Flush()
+    /// is Orc::Log::Flush(), which would re-enter base_sink::flush() and take this lock again.
     inline void Close()
     {
-        Flush();
+        std::lock_guard<Mutex> lock(spdlog::sinks::base_sink<Mutex>::mutex_);
+        if (IsOpenUnlocked())
+        {
+            flush_();
+        }
         m_handle = {};
     }
 
@@ -160,7 +174,7 @@ protected:
             return;
         }
 
-        if (!IsOpen())
+        if (!IsOpenUnlocked())
         {
             return;  // handle has been close
         }
@@ -178,7 +192,7 @@ protected:
 
     void flush_() override
     {
-        if (m_memorySink)
+        if (m_memorySink || !IsOpenUnlocked())
         {
             return;
         }
@@ -187,6 +201,9 @@ protected:
     }
 
 private:
+    // Caller holds base_sink::mutex_ (sink_it_, flush_ and Close run under it; std::mutex is not recursive).
+    bool IsOpenUnlocked() const { return m_handle.value() != INVALID_HANDLE_VALUE; }
+
     Guard::FileHandle m_handle;
     std::unique_ptr<MemorySink> m_memorySink;
     std::optional<std::filesystem::path> m_path;

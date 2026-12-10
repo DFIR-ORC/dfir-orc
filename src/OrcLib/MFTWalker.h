@@ -134,6 +134,9 @@ private:
 
     std::unordered_map<MFTUtils::SafeMFTSegmentNumber, MFTRecord*> m_MFTMap;
 
+    // The records whose parse failed: a base record missing one of them is listed as incomplete
+    std::unordered_set<MFTUtils::SafeMFTSegmentNumber> m_unparsedRecords;
+
     class MFTFileNameWrapper
     {
     public:

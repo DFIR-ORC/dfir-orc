@@ -489,8 +489,7 @@ OutputSpec::Upload ParseUploadConfig(const std::wstring& xml)
     return upload;
 }
 
-// The filename twin of the helper above, for Task 10's committed fixture under tests/RestAgent/.
-// Not used by this task's test; kept as a clean seam so Task 10 does not have to rediscover the shape.
+// The filename twin of the helper above, for the committed fixture under tests/RestAgent/.
 OutputSpec::Upload ParseUploadConfigFile(const std::wstring& path)
 {
     ConfigItem root;
@@ -635,7 +634,7 @@ bool RefusesForkDialog()
     return upload.Validate().verdict == OutputSpec::Upload::Verdict::Refuse;
 }
 
-// Embed-time refusal of malformed <form> / form_input / session="once" configurations (Task 5).
+// Embed-time refusal of malformed <form> / form_input / session="once" configurations.
 // Each ValidateRestStep rule gets one hostile test; TrivialStepIsAccepted and TheForkDialogIsAccepted
 // are the non-refusal cases that keep the rest of the class honest (see RefusesStep/RefusesForkDialog
 // above): without them a validator that refused every step, valid or not, would still pass every
@@ -721,7 +720,7 @@ public:
     }
 
     // {upload.filename} is NOT file-bound (UsesFileBoundPlaceholder excludes it - see RESTStep.h), but
-    // it IS per-file: a session="once" step runs before any file is chosen, and Task 9's
+    // it IS per-file: a session="once" step runs before any file is chosen, and
     // EstablishSession calls SendRequest with an empty remoteFileName for a once-step, so this would
     // silently resolve to an empty string rather than fail loudly. UsesPerFilePlaceholder exists to
     // catch exactly this case in both places a once-step can carry a template: a <form> value...
@@ -1036,7 +1035,7 @@ public:
 // The committed fixture (tests/RestAgent/rest-form-login.xml) parsed through the real config engine,
 // the same guard webdav_upload_test.cpp keeps for the WebDAV fixtures: a fixture can drift from the
 // dialog it is named after without any code change catching it. Uses ParseUploadConfigFile, the
-// filename seam Task 4 added to the anonymous namespace above for exactly this.
+// filename seam in the anonymous namespace above.
 TEST_CLASS(RestFormFixtureTest)
 {
 public:

@@ -21,6 +21,7 @@ written to at all.
 import csv
 import glob
 import os
+import tempfile
 
 from . import scratch
 
@@ -48,7 +49,8 @@ DERIVED_PARQUET = ("dfir-orc.parquet", "outcome.parquet", "outline.parquet", "ge
 
 
 def archive_stem(path: str) -> str:
-    """'ORC_Offline.7z.p7b' -> 'ORC_Offline'; 'ORC_Outcome.json.7z.p7b' -> 'ORC_Outcome.json'."""
+    """'ORC_Offline.7z.p7b' -> 'ORC_Offline'; 'ORC_Outcome.json.p7b' (or '.json.7z.p7b', as
+    10.4.0 sealed it) -> 'ORC_Outcome.json'."""
     name = os.path.basename(path)
     stripping = True
     while stripping:
@@ -132,17 +134,19 @@ def decrypted_path(archive: str, work_dir: str | None = None) -> str:
 
 
 def unsealed_path(sealed: str, work_dir: str | None = None) -> str:
-    """Where the plain payload of a sealed sidecar ('<name>.7z.p7b') is written."""
+    """Where the plain payload of a sealed sidecar ('<name>.7z.p7b', '<name>.json.p7b') is
+    written."""
     return os.path.join(_beside(sealed, work_dir), archive_stem(sealed))
 
 
 def is_writable(directory: str) -> bool:
     """True when orca can create a file in 'directory', creating the directory if needed."""
-    probe = os.path.join(directory, ".orca-write-probe")
+    # A unique probe: hosts of a fleet ingested side by side probe the same directory, and with
+    # one fixed name a host removing its probe made the other's removal fail - read-only.
     try:
         os.makedirs(directory, exist_ok=True)
-        with open(probe, "w"):
-            pass
+        handle, probe = tempfile.mkstemp(prefix=".orca-write-probe-", dir=directory)
+        os.close(handle)
         os.remove(probe)
         return True
     except OSError:
@@ -201,6 +205,40 @@ def skipped(dataset: str) -> dict[str, str]:
         if name:
             found[name] = reason
     return found
+
+
+REJECTED_DIR = "rejected"
+
+
+def notes_path(dataset: str) -> str:
+    """Where an ingest records what is wrong with tables it still produced. Absent means none."""
+    return os.path.join(orca_dir(dataset), "notes.txt")
+
+
+def rejected_dir(dataset: str) -> str:
+    """Where the rows a table could not hold are kept, one CSV per table (ingest)."""
+    return os.path.join(orca_dir(dataset), REJECTED_DIR)
+
+
+def notes(dataset: str) -> dict[str, str]:
+    """name -> note, for the tables produced with something to say: no header, rows rejected."""
+    try:
+        with open(notes_path(dataset), encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return {}
+
+    found = {}
+    for line in lines:
+        name, _, note = line.partition("\t")
+        if name:
+            found[name] = note
+    return found
+
+
+def note_status(note: str) -> str:
+    """The word a note starts with ('no header', 'rows rejected'): its coverage status."""
+    return note.partition(":")[0]
 
 
 def manifest_path(dataset: str) -> str:

@@ -54,6 +54,30 @@ DevNullStream::Write_(
     return S_OK;
 }
 
+HRESULT DevNullStream::ReadAt_(
+    __in ULONG64 offset,
+    __out_bcount_part(cbBytes, *pcbBytesRead) PVOID pBuffer,
+    __in ULONGLONG cbBytes,
+    __out PULONGLONG pcbBytesRead)
+{
+    DBG_UNREFERENCED_PARAMETER(offset);
+    DBG_UNREFERENCED_PARAMETER(pBuffer);
+    DBG_UNREFERENCED_PARAMETER(cbBytes);
+    *pcbBytesRead = 0;
+    return S_OK;
+}
+
+HRESULT DevNullStream::WriteAt_(
+    __in ULONG64 offset,
+    __in_bcount(cbBytes) const PVOID pBuffer,
+    __in ULONGLONG cbBytes,
+    __out PULONGLONG pcbBytesWritten)
+{
+    DBG_UNREFERENCED_PARAMETER(offset);
+    DBG_UNREFERENCED_PARAMETER(pBuffer);
+    *pcbBytesWritten = cbBytes;
+    return S_OK;
+}
 HRESULT
 DevNullStream::SetFilePointer(__in LONGLONG lDistanceToMove, __in DWORD dwMoveMethod, __out_opt PULONG64 pqwCurrPointer)
 {

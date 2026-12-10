@@ -144,6 +144,11 @@ protected:
     std::vector<std::shared_ptr<CommandExecute>> m_RunningCommands;
     std::vector<std::shared_ptr<CommandExecute>> m_CompletedCommands;
 
+    // Commands popped from m_CommandQueue whose process is being created, so in neither the queue nor
+    // m_RunningCommands yet. Guarded by m_cs. The agent must not stop while one is pending: a slow creation
+    // (self extraction) on a termination callback lost the last command of a set (#173).
+    size_t m_PendingCreations = 0;
+
     // RegisterWaitForSingleObject handles, guarded by m_cs. Each must be unregistered before this agent
     // dies: its callback holds a raw pointer back to it.
     std::vector<HANDLE> m_WaitObjects;

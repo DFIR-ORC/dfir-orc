@@ -59,11 +59,16 @@ HRESULT Orc::StructuredOutput::Writer::WriteAttributesBuffer(_Buffer& buffer, DW
 
 HRESULT Orc::StructuredOutput::Writer::WriteBuffer(_Buffer& buffer, FILETIME fileTime)
 {
-    HRESULT hr = E_FAIL;
-
-    // Convert the Create time to System time.
-    SYSTEMTIME stUTC;
-    FileTimeToSystemTime(&fileTime, &stUTC);
+    // Convert the time to system time. A FILETIME outside the representable range (2^63 and above) does not
+    // convert: write an empty value rather than formatting an unset SYSTEMTIME.
+    SYSTEMTIME stUTC {};
+    if (!FileTimeToSystemTime(&fileTime, &stUTC))
+    {
+        // An empty string, not an empty buffer: callers pass buffer.get(), which throws on an empty buffer
+        buffer.clear();
+        buffer.push_back(L'\0');
+        return S_OK;
+    }
 
     fmt::format_to(
         std::back_inserter(buffer),
@@ -75,6 +80,9 @@ HRESULT Orc::StructuredOutput::Writer::WriteBuffer(_Buffer& buffer, FILETIME fil
         stUTC.wMinute,
         stUTC.wSecond,
         stUTC.wMilliseconds);
+
+    // Callers hand buffer.get() to APIs that expect a NUL-terminated string.
+    buffer.push_back(L'\0');
     return S_OK;
 }
 

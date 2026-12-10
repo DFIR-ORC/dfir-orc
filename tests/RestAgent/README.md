@@ -304,7 +304,11 @@ async entry instead of refused, which files replay, and what the `retry-exhauste
 
 ## Authentication
 
-REST does only standard, header-based HTTP auth:
+REST does only standard, header-based HTTP auth. Without `authscheme` the upload is anonymous, and the
+scheme is never guessed: a `user` or a `password` (attributes or `uri`) requires an explicit `authscheme`
+(`Basic`, `NTLM`, `Kerberos` or `Negotiate`), or the upload is refused, as is `authscheme="Anonymous"`
+with credentials (they would be dropped). Basic would send the password to whoever answers, Negotiate
+fails against most non-Windows servers: the operator chooses.
 
 - **Basic** — set `authscheme="Basic"` with `user`/`password` (see `rest-http-basic-auth.xml`). The
   agent builds the `Authorization: Basic base64(user:password)` header itself and sends it
@@ -315,7 +319,8 @@ REST does only standard, header-based HTTP auth:
   SSPI handshake on a single resend after the server's `401` (Basic, by contrast, needs no round-trip).
   The agent forces WinHTTP auto-logon to HIGH, so it never authenticates with the logged-on
   machine/SYSTEM account — only the configured credential — which removes the SSO credential-relay
-  exposure those schemes otherwise carry. A credential-less integrated config is refused.
+  exposure those schemes otherwise carry. An integrated config without both `user` and `password` is
+  refused.
 
 **A refused authentication stops the upload.** When a request gets a `401` or `407` that its step does
 not list in `accept_status`, the error names who challenged (server or proxy) and the schemes offered,

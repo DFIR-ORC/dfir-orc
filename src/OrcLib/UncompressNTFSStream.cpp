@@ -43,6 +43,48 @@ bool PadCompressionUnit(CBinaryBuffer& buffer, size_t unitSize)
     return true;
 }
 
+// Decodes the compression unit 'raw' into 'output', both of 'unitSize' bytes. A decoding that stops at or after
+// 'validLength', the valid data the unit holds, lost nothing: the caller zeroes what follows it.
+HRESULT DecodeCompressionUnit(CBinaryBuffer& raw, DWORD unitSize, LPBYTE output, uint64_t validLength)
+{
+    NTFS_COMP_INFO info;
+    info.buf_size_b = unitSize;
+    info.comp_buf = reinterpret_cast<char*>(raw.GetData());
+    info.comp_len = unitSize;
+    info.uncomp_buf = reinterpret_cast<char*>(output);
+    info.uncomp_idx = 0L;
+
+    const HRESULT hr = ntfs_uncompress_compunit(&info);
+    if (FAILED(hr) && info.uncomp_idx < validLength)
+    {
+        // Logged by the caller, which keeps the unit raw
+        return hr;
+    }
+
+    if (FAILED(hr))
+    {
+        Log::Debug(
+            L"Compression unit decoding stopped after the valid data length (decoded: {}, valid: {}) [{}]",
+            info.uncomp_idx,
+            validLength,
+            SystemError(hr));
+    }
+
+    return S_OK;
+}
+
+// Zeroes what 'unit', the decoded data from 'unitOffset', holds from the valid data length on
+void ZeroPastValidData(BufferSpan unit, uint64_t unitOffset, uint64_t validDataSize)
+{
+    if (unitOffset + unit.size() <= validDataSize)
+    {
+        return;
+    }
+
+    const size_t validLength = unitOffset < validDataSize ? static_cast<size_t>(validDataSize - unitOffset) : 0;
+    std::fill(std::begin(unit) + validLength, std::end(unit), 0);
+}
+
 }  // namespace
 
 UncompressNTFSStream::UncompressNTFSStream()
@@ -50,6 +92,7 @@ UncompressNTFSStream::UncompressNTFSStream()
     , m_volume(nullptr)
     , m_ullPosition(0L)
     , m_uncompressedSize(0)
+    , m_validDataSize(0)
     , m_dwCompressionUnit(0)
     , m_dwMaxCompressionUnit(0)
 {
@@ -72,6 +115,29 @@ HRESULT UncompressNTFSStream::OpenAllocatedDataStream(
         return hr;
     }
     m_uncompressedSize = uncompressedSize;
+
+    // The valid data length counts decoded bytes, the segments compressed ones: they are not split at it, the decoded
+    // data is zeroed after it instead (ReadCompressionUnit). The raw NTFSStream keeps the split.
+    const MFTUtils::NonResidentDataAttrInfo* pNRInfo = pDataAttr->GetNonResidentInformation(m_pVolReader);
+    if (pNRInfo == nullptr)
+    {
+        Log::Debug("Failed to decode the run list of a compressed attribute");
+        return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+    }
+
+    MFTUtils::NonResidentDataAttrInfo wholeInfo = *pNRInfo;
+    wholeInfo.ValidDataSize = (std::numeric_limits<ULONGLONG>::max)();
+
+    std::vector<MFTUtils::DataSegment> wholeSegments;
+    hr = MFTUtils::GetDataSegments(wholeInfo, wholeSegments);
+    if (FAILED(hr))
+    {
+        Log::Debug("Failed to get the data segments of a compressed attribute [{}]", SystemError(hr));
+        return hr;
+    }
+
+    m_DataSegments = std::move(wholeSegments);
+    m_validDataSize = std::min<ULONGLONG>(pNRInfo->ValidDataSize, m_uncompressedSize);
 
     m_volume = std::make_unique<VolumeStreamReader>(m_pVolReader);
 
@@ -223,6 +289,30 @@ HRESULT UncompressNTFSStream::ReadCompressionUnit(
     CBinaryBuffer buffer(true);
     for (size_t i = 0; i < dwNbCU; ++i)
     {
+        const size_t unitIndex = ((size_t)m_ullPosition / m_dwCompressionUnit) + i;
+        const uint64_t unitOffset = static_cast<uint64_t>(unitIndex) * m_dwCompressionUnit;
+        const size_t unitOutput = uncomp_processed;
+
+        if (unitOffset >= m_validDataSize)
+        {
+            // Wholly past the valid data length: zeros, its clusters were never written and are not decoded. The
+            // units after it are past it too, and Read_ moves the raw position back with SetFilePointer.
+            const size_t unitLength = static_cast<size_t>(std::min(
+                static_cast<uint64_t>(m_dwCompressionUnit),
+                static_cast<uint64_t>(uncompressedData.GetCount() - uncomp_processed)));
+            ZeroMemory(uncompressedData.GetData() + uncomp_processed, unitLength);
+            uncomp_processed += unitLength;
+
+            if (uncomp_processed == uncompressedData.GetCount())
+            {
+                break;
+            }
+
+            continue;
+        }
+
+        const uint64_t validLength = m_validDataSize - unitOffset;
+
         hr = ReadRaw(buffer, m_dwCompressionUnit);
         if (FAILED(hr))
         {
@@ -242,25 +332,18 @@ HRESULT UncompressNTFSStream::ReadCompressionUnit(
             return E_OUTOFMEMORY;
         }
 
-        size_t unitIndex = ((size_t)m_ullPosition / m_dwCompressionUnit) + i;
-
         if (!m_IsBlockCompressed.empty())
         {
             if (m_IsBlockCompressed[unitIndex])
             {
                 // compression unit is compressed: proceed with decompression
-                NTFS_COMP_INFO info;
-                info.buf_size_b = m_dwCompressionUnit;
-                info.comp_buf = (char*)buffer.GetData();
-                info.comp_len = m_dwCompressionUnit;
-                info.uncomp_buf = (char*)uncompressedData.GetData() + uncomp_processed;
-                info.uncomp_idx = 0L;
-
-                if (FAILED(hr = ntfs_uncompress_compunit(&info)))
+                hr = ::DecodeCompressionUnit(
+                    buffer, m_dwCompressionUnit, uncompressedData.GetData() + uncomp_processed, validLength);
+                if (FAILED(hr))
                 {
                     Log::Warn(
                         L"Failed to uncompress {} bytes from compressed unit, copying as raw data [{}]",
-                        info.comp_len,
+                        m_dwCompressionUnit,
                         SystemError(hr));
 
                     uint64_t copyLength = std::min(
@@ -272,7 +355,7 @@ HRESULT UncompressNTFSStream::ReadCompressionUnit(
                 }
                 else
                 {
-                    uncomp_processed += info.comp_len;
+                    uncomp_processed += m_dwCompressionUnit;
                 }
             }
             else
@@ -288,20 +371,15 @@ HRESULT UncompressNTFSStream::ReadCompressionUnit(
         else
         {
             // compression unit is compressed: proceed with decompression
-            NTFS_COMP_INFO info;
-            info.buf_size_b = m_dwCompressionUnit;
-            info.comp_buf = (char*)buffer.GetData();
-            info.comp_len = m_dwCompressionUnit;
-            info.uncomp_buf = (char*)uncompressedData.GetData() + uncomp_processed;
-            info.uncomp_idx = 0L;
-
-            if (FAILED(hr = ntfs_uncompress_compunit(&info)))
+            hr = ::DecodeCompressionUnit(
+                buffer, m_dwCompressionUnit, uncompressedData.GetData() + uncomp_processed, validLength);
+            if (FAILED(hr))
             {
                 // If decompression failed and CUs not compressed information is not available, we assume the CU was
                 // not compressed
                 Log::Warn(
                     "Failed to uncompress {} bytes from compressed unit, copying as raw/uncompressed data [{}]",
-                    info.comp_len,
+                    m_dwCompressionUnit,
                     SystemError(hr));
 
                 uint64_t copyLength = std::min(
@@ -313,9 +391,15 @@ HRESULT UncompressNTFSStream::ReadCompressionUnit(
             }
             else
             {
-                uncomp_processed += info.comp_len;
+                uncomp_processed += m_dwCompressionUnit;
             }
         }
+
+        // The valid data length cuts the decoded data, not the compressed one: a unit is decoded whole first
+        ::ZeroPastValidData(
+            BufferSpan(uncompressedData.GetData() + unitOutput, uncomp_processed - unitOutput),
+            unitOffset,
+            m_validDataSize);
 
         if (uncomp_processed == uncompressedData.GetCount())
         {
@@ -358,11 +442,11 @@ HRESULT UncompressNTFSStream::ReadRaw(CBinaryBuffer& buffer, size_t length)
             break;
         }
 
-        auto dataSize = (m_bAllocatedData ? m_DataSegments[m_CurrentSegmentIndex].ullAllocatedSize
-                                          : m_DataSegments[m_CurrentSegmentIndex].ullSize)
+        // A piece ends with its run: rounding it up read the clusters after the run, and shifted the next run, when
+        // the clusters are smaller than the rounding
+        const auto dataSize = (m_bAllocatedData ? m_DataSegments[m_CurrentSegmentIndex].ullAllocatedSize
+                                                : m_DataSegments[m_CurrentSegmentIndex].ullSize)
             - m_CurrentSegmentOffset;
-
-        dataSize = RoundUpPow2(dataSize, 4096);
 
         size_t remaining = length - totalRead;
         size_t processed;
@@ -405,6 +489,18 @@ HRESULT UncompressNTFSStream::ReadRaw(CBinaryBuffer& buffer, size_t length)
             {
                 return ToHRESULT(ec);
             }
+        }
+
+        // A run past the end of the volume has no data: it reads as zeros, a read of nothing looped forever here
+        if (processed == 0)
+        {
+            Log::Warn(
+                L"Run past the end of the volume read as zeros (offset: {:#x}, length: {})",
+                m_DataSegments[m_CurrentSegmentIndex].ullDiskBasedOffset + m_CurrentSegmentOffset,
+                remaining);
+            auto output = BufferSpan(buffer.GetData() + totalRead, remaining);
+            std::fill(std::begin(output), std::end(output), 0);
+            processed = remaining;
         }
 
         m_CurrentSegmentOffset += processed;

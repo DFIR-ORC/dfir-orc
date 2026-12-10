@@ -1,4 +1,4 @@
-"""orca report adapts to a fleet (docs/superpowers/specs/2026-10-07-orca-report-fleet-design.md)."""
+"""orca report adapts to a fleet."""
 import csv
 import io
 import json
@@ -100,7 +100,22 @@ class TestFleetDirectory(FleetCase):
         text = self.invoke([self.dir])
         self.assertIn("fleet: 3 collection(s), 2 ingested, 1 failed", text)
         self.assertIn("c.lab: ingest failed: archive is truncated", text)
-        self.assertIn("b.lab: missing autoruns (1)", text)
+        self.assertIn("  coverage gaps (1 table(s)):\n    autoruns: missing on 1: b.lab", text)
+
+    def test_an_absent_host_is_a_host_and_not_a_collection(self):
+        """--expect: a host that delivered nothing has no dataset to re-make; 'dataset missing,
+        re-run orca fleet' would send the reader the wrong way."""
+        write_dataset(os.path.join(self.dir, "ORC_A"), "a.lab", "{A}", tables=1)
+        write_fleet(self.dir, [["a.lab", "{A}", "ORC_A", "ingested", ""],
+                               ["WXPSP2", "", "", fleet.ABSENT, "expected, no collection found"]])
+
+        text = self.invoke([self.dir])
+        self.assertIn("fleet: 1 collection(s), 1 ingested, 0 failed, 1 expected host(s) absent",
+                      text)
+        self.assertIn("WXPSP2: absent: expected, no collection found", text)
+        self.assertNotIn("re-run orca fleet", text)
+        lines = self.invoke([self.dir], one_line=True).strip().splitlines()
+        self.assertEqual(lines[-1], "WXPSP2: ok=False ingest=absent")
 
     def test_an_ignored_gap_is_passed_over_and_counted(self):
         self.fleet(failed=False)
@@ -111,10 +126,10 @@ class TestFleetDirectory(FleetCase):
 
         text = self.invoke([self.dir], ignore_patterns=["DNS_records,AD_*"])
 
-        # a.lab keeps its line: it is the only record that something was passed over.
-        self.assertIn("a.lab: (0 of 1, 1 ignored)", text)
-        self.assertIn("b.lab: missing autoruns (1 of 2, 1 ignored)", text)
+        self.assertIn("  coverage gaps (1 of 3 table(s), 2 ignored):\n"
+                      "    autoruns: missing on 1: b.lab", text)
         self.assertNotIn("DNS_records", text)
+        self.assertNotIn("AD_computers", text)
         hosts = json.loads(self.invoke([self.dir], as_json=True,
                                        ignore_patterns=["DNS_records,AD_*"]))
         self.assertEqual([h["coverage_gaps"] for h in hosts], [[], ["missing autoruns"]])
@@ -270,6 +285,147 @@ class TestCollectionIsIngested(FleetCase):
 
     def test_a_plain_collection_report_has_no_fleet_block(self):
         self.assertNotIn("fleet:", self.invoke([self.collection()]))
+
+
+def command(host, command, tool, code, command_set="General"):
+    return {"computer_name": host, "command_set": command_set, "command": command,
+            "tool": tool, "exit_code": str(code), "ok": "true" if code == 0 else "false"}
+
+
+class TestFailuresByTool(unittest.TestCase):
+    ROWS = [command("h1", "GetHives", "GetThis", 1),
+            command("h2", "GetHives", "GetThis", 1),
+            command("h3", "GetHives", "GetThis", 0),
+            command("h3", "Autoruns", None, 5, "Persistence"),
+            command("h1", "NTFSInfo", "NTFSInfo", 0)]
+
+    def test_failures_are_grouped_by_tool_then_command(self):
+        grouped = report.failures_by_tool(self.ROWS)
+        self.assertEqual(grouped, {"GetThis": {("General/GetHives", "0x00000001"): ["h1", "h2"]},
+                                   "Autoruns": {("Persistence/Autoruns", "0x00000005"): ["h3"]}})
+
+    def test_ignored_commands_are_left_out(self):
+        self.assertNotIn("Autoruns", report.failures_by_tool(self.ROWS, ["Persistence"]))
+
+    def test_the_most_widespread_tool_comes_first(self):
+        text = report.render_failures_by_tool(self.ROWS)
+        self.assertEqual(text.splitlines(), [
+            "failures by tool (3 failed command(s) on 3 host(s))",
+            "  GetThis: 2 host(s)",
+            "    General/GetHives exit 0x00000001 on 2: h1, h2",
+            "  Autoruns: 1 host(s)",
+            "    Persistence/Autoruns exit 0x00000005 on 1: h3"])
+
+    def test_a_long_host_list_is_counted(self):
+        rows = [command(f"h{i:02}", "GetHives", "GetThis", 1) for i in range(10)]
+        self.assertIn(", +2 more", report.render_failures_by_tool(rows))
+
+    def test_nothing_failed_says_nothing(self):
+        self.assertEqual(report.render_failures_by_tool([command("h1", "X", "X", 0)]), "")
+
+
+def said(host, log, *texts, view="error"):
+    """A host report holding only what one message view reads."""
+    return {"host": host, view: {"messages": [{"log": log, "message": text} for text in texts]}}
+
+
+class TestMessagesByText(unittest.TestCase):
+    CDROM = "Could not open Location '\\\\.\\CdRom{0}' [0x800704b0: The device name is invalid.]"
+
+    def test_quoted_text_and_guids_are_starred_and_codes_kept(self):
+        self.assertEqual(
+            report.message_pattern("Failed 'a.dll' on {53F5630D-B6BF-11D0-94F2-00A0C91EFB8B} "
+                                   "[0x80070002: not found]"),
+            "Failed '*' on {*} [0x80070002: not found]")
+
+    def test_a_log_is_named_without_its_archive_host_or_run_stamp(self):
+        self.assertEqual(report.log_family("ORC_General/USNInfo.dev.log", "h1"), "USNInfo.dev.log")
+        self.assertEqual(report.log_family("ORC_Server_h1.lab_20261210_093159.log", "h1.lab"),
+                         "ORC_Server_<host>.log")
+
+    def test_one_message_on_every_host_is_one_line(self):
+        reports = [said("h1", "ORC_General/USNInfo.dev.log", self.CDROM.format(0),
+                        self.CDROM.format(1)),
+                   said("h2", "ORC_General/FatInfo.dev.log", self.CDROM.format(0),
+                        "Cannot parse autoruns xml")]
+        self.assertEqual(report.render_messages_by_text(reports, "error").splitlines(), [
+            "error by message (4 message(s), 2 distinct, on 2 of 2 host(s))",
+            "  2 host(s), 3x: Could not open Location '*' [0x800704b0: The device name is invalid.]",
+            "      in FatInfo.dev.log, USNInfo.dev.log; on h1, h2",
+            "  1 host(s), 1x: Cannot parse autoruns xml",
+            "      in FatInfo.dev.log; on h2"])
+
+    def test_many_hosts_and_logs_are_counted_not_named(self):
+        reports = [said(f"h{i:02}", f"ORC_General/Tool{i}.dev.log", "same") for i in range(9)]
+        lines = report.render_messages_by_text(reports, "error").splitlines()
+        self.assertEqual(lines[1:], ["  9 host(s), 9x: same", "      in 9 logs"])
+
+    def test_another_level_and_no_message_say_nothing(self):
+        reports = [said("h1", "a.log", "x", view="warn")]
+        self.assertEqual(report.render_messages_by_text(reports, "error"), "")
+
+
+def gap_record(hosts: int, coverage: list, failed: int = 0, absent: int = 0):
+    """A fleet record of 'hosts' ingested hosts h00.., plus failed and absent ones."""
+    rows = [{"OrcComputerName": f"h{i:02}", "status": "ingested"} for i in range(hosts)]
+    rows += [{"OrcComputerName": f"f{i}", "status": "failed"} for i in range(failed)]
+    rows += [{"OrcComputerName": f"x{i}", "status": fleet.ABSENT} for i in range(absent)]
+    gaps = [{"OrcComputerName": host, "table": table, "status": status}
+            for host, table, status in coverage]
+    return report.FleetRecord("fleet/.orca", rows, gaps)
+
+
+class TestCoverageGapsByTable(unittest.TestCase):
+    """The fleet block lists the gaps a line per table: what is the same everywhere is one line."""
+
+    def render(self, record, ignore=None) -> list[str]:
+        return report.render_coverage_gaps([record], ignore)
+
+    def test_few_hosts_are_named(self):
+        record = gap_record(3, [("h02", "autoruns", "no header"), ("h00", "autoruns", "no header")])
+        self.assertEqual(self.render(record), ["  coverage gaps (1 table(s)):",
+                                               "    autoruns: no header on 2: h00, h02"])
+
+    def test_many_hosts_are_counted_out_of_the_ingested_ones(self):
+        """Failed and absent hosts gave no dataset: a table cannot be missing from them."""
+        missing = [(f"h{i:02}", "AD_computers", "missing") for i in range(12)]
+        record = gap_record(20, missing, failed=2, absent=3)
+        self.assertEqual(self.render(record)[1],
+                         "    AD_computers: missing on 12 of 20 host(s)")
+
+    def test_several_statuses_share_the_table_line_missing_last(self):
+        record = gap_record(4, [("h00", "autoruns", "missing"), ("h01", "autoruns", "skipped"),
+                                ("h02", "autoruns", "no header"), ("h03", "autoruns", "missing")])
+        self.assertEqual(self.render(record)[1], "    autoruns: no header on 1: h02; "
+                                                 "skipped on 1: h01; missing on 2: h00, h03")
+
+    def test_a_table_not_fully_read_comes_before_a_missing_one(self):
+        record = gap_record(3, [("h00", "AD_computers", "missing"),
+                                ("h01", "volstats", "skipped"),
+                                ("h02", "Users", "missing")])
+        self.assertEqual([line.split(":")[0].strip() for line in self.render(record)[1:]],
+                         ["volstats", "AD_computers", "Users"])
+
+    def test_ignored_tables_are_counted_in_the_heading(self):
+        record = gap_record(2, [("h00", "DNS_records", "missing"), ("h01", "DNS_records", "missing"),
+                                ("h00", "AD_users", "skipped"), ("h01", "autoruns", "missing")])
+        self.assertEqual(self.render(record, ["DNS_records", "AD_*"]),
+                         ["  coverage gaps (1 of 3 table(s), 2 ignored):",
+                          "    autoruns: missing on 1: h01"])
+
+    def test_every_table_ignored_keeps_the_heading(self):
+        """It is the only record that something was passed over."""
+        record = gap_record(2, [("h00", "DNS_records", "missing")])
+        self.assertEqual(self.render(record, ["DNS_records"]),
+                         ["  coverage gaps (0 of 1 table(s), 1 ignored):"])
+
+    def test_no_gap_says_nothing(self):
+        self.assertEqual(self.render(gap_record(2, [])), [])
+
+    def test_the_per_host_json_view_is_unchanged(self):
+        record = gap_record(2, [("h00", "autoruns", "no header"), ("h00", "Users", "missing")])
+        self.assertEqual(report.coverage_gaps([record]),
+                         {"h00": ["no header autoruns", "missing Users"]})
 
 
 class TestNothingFound(FleetCase):

@@ -95,7 +95,8 @@ HRESULT DriverTermination::operator()()
             }
         }
     }
-    if (!driver->m_strDriverFileName.empty())
+    // Only a driver file this process extracted is deleted; a driver path supplied by the caller is left alone.
+    if (!driver->m_strDriverFileName.empty() && driver->m_bDeleteDriverOnClose)
     {
         if (FAILED(hr = UtilDeleteTemporaryFile(driver->m_strDriverFileName.c_str())))
         {
@@ -194,6 +195,10 @@ HRESULT Driver::Install(const std::wstring& strX86DriverRef, const std::wstring&
 {
     HRESULT hr = E_FAIL;
 
+    // A driver file is deleted on close only when this call extracts it.
+    m_bDeleteDriverOnClose = false;
+    m_strDriverFileName.clear();
+
     if (FAILED(hr = m_manager->ConnectToSCM()))
         return hr;
 
@@ -214,8 +219,6 @@ HRESULT Driver::Install(const std::wstring& strX86DriverRef, const std::wstring&
     }
 
     auto pTerminationHandler = std::make_shared<DriverTermination>(shared_from_this());
-
-    std::wstring strDriverFileName;
 
     Log::Debug(L"ExtensionLibrary: Loading value '{}'", m_strDriverRef);
 
@@ -248,6 +251,13 @@ HRESULT Driver::Install(const std::wstring& strX86DriverRef, const std::wstring&
 
                 return hr;
             }
+
+            // A self reference resolves to the running image without creating a file.
+            m_bDeleteDriverOnClose = !EmbeddedResource::IsSelf(strNewLibRef);
+        }
+        else
+        {
+            m_strDriverFileName = strNewLibRef;
         }
     }
     else
@@ -266,7 +276,7 @@ HRESULT Driver::Install(const std::wstring& strX86DriverRef, const std::wstring&
                         m_strServiceName,
                         RESSOURCE_READ_EXECUTE_BA,
                         m_manager->m_strTempDir,
-                        strDriverFileName)))
+                        m_strDriverFileName)))
             {
                 Log::Error(
                     L"Failed to extract driver resource '{}' into '{}' [{}]",
@@ -275,6 +285,8 @@ HRESULT Driver::Install(const std::wstring& strX86DriverRef, const std::wstring&
                     SystemError(hr));
                 return hr;
             }
+
+            m_bDeleteDriverOnClose = !EmbeddedResource::IsSelf(m_strDriverRef);
         }
         else
         {

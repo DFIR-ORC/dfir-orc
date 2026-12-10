@@ -148,6 +148,18 @@ class TestGroup(Case):
         self.assertIn(named, run.outlines)
         self.assertEqual(run.name, "ORC_A_20260101_000000")
 
+    def test_a_log_named_by_its_sealed_name_is_still_the_run_s(self):
+        # An encrypted run's Outcome names its log as delivered, while what is at hand is the
+        # plain log unsealed from it: unattached, it never reached the dataset.
+        write_json(os.path.join(self.dir, "run-a.json"), "outcome",
+                   outcome(log="ORC_A_20260101_000000.log.7z.p7b"))
+        log = touch(os.path.join(self.out, "ORC_A_20260101_000000.log"))
+
+        grouped = self.group(sidecars.plain_sidecars(self.dir) + [log], from_sealed=[log])
+
+        self.assertEqual(grouped.collections[0].sidecars, (log,))
+        self.assertEqual(grouped.unattached, [])
+
     def test_an_outline_belongs_to_the_run_with_its_id_whatever_its_name(self):
         write_json(os.path.join(self.dir, "o.json"), "outcome", outcome(outline=""))
         renamed = write_json(os.path.join(self.dir, "renamed.json"), "outline", {"id": "{A}"})

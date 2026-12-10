@@ -272,19 +272,20 @@ public:
         };
     };
 
+    // A data stream of a file: the attribute is told by its type and name, unique in a record. Its position in a match
+    // depends on what the match selected: a match by name lists the main data first, a match by alternate stream name
+    // only that stream, and the main data of one was taken for the alternate stream of the other.
     struct SampleId
     {
         explicit SampleId(const SampleRef& sample)
-            : FRN(sample.FRN)
-            , AttributeIndex(sample.AttributeIndex)
-            , VolumeSerial(sample.VolumeSerial)
-            , SnapshotId(sample.SnapshotID)
+            : SampleId(*sample.Matches.front(), sample.AttributeIndex)
         {
         }
 
         explicit SampleId(const Orc::FileFind::Match& match, uint64_t attributeIndex)
             : FRN(match.FRN)
-            , AttributeIndex(attributeIndex)
+            , AttributeType(match.MatchingAttributes[attributeIndex].Type)
+            , AttributeName(match.MatchingAttributes[attributeIndex].AttrName)
             , VolumeSerial(match.VolumeReader->VolumeSerialNumber())
             , SnapshotId(GetSnapshotId(*match.VolumeReader))
         {
@@ -293,7 +294,8 @@ public:
         static GUID GetSnapshotId(VolumeReader& volumeReader);
 
         const MFT_SEGMENT_REFERENCE FRN;
-        const size_t AttributeIndex;
+        const ATTRIBUTE_TYPE_CODE AttributeType;
+        const std::wstring AttributeName;
         const LONGLONG VolumeSerial;
         const GUID SnapshotId;
     };
@@ -323,7 +325,7 @@ public:
                 return false;
             }
 
-            if (lhs.AttributeIndex != rhs.AttributeIndex)
+            if (lhs.AttributeType != rhs.AttributeType || lhs.AttributeName != rhs.AttributeName)
             {
                 return false;
             }
@@ -380,7 +382,7 @@ private:
 
     void UpdateSamplesLimits(SampleSpec& sampleSpec, const SampleRef& sample);
 
-    void FinalizeHashes(const Main::SampleRef& sample) const;
+    void FinalizeHashes(const Main::SampleRef& sample, bool collected) const;
 
     HRESULT FindMatchingSamples();
 
@@ -431,6 +433,9 @@ private:
     HRESULT CloseArchiveOutput();
     HRESULT CloseDirectoryOutput();
 };
+
+// Also used by GetSamples to reject an invalid format before generating the GetThis configuration
+Result<Main::Configuration::SampleNameFormat> ParseSampleNameFormat(const std::optional<std::wstring>& format);
 
 }  // namespace Command::GetThis
 

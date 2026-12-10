@@ -516,7 +516,7 @@ HRESULT Main::GetConfigurationFromArgcArgv(int argc, LPCWSTR argv[])
     return S_OK;
 }
 
-Result<SampleNameFormat> ParseSampleNameFormat(const std::optional<std::wstring>& format)
+Result<SampleNameFormat> Orc::Command::GetThis::ParseSampleNameFormat(const std::optional<std::wstring>& format)
 {
     if (!format.has_value())
     {
@@ -527,13 +527,14 @@ Result<SampleNameFormat> ParseSampleNameFormat(const std::optional<std::wstring>
     {
         return SampleNameFormat::kDefault;
     }
-    else if (boost::iequals(*format, L"qualifier_then_frn"))
+    // Documented as 'QualifierThenFrn' on the command line and 'qualifier_then_frn' in xml: accept both everywhere
+    else if (boost::iequals(*format, L"QualifierThenFrn") || boost::iequals(*format, L"qualifier_then_frn"))
     {
         return SampleNameFormat::kQualifierThenFrn;
     }
     else
     {
-        Log::Debug(L"Unknown sample name format (actual: {}, expect: default|qualifier_then_frn", *format);
+        Log::Debug(L"Unknown sample name format (actual: {}, expect: default|qualifier_then_frn)", *format);
         return make_error_code(std::errc::invalid_argument);
     }
 }
@@ -586,7 +587,9 @@ HRESULT Main::CheckConfiguration()
     if (!sampleNameFormat)
     {
         Log::Error(
-            L"Unknown sample name format (actual: {}, expect: default|qualifier_then_frn", config.strSampleNameFormat);
+            L"Unknown sample name format (actual: {}, expect: default|qualifier_then_frn) [{}]",
+            config.strSampleNameFormat,
+            sampleNameFormat.error());
         return E_INVALIDARG;
     }
     else

@@ -20,7 +20,8 @@ template <typename T>
 Result<void> Dump(const T& container, const std::filesystem::path& output)
 {
     using value_type = T::value_type;
-    std::string_view buffer(reinterpret_cast<const char*>(container.data()), container.size() * sizeof(T::value_type));
+    std::string_view buffer(
+        reinterpret_cast<const char*>(container.data()), container.size() * sizeof(typename T::value_type));
 
     auto handle = CreateFileApi(
         output.c_str(),

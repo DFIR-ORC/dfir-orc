@@ -15,13 +15,19 @@ each receiving its own copy of the collection.
         </upload>
     </destination>
     <destination name="nas" required="no" include="GetThis*">
-        <upload method="FILECOPY" path="\\nas\drop" operation="copy"/>
+        <upload method="FILECOPY" server="file://nas" path="\drop" operation="copy"/>
     </destination>
 </uploads>
 ```
 
 `hq` gets everything, falling back to `hq2` if `hq1` fails after three attempts. `nas` gets the
 GetThis archives only, and its failure does not fail the run.
+
+A share is named by `server="file://<host>"` and `path="\<share>"`. Without `user` and `password` the
+connection is anonymous (a null session): the share must allow anonymous writes, and nothing about
+the host or the account DFIR-ORC runs as is sent. With an account, `user` and `password` go together
+and `authscheme="Kerberos"` refuses NTLM on Windows 11 24H2 / Server 2025 and later; that scheme
+requires an account, since a null session is NTLM.
 
 A top-level `<upload>` list keeps meaning exactly what it has always meant: one destination, its
 siblings are its fallback chain. Nothing about an existing configuration changes. Using **both** forms
@@ -99,7 +105,7 @@ attribute is resolved independently, and the nearest level that writes it wins:
     </destination>
     <destination name="nas" include="*.7z" exclude="*scratch*">
         <!-- its own exclude REPLACES "*.tmp" -->
-        <upload method="FILECOPY" path="\\nas\drop"/>
+        <upload method="FILECOPY" server="file://nas" path="\drop"/>
     </destination>
 </uploads>
 ```

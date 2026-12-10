@@ -3,7 +3,7 @@ Pure column-selection + SQL builders here; counts/row-export go through the engi
 import json
 import os
 
-from . import layout, scratch
+from . import layout, orcversion, scratch
 from .columns import DEFAULT_VOLATILE_COLUMNS, IDENTITY_COLUMNS
 from .engine import sql_path
 
@@ -203,8 +203,20 @@ def render_pair_human(a: str, b: str, dt: dict) -> str:
     return f"{a} vs {b}\n  {table_line(name, dt)}"
 
 
-def render_run_human(run_a: str, run_b: str, result: dict, manifest: dict | None = None) -> str:
+def run_versions(run_a: str, run_b: str) -> dict:
+    """The ORC build of each side, from the Outcome and Outlines its dataset holds: what makes
+    a diff of two versions read as one. None for a side that names no build."""
+    found_a, found_b = orcversion.from_directory(run_a), orcversion.from_directory(run_b)
+    return {"new": str(found_a) if found_a else None,
+            "reference": str(found_b) if found_b else None}
+
+
+def render_run_human(run_a: str, run_b: str, result: dict, manifest: dict | None = None,
+                     versions: dict | None = None) -> str:
     lines = [f"{run_a} vs {run_b}"]
+    if versions:
+        lines.append(f"  NEW: {versions['new'] or 'ORC version unknown'}")
+        lines.append(f"  REF: {versions['reference'] or 'ORC version unknown'}")
     if manifest:
         lines.append(render_manifest_line(manifest))
     for n in sorted(result["tables"]):
@@ -494,6 +506,8 @@ def run_diff(path_a=None, path_b=None, run_a=None, run_b=None, columns=None,
 
         result = diff_runs(engine, run_a, run_b, columns, exclude_cols, rows_out)
         summary = _run_summary(result)
+        versions = run_versions(run_a, run_b)
+        summary["orc"] = versions
 
         # Whole-run file-set + CRC layer, when both runs carry a manifest (older runs may not).
         man_new = layout.manifest_path(run_a)
@@ -514,9 +528,10 @@ def run_diff(path_a=None, path_b=None, run_a=None, run_b=None, columns=None,
             if manifest:
                 payload.update({"files_added": manifest["added"], "files_removed": manifest["removed"],
                                 "changed_binary": manifest["changed_binary"]})
+            payload.update({"orc_new": versions["new"], "orc_ref": versions["reference"]})
             print(render_one_line(f"{source_a} vs {source_b}", payload))
         else:
-            print(render_run_human(source_a, source_b, result, manifest))
+            print(render_run_human(source_a, source_b, result, manifest, versions))
             if show:
                 for n in sorted(result["tables"]):
                     text = sample_table(engine, result["tables"][n], show, name=n,

@@ -32,8 +32,10 @@ set(SRC_DISK_VOLUME
 source_group(Disk\\Volume FILES ${SRC_DISK_VOLUME})
 
 set(SRC_DISK_FS_NTFS_MFT
+    "mft_online_test.cpp"
     "mft_reccord_test.cpp"
     "mft_record_parse_test.cpp"
+    "mft_utils_fixup_test.cpp"
     "mft_walker_test.cpp"
 )
 
@@ -42,14 +44,19 @@ source_group(Disk\\FS\\NTFS\\MFT FILES ${SRC_DISK_FS_NTFS_MFT})
 set(SRC_DISK_FS_NTFS_USN
     "usn_journal_test.cpp"
     "usn_walker_test.cpp"
+    "vss_application_information_test.cpp"
+    "vss_catalog_entry_test.cpp"
+    "vss_snapshots_index_test.cpp"
 )
 
 source_group(Disk\\FS\\NTFS\\USN FILES ${SRC_DISK_FS_NTFS_USN})
 
 set(SRC_UTILITIES
+    "atomic_shared_ptr_test.cpp"
     "aws_sigv4_test.cpp"
     "rest_path_guard_test.cpp"
     "rest_logged_path_test.cpp"
+    "big_endian_test.cpp"
     "binary_buffer_test.cpp"
     "convert.cpp"
     "crypt_string_test.cpp"
@@ -60,14 +67,21 @@ set(SRC_UTILITIES
     "parameter_check.cpp"
     "profile_list.cpp"
     "registry.cpp"
+    "registry_walker_test.cpp"
+    "remote_path_test.cpp"
+    "task_tracker_test.cpp"
     "temporary.cpp"
     "upload_validate_test.cpp"
+    "bits_auth_scheme_test.cpp"
+    "bits_former_jobs_test.cpp"
     "upload_destinations_test.cpp"
+    "config_file_sample_test.cpp"
     "webdav_upload_test.cpp"
     "http_client_test.cpp"
     "rest_form_login_test.cpp"
     "cert_pin_test.cpp"
     "result.cpp"
+    "smb_connection_test.cpp"
     "string_test.cpp"
     "system_details.cpp"
     "wide_ansi.cpp"
@@ -81,6 +95,7 @@ set(SRC_DISK
     "reparse_point.cpp"
     "ntfs_security_descriptor_entry_test.cpp"
     "mft_record_attribute_bounds_test.cpp"
+    "lznt1_decompress_test.cpp"
     "lzx_decompressor_test.cpp"
     "enum_disk_identity_test.cpp"
     "wof.cpp"
@@ -102,6 +117,7 @@ source_group(Disk\\FS\\Fat FILES ${SRC_DISK_FS_FAT})
 set(SRC_INOUT_BYTESTREAM_CRYPTOSTREAM
     "hash_stream_test.cpp"
     "fuzzy_hash_stream.cpp"
+    "archive_shared_stream_test.cpp"
 )
 
 source_group(InOut\\ByteStream\\CryptoStream
@@ -109,8 +125,14 @@ source_group(InOut\\ByteStream\\CryptoStream
         ${SRC_INOUT_BYTESTREAM_CRYPTOSTREAM}
 )
 
-set(SRC_INOUT_BYTESTREAM "bufferstream.cpp")
+set(SRC_INOUT_BYTESTREAM
+    "bufferstream.cpp"
+    "page_fault_mapping_test.cpp"
+)
 source_group(InOut\\ByteStream FILES ${SRC_INOUT_BYTESTREAM})
+
+set(SRC_TEXT "hex_test.cpp")
+source_group(Text FILES ${SRC_TEXT})
 
 set(SRC_INOUT_STRUCTUREDOUTPUT "structured_output_test.cpp")
 source_group(InOut\\StructuredOutput FILES ${SRC_INOUT_STRUCTUREDOUTPUT})
@@ -120,6 +142,9 @@ source_group(RunningCode FILES ${SRC_RUNNINGCODE})
 
 set(SRC_AUTHENTICODE "authenticode_test.cpp")
 source_group(Authenticode FILES ${SRC_AUTHENTICODE})
+
+set(SRC_FILEFORMAT "pe_parser_test.cpp")
+source_group(FileFormat FILES ${SRC_FILEFORMAT})
 
 set(SRC_LOCATIONS "locations.cpp")
 source_group(Locations FILES ${SRC_LOCATIONS})
@@ -176,10 +201,12 @@ add_library(OrcLibTest
         ${SRC_DISK_FS_FAT}
         ${SRC_INOUT_BYTESTREAM}
         ${SRC_INOUT_BYTESTREAM_FSSTREAM}
+        ${SRC_TEXT}
         ${SRC_INOUT_BYTESTREAM_CRYPTOSTREAM}
         ${SRC_INOUT_STRUCTUREDOUTPUT}
         ${SRC_RUNNINGCODE}
         ${SRC_AUTHENTICODE}
+        ${SRC_FILEFORMAT}
         ${SRC_LOCATIONS}
         ${SRC_YARA}
         ${SRC_INOUT_TABLEOUTPUT}

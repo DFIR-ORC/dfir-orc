@@ -10,7 +10,6 @@
 #include "HashStream.h"
 
 #include "FuzzyHashStreamAlgorithm.h"
-#include "Text/Fmt/FuzzyHashStreamAlgorithm.h"
 
 #pragma managed(push, off)
 
@@ -55,3 +54,8 @@ protected:
 }  // namespace Orc
 
 #pragma managed(pop)
+
+// Included after the class definition: the fmt formatter references FuzzyHashStream::GetSupportedAlgorithm
+// as a non-dependent name, so clang's two-phase lookup needs the class complete here (MSVC defers to
+// instantiation and tolerates the forward declaration).
+#include "Text/Fmt/FuzzyHashStreamAlgorithm.h"

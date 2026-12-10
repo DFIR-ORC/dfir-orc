@@ -55,7 +55,8 @@ public:
     uint32_t ProtectionFlags() const { return m_protectionFlags; }
 
     bool HasCatalog() const { return m_firstCatalogOffset != 0; }
-    bool IsLocalStorage() const { return m_volumeGuid == m_storageGuid; }
+    // The shadow copy storage (catalog, diff areas) is on this volume: a null storage guid is taken as local
+    bool IsLocalStorage() const { return m_storageGuid == GUID {0} || m_volumeGuid == m_storageGuid; }
 
 private:
     Node m_node;

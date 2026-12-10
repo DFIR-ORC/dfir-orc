@@ -1083,6 +1083,12 @@ HRESULT OutputSpec::Upload::Configure(const ConfigItem& item)
     }
 
     ParseUploadCommon(item);
+
+    // Here, before anything reads Mode: no reader can see the async value of an upload that runs synchronously. The
+    // warning is left to the caller (ToolEmbed, WolfLauncher), which parses once and names the entry.
+    ApplyBitsSmbSyncMode(*this);
+    ApplyFileCopySyncMode(*this);
+
     ParseHttpAttributes(item);
     ParseRestSteps(item);
     ParseProxyAndSecurity(item);
@@ -1320,7 +1326,59 @@ void OutputSpec::Upload::NormalizeRootPath(const std::wstring& root)
     }
 }
 
-std::vector<std::wstring> Orc::SplitFilterPatterns(const std::wstring& value)
+OutputSpec::UploadAuthScheme
+DefaultUploadAuthScheme(OutputSpec::UploadMethod method, bool hasUser, bool hasPassword)
+{
+    // REST: the scheme is never guessed, Validate() refuses credentials left with this default
+    if (method == OutputSpec::UploadMethod::REST)
+    {
+        return OutputSpec::UploadAuthScheme::Anonymous;
+    }
+
+    if (!hasUser && !hasPassword)
+    {
+        return OutputSpec::UploadAuthScheme::Anonymous;
+    }
+
+    return OutputSpec::UploadAuthScheme::Negotiate;
+}
+
+bool IsBitsSmbAsyncWithoutCredentials(const OutputSpec::Upload& upload)
+{
+    return upload.Method == OutputSpec::UploadMethod::BITS && upload.bitsMode == OutputSpec::BITSMode::SMB
+        && upload.Mode == OutputSpec::UploadMode::Asynchronous && upload.UserName.empty() && upload.Password.empty();
+}
+
+bool ApplyBitsSmbSyncMode(OutputSpec::Upload& upload)
+{
+    if (!IsBitsSmbAsyncWithoutCredentials(upload))
+    {
+        return false;
+    }
+
+    upload.Mode = OutputSpec::UploadMode::Synchronous;
+    upload.bitsSmbAsyncRunsSync = true;
+    return true;
+}
+
+bool IsFileCopyAsync(const OutputSpec::Upload& upload)
+{
+    return upload.Method == OutputSpec::UploadMethod::FileCopy && upload.Mode == OutputSpec::UploadMode::Asynchronous;
+}
+
+bool ApplyFileCopySyncMode(OutputSpec::Upload& upload)
+{
+    if (!IsFileCopyAsync(upload))
+    {
+        return false;
+    }
+
+    upload.Mode = OutputSpec::UploadMode::Synchronous;
+    upload.fileCopyAsyncRunsSync = true;
+    return true;
+}
+
+std::vector<std::wstring> SplitFilterPatterns(const std::wstring& value)
 {
     std::vector<std::wstring> raw;
     boost::split(raw, value, boost::is_any_of(L",;"));
@@ -1366,11 +1424,11 @@ void OutputSpec::Upload::ParseUploadCommon(const ConfigItem& item)
         }
     }
 
-    // REST never performs Windows-integrated auth, so default it to Anonymous: that makes an
-    // explicit NTLM/Kerberos/Negotiate distinguishable from the absence of an authscheme, so
-    // Validate() can fail it closed. Other methods (BITS) keep their long-standing Negotiate default.
-    AuthScheme = (Method == OutputSpec::UploadMethod::REST) ? OutputSpec::UploadAuthScheme::Anonymous
-                                                            : OutputSpec::UploadAuthScheme::Negotiate;
+    // Without 'authscheme' the default is Anonymous for REST, where Validate() then refuses any credential so the
+    // operator picks the scheme. For BITS and FileCopy it follows the credentials, read by ParseUploadTarget before
+    // this point: Anonymous without them, Negotiate with them, so they are presented instead of being dropped.
+    // Either way an explicit integrated scheme without credentials stays distinguishable and is refused.
+    AuthScheme = DefaultUploadAuthScheme(Method, !UserName.empty(), !Password.empty());
     if (::HasValue(item, CONFIG_UPLOAD_AUTHSCHEME))
     {
         if (equalCaseInsensitive(item.SubItems[CONFIG_UPLOAD_AUTHSCHEME], L"Anonymous"sv))
@@ -1409,6 +1467,18 @@ void OutputSpec::Upload::ParseUploadCommon(const ConfigItem& item)
         {
             const auto str = item.SubItems[CONFIG_UPLOAD_BITS_SMB_DELETE_SHARE].c_str();
             bitsDeleteSmbShare = boost::iequals(str, L"true") || boost::iequals(str, L"yes");
+        }
+    }
+
+    if (::HasValue(item, CONFIG_UPLOAD_KEEP_FORMER_JOBS))
+    {
+        if (Method != UploadMethod::BITS)
+        {
+            Log::Warn(L"Option 'keep_former_jobs' is only supported with the BITS method");
+        }
+        else
+        {
+            ReadBoolAttribute(item, CONFIG_UPLOAD_KEEP_FORMER_JOBS, bitsKeepFormerJobs);
         }
     }
 
@@ -1612,7 +1682,7 @@ void OutputSpec::Upload::ParseProxyAndSecurity(const ConfigItem& item)
     }
 }
 
-ProxySettings Orc::ClassifyProxy(const OutputSpec::Upload& upload)
+ProxySettings ClassifyProxy(const OutputSpec::Upload& upload)
 {
     ProxySettings s;
     s.bypass = upload.rest.ProxyBypass;
@@ -1690,7 +1760,7 @@ ProxySettings Orc::ClassifyProxy(const OutputSpec::Upload& upload)
 // percent sign, not a reference to a variable with an empty name. Checking names cannot replace the shape test
 // either: a Windows variable name may start with a digit. Known miss: a hexadecimal name immediately followed
 // by two more hexadecimal digits ("%ADD%20") is taken for URI text.
-bool Orc::HasUnexpandedEnvReference(const std::wstring& value)
+bool HasUnexpandedEnvReference(const std::wstring& value)
 {
     size_t open = value.find(L'%');
     while (open != std::wstring::npos)
@@ -1713,7 +1783,7 @@ bool Orc::HasUnexpandedEnvReference(const std::wstring& value)
 }
 
 // PEM and base64 contain neither ',' nor ';', so they safely separate several certificates (key rotation).
-std::vector<std::wstring> Orc::SplitServerCertPins(const std::wstring& value)
+std::vector<std::wstring> SplitServerCertPins(const std::wstring& value)
 {
     std::vector<std::wstring> certs;
     boost::split(certs, value, boost::is_any_of(L",;"));
@@ -1735,7 +1805,7 @@ std::vector<std::wstring> Orc::SplitServerCertPins(const std::wstring& value)
 // WINHTTP_OPTION_SECURE_PROTOCOLS unset on every OTHER OS - back to the system policy, which may still
 // negotiate TLS 1.0/1.1 - with nothing in the log to say so. The baseline already in 'rest' is kept there, and
 // the exceptions the operator did write are applied. A value that parses to nothing changes nothing.
-void Orc::ApplyHttpsSecurity(const std::wstring& rawValue, OutputSpec::Upload::RestConfig& rest)
+void ApplyHttpsSecurity(const std::wstring& rawValue, OutputSpec::Upload::RestConfig& rest)
 {
     std::wstring value = rawValue;
     boost::trim(value);
@@ -1771,7 +1841,7 @@ void Orc::ApplyHttpsSecurity(const std::wstring& rawValue, OutputSpec::Upload::R
 
 // Map the config TLS version bits (OutputSpec::Upload::kTls*) onto the HTTP-layer bits. Done explicitly, bit by
 // bit, so the two layouts can diverge without silently misencoding the requested versions.
-uint8_t Orc::ToHttpTlsVersions(uint8_t versions)
+uint8_t ToHttpTlsVersions(uint8_t versions)
 {
     uint8_t out = 0;
     if (versions & OutputSpec::Upload::kTls1_0)
@@ -1804,7 +1874,7 @@ constexpr DWORD kFirstTls13ClientBuild = 20348;
 
 // A build that has TLS 1.3 gets TLS 1.3 alone, even with 'insecure': a fallback to TLS 1.2 there would quietly keep
 // TLS 1.2 in use on modern hosts long after it is deprecated. Older builds have TLS 1.2 as their highest version.
-uint8_t Orc::OsMaxTlsCandidates(std::optional<DWORD> osBuild, bool insecure)
+uint8_t OsMaxTlsCandidates(std::optional<DWORD> osBuild, bool insecure)
 {
     if (!osBuild.has_value())
     {
@@ -1824,7 +1894,7 @@ uint8_t Orc::OsMaxTlsCandidates(std::optional<DWORD> osBuild, bool insecure)
     return OutputSpec::Upload::kTls1_2;
 }
 
-HttpClientConfig Orc::BuildHttpClientConfig(const OutputSpec::Upload& upload)
+HttpClientConfig BuildHttpClientConfig(const OutputSpec::Upload& upload)
 {
     HttpClientConfig cfg;
     cfg.serverName = upload.ServerName;
@@ -2375,23 +2445,129 @@ Validation ValidateRestAuth(const Upload& upload)
         return {Verdict::Refuse, L"'access_key'/'secret_key'/'session_token' require authscheme=\"AWSv4\""};
     }
 
+    // REST does not guess the scheme of a credential: Basic would send the password to whoever answers,
+    // Negotiate fails against most non-Windows servers. Without 'authscheme' the scheme is Anonymous
+    // (DefaultUploadAuthScheme), so this refuses a credential the operator gave no scheme for, and an
+    // explicit authscheme="Anonymous" that would drop it, for the same reason as the AWS keys above.
+    if (isRest && upload.AuthScheme == UploadAuthScheme::Anonymous
+        && (!upload.UserName.empty() || !upload.Password.empty()))
+    {
+        return {
+            Verdict::Refuse,
+            L"A REST upload with a 'user' or a 'password' requires an explicit 'authscheme': \"Basic\", \"NTLM\", "
+            L"\"Kerberos\" or \"Negotiate\" (it is not guessed, and \"Anonymous\" would drop them)"};
+    }
+
     // REST auth (fail-closed). REST does standard header-based HTTP auth: authscheme="Basic" (the agent
     // sends a preemptive Authorization: Basic header built from user/password), a token in a literal
     // <header>, or the Windows-integrated schemes (NTLM/Kerberos/Negotiate). The integrated schemes are
     // explicit-credential only - the agent forces WinHTTP auto-logon to HIGH, so the logged-on
     // machine/SYSTEM account is never used and cannot be relayed; they need a 'user'/'password' just
-    // like Basic. Refuse a credential-less integrated config here, at embed time, rather than letting
-    // it fail closed at runtime.
-    if (isRest && upload.UserName.empty()
+    // like Basic. Refuse a config missing either of them here, at embed time, rather than signing in
+    // with an empty password or failing closed at runtime, as BITS HTTP(S) and SMB refuse half of the
+    // credentials.
+    if (isRest && (upload.UserName.empty() || upload.Password.empty())
         && (upload.AuthScheme == UploadAuthScheme::NTLM || upload.AuthScheme == UploadAuthScheme::Kerberos
             || upload.AuthScheme == UploadAuthScheme::Negotiate))
     {
-        return {Verdict::Refuse, L"Windows-integrated auth (NTLM/Kerberos/Negotiate) requires a 'user' and 'password'"};
+        return {
+            Verdict::Refuse,
+            L"Windows-integrated auth (NTLM/Kerberos/Negotiate) requires a 'user' and a 'password' together"};
     }
 
     if (isRest && upload.AuthScheme == UploadAuthScheme::Basic && upload.UserName.empty())
     {
         return {Verdict::Refuse, L"authscheme=\"Basic\" requires a 'user' (and usually a 'password')"};
+    }
+
+    return {Verdict::Ok, {}};
+}
+
+// An SMB upload connects with the configured account, or anonymously (a null session) without one. Half of the
+// credentials is a configuration error: SmbConnection refuses it at runtime, refused here at embed time too.
+Validation ValidateSmbCredentials(const Upload& upload)
+{
+    const bool isSmb = upload.Method == UploadMethod::FileCopy
+        || (upload.Method == UploadMethod::BITS && upload.bitsMode == BITSMode::SMB);
+    if (!isSmb)
+    {
+        return {Verdict::Ok, {}};
+    }
+
+    if (upload.UserName.empty() != upload.Password.empty())
+    {
+        return {
+            Verdict::Refuse,
+            L"An SMB upload (method=\"filecopy\", or \"bits\" with a file:// server) takes a 'user' and a 'password' "
+            L"together, or neither for an anonymous connection"};
+    }
+
+    // A null session is anonymous NTLM: with NTLM blocked (authscheme="Kerberos") Windows 11 24H2 / Server 2025
+    // refuse it (ERROR_NTLM_BLOCKED) and the upload is lost, while an older Windows cannot block and connects
+    if (upload.UserName.empty() && upload.AuthScheme == UploadAuthScheme::Kerberos)
+    {
+        return {
+            Verdict::Refuse,
+            L"An SMB upload with authscheme=\"Kerberos\" requires a 'user' and a 'password': an anonymous connection "
+            L"is NTLM, which that scheme blocks"};
+    }
+
+    return {Verdict::Ok, {}};
+}
+
+// A BITS job over a file:// server outlives DFIR-ORC in async mode. With 'user' and 'password' BITS then reconnects
+// with the credential stored in the Credential Manager (see BITSAgent::Initialize). Without them there is nothing to
+// store (the session ORC opens is anonymous), and the job would reconnect as the account running ORC (the computer
+// account for SYSTEM on a domain-joined host). Configure runs such an upload synchronously (ApplyBitsSmbSyncMode), so
+// a configuration never reaches this refusal: it is the fail-closed backstop for an Upload built without Configure.
+// Half of the credentials is left to ValidateSmbCredentials.
+Validation ValidateBitsSmbMode(const Upload& upload)
+{
+    if (!IsBitsSmbAsyncWithoutCredentials(upload))
+    {
+        return {Verdict::Ok, {}};
+    }
+
+    return {
+        Verdict::Refuse,
+        L"A BITS upload to a file:// server cannot run with mode=\"async\" without a 'user' and a 'password': the job "
+        L"would finish after DFIR-ORC exits, as the account running DFIR-ORC"};
+}
+
+// A BITS upload over HTTP(S) answers a server challenge only with the configured account: without one, BITS would
+// answer it with the identity of the job owner (the computer account for SYSTEM on a domain-joined host). Without
+// 'user', 'password' and 'authscheme' the scheme is Anonymous (DefaultUploadAuthScheme), so what is refused here
+// is a non-anonymous scheme given explicitly without credentials, or half of the credentials.
+Validation ValidateBitsHttpCredentials(const Upload& upload)
+{
+    const bool isBitsHttp = upload.Method == UploadMethod::BITS
+        && (upload.bitsMode == BITSMode::HTTP || upload.bitsMode == BITSMode::HTTPS);
+    if (!isBitsHttp || upload.AuthScheme == UploadAuthScheme::Anonymous)
+    {
+        return {Verdict::Ok, {}};
+    }
+
+    // BITS has no request signing: the job could only be given a user and password it would never use
+    if (upload.AuthScheme == UploadAuthScheme::AWSv4)
+    {
+        return {Verdict::Refuse, L"authscheme=\"AWSv4\" only applies to REST uploads (method=\"REST\")"};
+    }
+
+    if (upload.UserName.empty() != upload.Password.empty())
+    {
+        return {
+            Verdict::Refuse,
+            L"A BITS upload over HTTP(S) takes a 'user' and a 'password' together, or neither for an anonymous "
+            L"upload: it never signs in as the computer or the user running ORC"};
+    }
+
+    if (upload.UserName.empty())
+    {
+        return {
+            Verdict::Refuse,
+            L"A BITS upload over HTTP(S) with authscheme=\"" + ToString(upload.AuthScheme)
+                + L"\" requires a 'user' and a 'password': it never signs in as the computer or the user running "
+                  L"ORC. For an anonymous upload, remove 'authscheme' or set it to \"Anonymous\""};
     }
 
     return {Verdict::Ok, {}};
@@ -2618,9 +2794,9 @@ Orc::OutputSpec::Upload::Validation Orc::OutputSpec::Upload::Validate() const
     // breaking change.
     const bool isRest = (Method == UploadMethod::REST);
 
-    // NOTE: no FileCopy/mode="async" rule here. CopyFileAgent never reads Mode (only BITSAgent and
-    // WolfLauncher do), so method="filecopy" mode="async" copies fine today; refusing it would break
-    // deployed configs - CreateUploadAgent would return nullptr and the collection would upload nothing.
+    // NOTE: no FileCopy/mode="async" rule here. Configure runs such an entry synchronously (ApplyFileCopySyncMode),
+    // the only mode CopyFileAgent::Initialize accepts; that check stays the fail-closed backstop for an Upload built
+    // without Configure.
 
     if (rest.FollowRedirects && !isRest)
     {
@@ -2638,6 +2814,27 @@ Orc::OutputSpec::Upload::Validation Orc::OutputSpec::Upload::Validate() const
     }
 
     if (auto v = ValidateRestAuth(*this); v.verdict != Verdict::Ok)
+    {
+        return v;
+    }
+
+    // Refused for BITS and FileCopy too, despite the TODO above: SmbConnection refuses partial credentials at
+    // runtime, so such a config cannot work
+    if (auto v = ValidateSmbCredentials(*this); v.verdict != Verdict::Ok)
+    {
+        return v;
+    }
+
+    // Refused despite the TODO above: an anonymous async BITS upload over SMB would finish as ORC's own identity.
+    // Configure makes it synchronous, so only an Upload that bypassed it gets here
+    if (auto v = ValidateBitsSmbMode(*this); v.verdict != Verdict::Ok)
+    {
+        return v;
+    }
+
+    // Refused for BITS over HTTP(S) too, for the same reason: a server challenge would be answered with ORC's own
+    // identity
+    if (auto v = ValidateBitsHttpCredentials(*this); v.verdict != Verdict::Ok)
     {
         return v;
     }
@@ -2700,7 +2897,7 @@ OutputSpec::Disposition OutputSpec::ToDisposition(Orc::FileDisposition dispositi
         case FileDisposition::Truncate:
             return OutputSpec::Disposition::Truncate;
         default:
-            assert(nullptr);
+            assert(false);
             return OutputSpec::Disposition::Append;
     }
 }
@@ -2714,7 +2911,7 @@ OutputSpec::Encoding OutputSpec::ToEncoding(Text::Encoding encoding)
         case Text::Encoding::Utf16:
             return OutputSpec::Encoding::UTF16;
         default:
-            assert(nullptr);
+            assert(false);
             return OutputSpec::Encoding::kUnknown;
     }
 }
@@ -2730,7 +2927,7 @@ Orc::FileDisposition ToFileDisposition(OutputSpec::Disposition disposition)
         case OutputSpec::Disposition::Truncate:
             return FileDisposition::Truncate;
         default: {
-            assert(nullptr);
+            assert(false);
             return FileDisposition::Unknown;
         }
     }
@@ -2745,7 +2942,7 @@ Text::Encoding ToEncoding(OutputSpec::Encoding encoding)
         case OutputSpec::Encoding::UTF16:
             return Text::Encoding::Utf16;
         default: {
-            assert(nullptr);
+            assert(false);
             return Text::Encoding::Unknown;
         }
     }

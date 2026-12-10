@@ -325,6 +325,161 @@ void WarnOnPlaintextUpload(
     }
 }
 
+// Whether an <upload> reaches a Windows share: FileCopy, or BITS with a 'file://' server
+bool IsSmbUpload(const OutputSpec::Upload& upload)
+{
+    if (upload.Method == OutputSpec::UploadMethod::FileCopy)
+    {
+        return true;
+    }
+
+    return upload.Method == OutputSpec::UploadMethod::BITS && upload.bitsMode == OutputSpec::BITSMode::SMB;
+}
+
+// Warns, for each <upload> to a Windows share, about what a fake or intercepted server can obtain from it.
+//
+// Windows signs in to a share with Negotiate, which falls back to NTLM when no Kerberos ticket can be had: a server
+// named by its IP address, by an alias, or a rogue one. That server then receives an NTLM response it can crack
+// offline or relay to another server to act as that account. Only the Windows 11 24H2 / Windows Server 2025 share
+// API can refuse NTLM, and ORC uses it for authscheme="Kerberos" alone. The messages are read by operators who are
+// not always network specialists: each one starts with what the configuration does, then details the risk.
+//
+// Advisory only: these configurations work, and refusing them would break collectors already deployed.
+void WarnOnSmbUploadIdentity(const std::wstring& path, const std::vector<OutputSpec::Upload>& uploads)
+{
+    for (size_t i = 0; i < uploads.size(); ++i)
+    {
+        const OutputSpec::Upload& upload = uploads[i];
+        if (!IsSmbUpload(upload))
+        {
+            continue;
+        }
+
+        // Already refused by Upload::Validate: a warning saying it works would contradict the refusal
+        if (upload.UserName.empty() != upload.Password.empty())
+        {
+            continue;
+        }
+
+        const std::wstring share = L"\\\\" + upload.ServerName + upload.RootPath;
+
+        if (upload.UserName.empty())
+        {
+            Log::Warn(
+                L"ToolEmbed: '{}': <upload> #{} copies to the share '{}' without a 'user' and 'password'. DFIR-ORC "
+                L"then connects anonymously (a null session): the share must allow anonymous writes, and nothing "
+                L"about this computer's identity or the account DFIR-ORC runs as is sent. Prefer a dedicated account "
+                L"with only write access to the share, set with 'user', 'password' and authscheme=\"Kerberos\"",
+                path,
+                i + 1,
+                share);
+            continue;
+        }
+
+        if (upload.AuthScheme == OutputSpec::UploadAuthScheme::Kerberos)
+        {
+            Log::Warn(
+                L"ToolEmbed: '{}': <upload> #{} asks for Kerberos only on the share '{}'. DFIR-ORC enforces it on "
+                L"Windows 11 24H2 / Windows Server 2025 and later, which refuse a server that would get an NTLM "
+                L"sign-in. Older Windows cannot refuse NTLM on a share: there, a fake or intercepted server can get "
+                L"an NTLM response for '{}', crack it offline to recover the password, or replay it to act as that "
+                L"account. Give this account only write access to the share. Outside a "
+                L"domain, write it 'user@REALM'",
+                path,
+                i + 1,
+                share,
+                upload.UserName);
+            continue;
+        }
+
+        Log::Warn(
+            L"ToolEmbed: '{}': <upload> #{} signs in to the share '{}' as '{}' with NTLM allowed. This works, but "
+            L"Windows falls back to NTLM whenever Kerberos cannot be used, for instance with a server named by its "
+            L"IP address or with a fake or intercepted server. That server then gets an NTLM response for '{}': "
+            L"it can crack it offline to recover the password, or replay it to act as that account. Prefer "
+            L"authscheme=\"Kerberos\", which DFIR-ORC enforces on Windows 11 24H2 / Windows Server 2025 and later, "
+            L"and give this account only write access to the share",
+            path,
+            i + 1,
+            share,
+            upload.UserName,
+            upload.UserName);
+    }
+}
+
+// Warns, for each BITS <upload> to a file:// server that asked for mode="async" without credentials, that it runs
+// synchronously (Upload::Configure switched it, see ApplyBitsSmbSyncMode). The null-session warning of
+// WarnOnSmbUploadIdentity then holds for the run: only DFIR-ORC's anonymous session reaches the share.
+void WarnOnBitsSmbAsyncRunsSync(const std::wstring& path, const std::vector<OutputSpec::Upload>& uploads)
+{
+    for (size_t i = 0; i < uploads.size(); ++i)
+    {
+        const OutputSpec::Upload& upload = uploads[i];
+        if (!upload.bitsSmbAsyncRunsSync)
+        {
+            continue;
+        }
+
+        Log::Warn(
+            L"ToolEmbed: '{}': <upload> #{} asks for mode=\"async\" with BITS to the share '{}' without a 'user' and "
+            L"a 'password'. DFIR-ORC runs it synchronously instead and waits for it: a BITS job left running after "
+            L"DFIR-ORC exits would sign in as the account running DFIR-ORC (the computer account for SYSTEM on a "
+            L"domain-joined host). To keep it asynchronous, add 'user' and 'password'; otherwise write mode=\"sync\"",
+            path,
+            i + 1,
+            L"\\\\" + upload.ServerName + upload.RootPath);
+    }
+}
+
+// Warns, for each FileCopy <upload> that asked for mode="async", that it runs synchronously (Upload::Configure
+// switched it, see ApplyFileCopySyncMode): a file copy has no asynchronous mode.
+void WarnOnFileCopyAsyncRunsSync(const std::wstring& path, const std::vector<OutputSpec::Upload>& uploads)
+{
+    for (size_t i = 0; i < uploads.size(); ++i)
+    {
+        const OutputSpec::Upload& upload = uploads[i];
+        if (!upload.fileCopyAsyncRunsSync)
+        {
+            continue;
+        }
+
+        Log::Warn(
+            L"ToolEmbed: '{}': <upload> #{} asks for mode=\"async\" with method=\"filecopy\", which has no "
+            L"asynchronous mode. DFIR-ORC runs it synchronously instead and waits for the copy; write mode=\"sync\" "
+            L"to silence this warning",
+            path,
+            i + 1);
+    }
+}
+
+// Warns, for each AWSv4 REST <upload>, about a 'user' or a 'password' (attribute or 'uri') it carries.
+//
+// The AWSv4 authenticator signs with the aws keys alone and never reads them, so they are dropped silently: the
+// operator may believe they matter, and a password left in the configuration still ships with the collector.
+// Advisory only: the upload works as configured.
+void WarnOnAwsV4UploadCredentials(const std::wstring& path, const std::vector<OutputSpec::Upload>& uploads)
+{
+    for (size_t i = 0; i < uploads.size(); ++i)
+    {
+        const OutputSpec::Upload& upload = uploads[i];
+        if (upload.Method != OutputSpec::UploadMethod::REST || upload.AuthScheme != OutputSpec::UploadAuthScheme::AWSv4)
+        {
+            continue;
+        }
+
+        if (upload.UserName.empty() && upload.Password.empty())
+        {
+            continue;
+        }
+
+        Log::Warn(
+            L"ToolEmbed: '{}': <upload> #{} sets a 'user' or a 'password' with authscheme=\"AWSv4\": they are "
+            L"ignored, the requests are signed with 'access_key' and 'secret_key'. Remove them",
+            path,
+            i + 1);
+    }
+}
+
 // Validates the embedded WolfLauncher configuration. Refuses (Critical) a WOLFLAUNCHER_CONFIG resource
 // that does not parse against the schema, and any <upload> section that is insecure without the
 // required flag - so an invalid or dangerous binary cannot be produced - and warns on advisory issues
@@ -474,6 +629,10 @@ HRESULT ValidateEmbeddedUploadSecurity(const std::vector<EmbeddedResource::Embed
         // Clear-text exposure is about what leaves the host at all, so every entry of every destination
         // counts here.
         WarnOnPlaintextUpload(path, schema, uploads);
+        WarnOnBitsSmbAsyncRunsSync(path, uploads);
+        WarnOnFileCopyAsyncRunsSync(path, uploads);
+        WarnOnSmbUploadIdentity(path, uploads);
+        WarnOnAwsV4UploadCredentials(path, uploads);
     }
 
     if (refused)

@@ -310,6 +310,7 @@ add_library(OrcCommand
 )
 
 target_sources(OrcCommand PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/OrcCommand.rc")
+orc_add_rc_binary_depends("${CMAKE_CURRENT_SOURCE_DIR}/OrcCommand.rc")
 
 target_include_directories(OrcCommand
     PRIVATE

@@ -58,6 +58,8 @@ class TestArchiveStem(unittest.TestCase):
         self.assertEqual(layout.archive_stem("ORC_172528_Outcome.json.7z.p7b"),
                          "ORC_172528_Outcome.json")
         self.assertEqual(layout.archive_stem("ORC_172528.log.7z.p7b"), "ORC_172528.log")
+        self.assertEqual(layout.archive_stem("ORC_172528_Outcome.json.p7b"),
+                         "ORC_172528_Outcome.json")
 
     def test_journal_stream(self):
         self.assertEqual(layout.archive_stem("Little.7zs"), "Little")

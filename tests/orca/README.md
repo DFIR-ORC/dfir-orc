@@ -90,6 +90,8 @@ E:\dumps\ORC_WS_HOST01_Offline\
     products.txt              what this ingest wrote, so a rebuild removes only that
     cache-source.json         which archive and options produced this run
     skipped.txt               tables orca could not read (absent when there are none)
+    notes.txt                 tables read but not whole: no header, rows rejected (absent: none)
+    rejected\                 the rows a table could not hold, one CSV per table
 ```
 
 **One unreadable collected file costs only itself.** It happens - on one w11 collection
@@ -128,6 +130,33 @@ and "orca could not read it" are not the same finding - and never compares it:
 mentions it is a summary you should not take at face value. A run ingested with the flag also
 gets a cache key of its own: it is not the dataset a strict ingest would have produced, since that
 one would have failed.
+
+**A table read but not whole is said too**, in `.orca\notes.txt`:
+
+- **no header**: the collected CSV holds nothing, not even its header (a byte order mark at
+  most). ORC writes the header of a table that found no row, so this is a tool whose writer never
+  ran - every table of the XP hosts of one 10.4.1 fleet. The table is produced with no row and
+  only the `Orc*` identity columns; read as it is, duckdb would name its one empty column
+  `column0`, which then passes for a column a newer ORC added.
+- **rows rejected**: a row with more or fewer fields than the header. duckdb fails the whole
+  file on one, which cost a shadow copy's I30Info 170614 rows for one malformed $I30 entry. The
+  file is read again with such rows set aside: the table keeps the rest, and the rows are kept
+  as collected, with their line number and duckdb's reason, in `.orca\rejected\<table>.csv`.
+  Under `--strict` the table fails instead.
+  A row whose extra fields are all empty is not refused by duckdb: it drops them and reads the
+  row as well-formed, so a value written in place of the last one stays in the table (a date as
+  an I30Info `DataSize`). Every comma-separated table is read once more, wider than its header,
+  to find such rows; they are taken out and kept with the others, numbered by data row since a
+  quoted field may span lines.
+
+```
+'I30Info_..._{23B47844-...}_': rows rejected: 1 kept in .orca\rejected\I30Info_..._{23B47844-...}_.csv,
+  the first at line 136433: Expected Number of Columns: 13 Found: 14
+```
+
+The report lists them as **incomplete tables**, `--one-line` adds `incomplete=N`, `--json`
+carries `table_notes`, and a fleet records them in its coverage as `no header` and
+`rows rejected`, before the other gaps of the host.
 
 A dataset is parquet only unless you ask for the CSVs: no orca command reads them back, and
 writing them cost the big tables (NTFSInfo, USNInfo) a second pass in a larger format.
@@ -274,6 +303,43 @@ C:\temp\orca\                 the fleet's output: three entries, whatever its si
     ...
 ```
 
+Hosts are ingested side by side, one per core but one by default (`--hosts N`, 1 for one at a
+time). `--jobs` (default: CPUs) is the fleet's table workers, shared by every host in flight: a
+host's table takes a free worker whichever host it belongs to, so a lone host - or the last big
+one, once the small ones are done - converts on every core, and duckdb's memory budget is split by
+`--jobs`, the most duckdb that can run at once. Each host's lines are printed in one block when it finishes;
+what is printed live is the progress - `host 2/12 (10 remaining)`, the archives and tables of each
+host (`tables 12/78 (6 running, 60 queued), 6 duckdb.exe running`) - and the ORC build of each host,
+`ORC v10.4.0-30-g14e38b5bf-x64 (commit 14e38b5b...)`, from its Outline or Outcome. `ingest`,
+`extract`, `check`, `diff` and `report` print that build too. A `report` over several hosts starts
+with their failed commands grouped by tool, so what fails everywhere reads as one line.
+
+Running `fleet` again over the same directory redoes nothing that is current: a host whose
+dataset is current is not decrypted nor ingested again - nor is one `orca ingest` already made,
+here or beside the collection - its sealed Outcome, Outline and log are read from the plain
+copies in its dataset, and `fleet.duckdb` is left as it is when neither the hosts' tables nor the
+host list changed (`--refresh` rebuilds everything). Measured on two encrypted hosts: 16.8 s,
+then 0.1 s. On a read-only collection `--out-at-input` cannot keep anything beside it: orca says
+so and works in scratch, which is gone when it ends, so every run starts over - give `--out`.
+
+**The hosts that never answered.** A host that delivered nothing has nothing in the directory,
+so nothing can say it is missing - unless you say who should be there. `--expect` takes a
+file of host names, one per line (blank lines and `#` comments skipped); a name matches a
+collection's computer name with or without its domain, either way round, and without case:
+
+```
+orca fleet E:\collect --private-key contoso.com.key --expect hosts.txt
+61 of 61 collection(s) ingested
+61 of 63 expected host(s) delivered; absent: W2003R2X64SP2, WXPSP2
+```
+
+An absent host is a row of `hosts.csv` (and `orca_hosts`), status `absent`, reported with the
+failed ones (`fleet: 61 collection(s), 61 ingested, 0 failed, 2 expected host(s) absent`,
+`W2003R2X64SP2: ok=False ingest=absent`), and fails the run. A collection the list does not
+name is said, and ingested all the same. Only names: a site's machine list that carries more -
+the test platform's `machinelist.txt` holds credentials - is turned into one by a wrapper
+(`tools\ci\orca_batch_report.py` in the superproject).
+
 The datasets go under `hosts\` so the top level stays readable at sixty hosts. `orca ingest` of
 one collection, and `report` on one, still put its dataset at the top of the output; every
 command that looks for an existing dataset - `report` reusing one, a sealed sidecar's plain copy
@@ -291,7 +357,7 @@ queries - stacking, timelines, timestomping, hashes, WMI persistence - are in
 [fleet-database-examples.md](fleet-database-examples.md).
 
 ```
-fleet database: .\fleet.duckdb (26 view(s), 22 typed, over fleet\; open from its directory:
+fleet database written: .\fleet.duckdb (26 view(s), 22 typed, over fleet\; open from its directory:
   duckdb fleet.duckdb, or elsewhere after SET file_search_path='C:\temp\orca')
 ```
 
@@ -499,15 +565,25 @@ A fleet report starts with what the fleet itself recorded - and says who it coul
 since a report that drops a failed host reads as a smaller, cleaner fleet:
 
 ```
-fleet: 3 collection(s), 2 ingested, 1 failed  (.\fleet\.orca)
+fleet: 59 collection(s), 58 ingested, 1 failed  (.\fleet\.orca)
   c.lab: ingest failed: archive is truncated
-  coverage gaps:
-    DOM-DC-W2008.dom2008.lab: missing AD_computers, missing DNS_records, ... (10)
+  coverage gaps (3 table(s)):
+    AD_computers: skipped on 1: DOM-DC-W2008R2.dom2008r2.lab; missing on 51 of 58 host(s)
+    autoruns: no header on 2: DOM-DC-W2008.dom2008.lab, WVISTASP2; missing on 2: W2003R2SP2, WXPSP3
+    volstats_NTFSInfo_quick: missing on 45 of 58 host(s)
 ```
+
+The gaps are listed **by table, not by host**. `missing` means another host produced that table
+family, so a fleet of different machines gives most hosts the same few `missing` gaps: a line per
+host repeated them and buried the gaps that matter. A table not fully read (`skipped`,
+`no header`, rows set aside) comes first, and on its line before `missing`; a clause names its
+hosts up to 8 of them, past that it counts them out of the ingested hosts (failed and absent
+ones gave no dataset, so nothing can be missing from them).
 
 `--one-line` gives a failed host its line too (`c.lab: ok=False ingest=failed`), so counting lines
 counts hosts; `--json` gives it an object (`"ingest": "failed"`, `"error"`) and every host its
-`"ingest"` and `"coverage_gaps"`, still one flat list. A host a stale or foreign record calls
+`"ingest"` and `"coverage_gaps"`, still one flat list: the per-host gaps are there, and in
+`fleet/.orca/coverage.csv`. A host a stale or foreign record calls
 missing but whose run is reported anyway is not listed twice.
 
 A sealed Outcome is found by the name ORC gives it, so discovery needs no key; reading it needs
@@ -604,6 +680,35 @@ The default report - no `--view` at all - is `outcome`, `stats`, `empty`, `log` 
 warnings would bury the rest of its own report. Ask for them by name, which is also how you
 get at them on the usual run where nothing was critical but plenty went wrong.
 
+#### Several hosts: the messages by text, and `--summary`
+
+A fleet says the same thing on every machine, and a host at a time that is the same line
+printed thousands of times. When a report covers more than one host, each message view asked
+for (`critical` by default) is first told once across all of them, the most widespread message
+first:
+
+```
+orca report E:\fleet --view error --summary
+
+error by message (4441 message(s), 33 distinct, on 58 of 58 host(s))
+  56 host(s), 1568x: Could not open Location '*' [0x800704b0: The specified device name is invalid.]
+      in 13 logs
+  38 host(s), 1790x: Could not WriteFileInformation for '*' [0x80004005: Unspecified error]
+      in FatInfo_detail.dev.log
+  2 host(s), 22x: C:\Windows\System32\WindowsPowerShell\V1.0\powershell.exe is not a valid file to use
+      in ORC_DomainController_<host>.log, ORC_WorkStation_<host>.log; on DOM-DC-W2008.dom2008.lab, WVISTASP2
+```
+
+Two messages are the same one when they differ only by what names a file or a volume: quoted
+text and GUIDs are starred out. Error codes and their text are kept, so the same failure with
+another code - or in another language, on a localized Windows - is another line. Up to three
+logs and eight hosts are named, more are counted. The ignore list applies as it does per host:
+a log it passes over is not read here either.
+
+`--summary` prints only what is said across the hosts - the fleet block, the failures by tool,
+these messages - and leaves the per-host blocks out: 87 lines for the 58 hosts above, against
+5171.
+
 #### Levels come from the log, not from the words in it
 
 ORC writes every line through one pattern, `2026-10-03T08:15:03.000Z [E] ...`, so a log is
@@ -648,7 +753,7 @@ width of the report:
   error (131)
     ORC_HOST.log  16:53:45  Failed CreateFile for 'C:\Windows\Temp\orc-temp\WorkingTe...
       ------------------------------
-        16:53:45 [I] Upload  Add file: ORC_..._Outline.json.7z.p7b (5 KB)
+        16:53:45 [I] Upload  Add file: ORC_..._Outline.json.p7b (5 KB)
         16:53:45 [D] capsule: Created
         16:53:45 [D] CommandAgent: Execute command 'VSS_list'
       > 16:53:45 [E] Failed CreateFile for 'C:\Windows\Temp\orc-temp\WorkingTemp\3308.tmp\orc_x64-xp.exe' [0x80070020: The process cannot access the file because it is being used by another process.]
@@ -778,13 +883,13 @@ alone (`ORC_General`, the command set as `/key=` names it) to pass over every co
 key. A command and the table it writes may be named differently: `ADComputers` writes
 `AD_computers`, so silencing both takes both names.
 
-A fleet's coverage gaps say what they passed over the same way, and a host whose every gap was
-ignored keeps its line:
+A fleet's coverage gaps say what they passed over the same way: an ignored table leaves the
+list, the heading counts it, and the heading stays when every table was ignored:
 
 ```
-  coverage gaps:
-    DOM-DC-W2008.dom2008.lab: missing EventConsumer, missing FatInfo, ... (7 of 10, 3 ignored)
-    DOM-DC-W2008R2.dom2008r2.lab: missing FatInfo (1 of 3, 2 ignored)
+  coverage gaps (7 of 12 table(s), 5 ignored):
+    AD_computers: skipped on 1: DOM-DC-W2008R2.dom2008r2.lab; missing on 52 of 59 host(s)
+    FatInfo: missing on 21 of 59 host(s)
 ```
 
 **Nothing is hidden.** Each section heading says what it kept of how many and how many it passed
@@ -1231,8 +1336,8 @@ beside an archive, so one place holds everything that came out of one collection
 ```
 E:\dumps\                                        with --out-at-input
   ORC_WS_HOST01_20260921_172528.log.7z.p7b      the collection as ORC left it, untouched
-  ORC_WS_HOST01_20260921_172528_Outcome.json.7z.p7b
-  ORC_WS_HOST01_20260921_172528_Outline.json.7z.p7b
+  ORC_WS_HOST01_20260921_172528_Outcome.json.p7b
+  ORC_WS_HOST01_20260921_172528_Outline.json.p7b
   ORC_WS_HOST01_Offline.7z.p7b                  the collected archive
   ORC_WS_HOST01_Offline\                        the run (see above)
     NTFSInfo_details.parquet  GetThis_Default.parquet  ...
@@ -1253,8 +1358,10 @@ Beside the input the products are found from anywhere: by any command, from any 
 by everyone reading a collection on a share. It is refused with `--work-dir`, and with `--out`
 on `ingest` and `fleet`, which already name a place.
 
-**One rule for every sealed file**: `X.7z.p7b` holds `X.7z`, `X_Outcome.json.7z.p7b` holds
-`X_Outcome.json`. When the plain file is already there - beside the sealed one, or in a dataset
+**One rule for every sealed file**: `X.7z.p7b` holds `X.7z`, `X.log.7z.p7b` holds `X.log`,
+`X_Outcome.json.p7b` holds `X_Outcome.json`. Since 10.4.1 ORC seals the Outcome and Outlines as a
+CMS message around the JSON itself (`.json.p7b`, no 7-Zip needed to read them); the
+`.json.7z.p7b` of a 10.4.0 collection is read the same way. When the plain file is already there - beside the sealed one, or in a dataset
 under the output (the Outcome, Outlines and log at its top, each `.7z` in its archive's
 directory) - it is used and nothing is decrypted. So a second `fleet` or `report` over a sealed
 collection whose datasets are current **needs no key**. Otherwise the file is decrypted into

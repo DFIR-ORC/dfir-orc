@@ -33,6 +33,9 @@ using namespace Orc;
 
 namespace {
 
+// The most components an NTFS path of 32767 characters can hold: a deeper parent chain is a cycle
+constexpr size_t kMaxPathDepth = 32767 / 2;
+
 // Check if an unused record can be considered as "resident" which means that most of its data is stored in only one
 // record. An unused "resident" record should be still worth analysis.
 bool IsRecordInUseOrResident(const MFTRecord& record)
@@ -73,6 +76,22 @@ bool IsRecordInUseOrResident(const MFTRecord& record)
     }
 
     return true;
+}
+
+// True when one of the child records of 'record' could not be parsed
+bool HasUnparsedChild(
+    const std::unordered_set<MFTUtils::SafeMFTSegmentNumber>& unparsedRecords,
+    const MFTRecord& record)
+{
+    for (const auto& child : record.GetChildRecords())
+    {
+        if (unparsedRecords.find(child.first) != std::cend(unparsedRecords))
+        {
+            return true;
+        }
+    }
+
+    return false;
 }
 
 }  // namespace
@@ -391,8 +410,18 @@ const WCHAR* MFTWalker::GetFullNameAndIfInLocation(
     auto pParentPair = m_DirectoryNames.find(NtfsFullSegmentNumber(&(pFileName->ParentDirectory)));
     auto pDirectParent = pParentPair;
 
+    size_t depth = 0;
     while (pParentPair != end(m_DirectoryNames))
     {
+        // A damaged or forged volume can chain parents in a loop: stop, the path gets the unknown parent placeholder
+        if (++depth > kMaxPathDepth)
+        {
+            Log::Debug(
+                L"Parent chain too deep, a cycle (name: '{}')",
+                std::wstring_view(pFileName->FileName, pFileName->FileNameLength));
+            break;
+        }
+
         PFILE_NAME pParentName = pParentPair->second.FileName();
 
         if (pParentName == NULL)
@@ -1143,6 +1172,14 @@ HRESULT MFTWalker::SimpleCallCallbackForRecord(MFTRecord* pRecord, bool& bFreeRe
     {
         m_dwWalkedItems++;
 
+        // No Status column on this branch: the incomplete record is reported here
+        if (::HasUnparsedChild(m_unparsedRecords, *pRecord))
+        {
+            Log::Error(
+                "Record {:#x} is incomplete: a child record holding its attributes could not be parsed",
+                NtfsFullSegmentNumber(&pRecord->GetFileReferenceNumber()));
+        }
+
         m_Callbacks.ElementCallback(m_pVolReader, pRecord);
 
         if (m_Callbacks.I30Callback && pRecord->IsDirectory())
@@ -1178,6 +1215,23 @@ HRESULT MFTWalker::FullCallCallbackForRecord(MFTRecord* pRecord, bool& bFreeReco
     if (!pRecord->HasCallbackBeenCalled())
     {
         m_dwWalkedItems++;
+
+        // Its data attribute was in a child that could not be parsed: listed by its names, with no data, rather than
+        // not at all. No Status column on this branch: the incomplete record is reported here, once.
+        const bool hasUnparsedChild = ::HasUnparsedChild(m_unparsedRecords, *pRecord);
+        const bool listedWithoutData = hasUnparsedChild && pRecord->m_DataAttrList.empty() && !pRecord->IsDirectory();
+        if (listedWithoutData)
+        {
+            Log::Error(
+                "Record {:#x} listed without data: a child record holding its attributes could not be parsed",
+                NtfsFullSegmentNumber(&pRecord->GetFileReferenceNumber()));
+        }
+        else if (hasUnparsedChild)
+        {
+            Log::Error(
+                "Record {:#x} is incomplete: a child record holding its attributes could not be parsed",
+                NtfsFullSegmentNumber(&pRecord->GetFileReferenceNumber()));
+        }
 
         if (m_Callbacks.ElementCallback)
             m_Callbacks.ElementCallback(m_pVolReader, pRecord);
@@ -1259,6 +1313,10 @@ HRESULT MFTWalker::FullCallCallbackForRecord(MFTRecord* pRecord, bool& bFreeReco
                         if (pFullName && m_Callbacks.FileNameAndDataCallback)
                             m_Callbacks.FileNameAndDataCallback(m_pVolReader, pRecord, name, data);
                     }
+                }
+                else if (bInSpecificLocation && listedWithoutData && pFullName && m_Callbacks.FileNameAndDataCallback)
+                {
+                    m_Callbacks.FileNameAndDataCallback(m_pVolReader, pRecord, name, nullptr);
                 }
             }
             if (pRecord->m_DataAttrList.size() && m_Callbacks.DataCallback)
@@ -1506,6 +1564,17 @@ MFTWalker::AddRecord(MFTUtils::SafeMFTSegmentNumber& ullRecordIndex, CBinaryBuff
             SafeReference.SequenceNumber = pHeader->SequenceNumber;
         }
 
+        // A record is identified by its slot: a header naming another record is a stale copy (e.g. reused clusters)
+        // that must not take the place of the record it names
+        if (NtfsSegmentNumber(&SafeReference) != ullRecordIndex)
+        {
+            Log::Warn(
+                "Skipping MFT record whose header does not match its slot (slot: {:#x}, header: {:#x})",
+                ullRecordIndex,
+                NtfsSegmentNumber(&SafeReference));
+            return S_OK;
+        }
+
         MFTUtils::SafeMFTSegmentNumber SafeFRN = NtfsFullSegmentNumber(&SafeReference);
 
         const auto pIter = m_MFTMap.find(SafeFRN);
@@ -1561,16 +1630,6 @@ MFTWalker::AddRecord(MFTUtils::SafeMFTSegmentNumber& ullRecordIndex, CBinaryBuff
         }
 
         Log::Trace("AddRecordCallback: adding record '{:#x}'", NtfsFullSegmentNumber(&pRecord->m_FileReferenceNumber));
-
-        if (ullRecordIndex != pRecord->m_FileReferenceNumber.SegmentNumberLowPart)
-        {
-            Log::Debug(
-                "Segment number {} out of sequence {} (correction applied: {})",
-                ullRecordIndex,
-                pRecord->m_FileReferenceNumber.SegmentNumberLowPart,
-                ullRecordIndex - pRecord->m_FileReferenceNumber.SegmentNumberLowPart);
-            ullRecordIndex = pRecord->m_FileReferenceNumber.SegmentNumberLowPart;
-        }
 
         if (m_resurrectRecordMode == ResurrectRecordsMode::kYes
             || m_resurrectRecordMode == ResurrectRecordsMode::kResident
@@ -1710,6 +1769,7 @@ MFTWalker::AddRecord(MFTUtils::SafeMFTSegmentNumber& ullRecordIndex, CBinaryBuff
                         L"Failed to parse MFT record (frn: {:#x}) [{}]",
                         NtfsFullSegmentNumber(&pRecord->m_FileReferenceNumber),
                         SystemError(hr));
+                    m_unparsedRecords.insert(NtfsFullSegmentNumber(&pRecord->m_FileReferenceNumber));
                 }
 
                 DeleteRecord(pRecord);
@@ -1824,7 +1884,17 @@ HRESULT MFTWalker::AddRecordCallback(MFTUtils::SafeMFTSegmentNumber& ullRecordIn
                             MFTRecord* pRecord = nullptr;
                             HRESULT hr = E_FAIL;
                             if (FAILED(hr = AddRecord(ullRecordIndex, Data, pRecord)))
-                                return hr;
+                            {
+                                if (hr == E_OUTOFMEMORY || hr == HRESULT_FROM_WIN32(ERROR_NO_MORE_FILES))
+                                {
+                                    return hr;
+                                }
+
+                                // Already logged by AddRecord. A child that does not parse must not stop the fetch
+                                // of the other ones: its base record is listed without it.
+                                Log::Debug("Fetched record {} is not usable [{}]", ullRecordIndex, SystemError(hr));
+                                return S_OK;
+                            }
 
                             if (FAILED(hr) || pRecord == nullptr)
                             {

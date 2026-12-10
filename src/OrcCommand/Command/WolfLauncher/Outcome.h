@@ -354,12 +354,16 @@ public:
     void SetVersion(const std::string& version) { m_version = version; }
     const std::string& GetVersion() const { return m_version; }
 
+    void SetCommit(const std::string& commit) { m_commit = commit; }
+    const std::string& GetCommit() const { return m_commit; }
+
     const std::wstring& GetCommandLineValue() const { return m_commandLine; }
     void SetCommandLineValue(const std::wstring& commandLine) { m_commandLine = commandLine; }
 
 private:
     std::wstring m_sha1;
     std::string m_version;
+    std::string m_commit;
     std::wstring m_commandLine;
 };
 

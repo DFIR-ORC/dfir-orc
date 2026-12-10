@@ -16,6 +16,7 @@
 #include "DataDetails.h"
 #include "MFTUtils.h"
 #include "CryptoHashStream.h"
+#include "Filesystem/Ntfs/Attribute/ReparsePoint/WofReparsePoint.h"
 #include "Filesystem/Ntfs/Compression/WofAlgorithm.h"
 #include "Utils/BufferView.h"
 
@@ -335,6 +336,9 @@ private:
     std::wstring strSubstituteName;
     std::wstring strPrintName;
 
+    // The value of a non resident attribute, read from the volume by MFTRecord::ParseAttribute (empty if it failed)
+    std::vector<uint8_t> m_nonResidentValue;
+
 public:
     ReparsePointAttribute(PATTRIBUTE_RECORD_HEADER pHeader, MFTRecord* pRecord)
         : MftRecordAttribute(pHeader, pRecord) {};
@@ -343,6 +347,7 @@ public:
     const std::wstring SubstituteName() const { return strSubstituteName; }
 
     static REPARSE_POINT_TYPE_AND_FLAGS GetReparsePointType(PATTRIBUTE_RECORD_HEADER pHeader);
+    static REPARSE_POINT_TYPE_AND_FLAGS GetReparsePointType(BufferView value);
 
     static bool IsJunction(REPARSE_POINT_TYPE_AND_FLAGS flags) { return flags == IO_REPARSE_TAG_MOUNT_POINT; }
     static bool IsSymbolicLink(REPARSE_POINT_TYPE_AND_FLAGS flags) { return flags == IO_REPARSE_TAG_SYMLINK; }
@@ -374,6 +379,10 @@ class WOFReparseAttribute : public ReparsePointAttribute
 public:
     WOFReparseAttribute(PATTRIBUTE_RECORD_HEADER pHeader, MFTRecord* pRecord, std::error_code& ec);
 
+    // 'value' is the $REPARSE_POINT value, read from the volume when the attribute is non resident
+    WOFReparseAttribute(PATTRIBUTE_RECORD_HEADER pHeader, MFTRecord* pRecord, BufferView value, std::error_code& ec);
+
+    Ntfs::WofProviderType Provider() const { return m_provider; }
     Ntfs::WofAlgorithm Algorithm() const { return m_algorithm; }
 
     HRESULT GetStreams(
@@ -382,6 +391,7 @@ public:
         std::shared_ptr<ByteStream>& dataStream);
 
 private:
+    Ntfs::WofProviderType m_provider;
     Ntfs::WofAlgorithm m_algorithm;
 };
 

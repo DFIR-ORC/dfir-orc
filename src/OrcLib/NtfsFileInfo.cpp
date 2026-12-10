@@ -160,47 +160,40 @@ HRESULT NtfsFileInfo::HandleIntentions(const Intentions& intention, ITableOutput
     return hr;
 }
 
+// The columns below are only known from an MFT record: a walker without one (USN) leaves them empty
 HRESULT NtfsFileInfo::WriteLastAttrChangeDate(ITableOutput& output)
 {
-    DBG_UNREFERENCED_PARAMETER(output);
-
-    return E_NOTIMPL;
+    return output.WriteNothing();
 }
 
 HRESULT NtfsFileInfo::WriteFileNameCreationDate(ITableOutput& output)
 {
-    DBG_UNREFERENCED_PARAMETER(output);
-    return E_NOTIMPL;
+    return output.WriteNothing();
 }
 
 HRESULT NtfsFileInfo::WriteFileNameLastModificationDate(ITableOutput& output)
 {
-    DBG_UNREFERENCED_PARAMETER(output);
-    return E_NOTIMPL;
+    return output.WriteNothing();
 }
 
 HRESULT NtfsFileInfo::WriteFileNameLastAttrModificationDate(ITableOutput& output)
 {
-    DBG_UNREFERENCED_PARAMETER(output);
-    return E_NOTIMPL;
+    return output.WriteNothing();
 }
 
 HRESULT NtfsFileInfo::WriteFileNameLastAccessDate(ITableOutput& output)
 {
-    DBG_UNREFERENCED_PARAMETER(output);
-    return E_NOTIMPL;
+    return output.WriteNothing();
 }
 
 HRESULT NtfsFileInfo::WriteExtendedAttributes(ITableOutput& output)
 {
-    DBG_UNREFERENCED_PARAMETER(output);
-    return E_NOTIMPL;
+    return output.WriteNothing();
 }
 
 HRESULT NtfsFileInfo::WriteEASize(ITableOutput& output)
 {
-    DBG_UNREFERENCED_PARAMETER(output);
-    return E_NOTIMPL;
+    return output.WriteNothing();
 }
 
 HRESULT NtfsFileInfo::WriteFilenameIndex(ITableOutput& output)

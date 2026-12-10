@@ -10,6 +10,7 @@
 
 #include "ByteStream.h"
 
+#include <cassert>
 #include <system_error>
 
 #include "Log/Log.h"
@@ -19,6 +20,92 @@
 #include "Utils/TypeTraits.h"
 
 namespace Orc {
+
+namespace Detail {
+
+/*!
+ * \brief Positional read of as many bytes as the stream returns in one call.
+ */
+inline size_t ReadAtNative(ByteStream& stream, uint64_t offset, Orc::BufferSpan output, std::error_code& ec)
+{
+    ULONGLONG processed = 0;
+    const HRESULT hr = stream.ReadAt(offset, output.data(), output.size(), &processed);
+    if (FAILED(hr))
+    {
+        ec = SystemError(hr);
+        Log::Debug("Failed positional read at {} [{}]", Traits::Offset(offset), ec);
+        return 0;
+    }
+    assert(processed <= output.size() && "Stream read more bytes than the buffer can hold");
+    return static_cast<size_t>(processed);
+}
+
+/*!
+ * \brief Positional read until 'output' is completely filled; running out of data before that is 'message_size'.
+ */
+inline size_t ReadChunkAtNative(ByteStream& stream, uint64_t offset, Orc::BufferSpan output, std::error_code& ec)
+{
+    size_t processed = 0;
+    while (processed != output.size())
+    {
+        Orc::BufferSpan remaining(output.data() + processed, output.size() - processed);
+        const size_t got = ReadAtNative(stream, offset + processed, remaining, ec);
+        if (ec)
+        {
+            return processed;
+        }
+        if (got == 0)
+        {
+            Log::Debug("Input stream does not provide enough bytes to fill buffer");
+            ec = std::make_error_code(std::errc::message_size);
+            return processed;
+        }
+        processed += got;
+    }
+    return processed;
+}
+
+/*!
+ * \brief Positional write of as many bytes as the stream accepts in one call.
+ */
+inline size_t WriteAtNative(ByteStream& stream, uint64_t offset, Orc::BufferView input, std::error_code& ec)
+{
+    ULONGLONG processed = 0;
+    const HRESULT hr = stream.WriteAt(offset, const_cast<uint8_t*>(input.data()), input.size(), &processed);
+    if (FAILED(hr))
+    {
+        ec = SystemError(hr);
+        Log::Debug("Failed positional write at {} [{}]", Traits::Offset(offset), ec);
+        return 0;
+    }
+    return static_cast<size_t>(processed);
+}
+
+/*!
+ * \brief Positional write until 'input' is completely written.
+ */
+inline size_t WriteChunkAtNative(ByteStream& stream, uint64_t offset, Orc::BufferView input, std::error_code& ec)
+{
+    size_t processed = 0;
+    while (processed != input.size())
+    {
+        Orc::BufferView remaining(input.data() + processed, input.size() - processed);
+        const size_t wrote = WriteAtNative(stream, offset + processed, remaining, ec);
+        if (ec)
+        {
+            return processed;
+        }
+        if (wrote == 0)
+        {
+            ec = SystemError(HRESULT_FROM_WIN32(ERROR_HANDLE_EOF));
+            return processed;
+        }
+        processed += wrote;
+    }
+    return processed;
+}
+
+}  // namespace Detail
 
 /*!
  * \brief Read 'stream' and shrink output to read size.
@@ -78,7 +165,7 @@ size_t ReadChunk(ByteStream& stream, BasicBufferSpan<CharT> output, std::error_c
 template <typename ContainerT>
 size_t Read(ByteStream& stream, ContainerT& output, std::error_code& ec)
 {
-    BufferSpan span(reinterpret_cast<uint8_t*>(output.data()), output.size() * sizeof(ContainerT::value_type));
+    BufferSpan span(reinterpret_cast<uint8_t*>(output.data()), output.size() * sizeof(typename ContainerT::value_type));
 
     ULONGLONG processed = 0;
     HRESULT hr = stream.Read(span.data(), span.size(), &processed);
@@ -88,7 +175,7 @@ size_t Read(ByteStream& stream, ContainerT& output, std::error_code& ec)
         return 0;
     }
     assert(processed <= std::numeric_limits<size_t>::max() && "Stream read more bytes than the container can hold");
-    output.resize(static_cast<size_t>(processed) / sizeof(ContainerT::value_type));
+    output.resize(static_cast<size_t>(processed) / sizeof(typename ContainerT::value_type));
     return static_cast<size_t>(processed);
 }
 
@@ -100,7 +187,7 @@ size_t Read(ByteStream& stream, ContainerT& output, std::error_code& ec)
 template <typename ContainerT>
 size_t ReadChunk(ByteStream& stream, ContainerT& output, std::error_code& ec)
 {
-    BufferSpan span(reinterpret_cast<uint8_t*>(output.data()), output.size() * sizeof(ContainerT::value_type));
+    BufferSpan span(reinterpret_cast<uint8_t*>(output.data()), output.size() * sizeof(typename ContainerT::value_type));
     return ReadChunk(stream, span, ec);
 }
 
@@ -112,6 +199,19 @@ size_t ReadChunk(ByteStream& stream, ContainerT& output, std::error_code& ec)
 template <typename ContainerT>
 size_t ReadAt(ByteStream& stream, uint64_t offset, ContainerT& output, std::error_code& ec)
 {
+    if (stream.CanReadAt() == S_OK)
+    {
+        BufferSpan span(
+            reinterpret_cast<uint8_t*>(output.data()), output.size() * sizeof(typename ContainerT::value_type));
+        const size_t processed = Detail::ReadAtNative(stream, offset, span, ec);
+        if (ec)
+        {
+            return 0;
+        }
+        output.resize(processed / sizeof(typename ContainerT::value_type));
+        return processed;
+    }
+
     ULONG64 currPointer = 0;
     HRESULT hr = stream.SetFilePointer(offset, FILE_BEGIN, &currPointer);
     if (FAILED(hr))
@@ -155,6 +255,13 @@ size_t ReadChunkAt(ByteStream& stream, uint64_t offset, size_t count, ContainerT
         return 0;
     }
 
+    if (stream.CanReadAt() == S_OK)
+    {
+        BufferSpan span(
+            reinterpret_cast<uint8_t*>(output.data()), output.size() * sizeof(typename ContainerT::value_type));
+        return Detail::ReadChunkAtNative(stream, offset, span, ec);
+    }
+
     ULONG64 currPointer = 0;
     HRESULT hr = stream.SetFilePointer(offset, FILE_BEGIN, &currPointer);
     if (FAILED(hr))
@@ -176,7 +283,7 @@ size_t ReadChunkAt(ByteStream& stream, uint64_t offset, size_t count, ContainerT
         return 0;
     }
 
-    BufferSpan span(reinterpret_cast<uint8_t*>(output.data()), output.size() * sizeof(ContainerT::value_type));
+    BufferSpan span(reinterpret_cast<uint8_t*>(output.data()), output.size() * sizeof(typename ContainerT::value_type));
     return ReadChunk(stream, span, ec);
 }
 
@@ -199,6 +306,12 @@ size_t ReadChunkAt(ByteStream& stream, uint64_t offset, ContainerT& output, std:
 template <typename CharT>
 size_t ReadChunkAt(ByteStream& stream, uint64_t offset, BasicBufferSpan<CharT> output, std::error_code& ec)
 {
+    if (stream.CanReadAt() == S_OK)
+    {
+        BufferSpan span(reinterpret_cast<uint8_t*>(output.data()), output.size() * sizeof(CharT));
+        return Detail::ReadChunkAtNative(stream, offset, span, ec);
+    }
+
     ULONG64 currPointer = 0;
     HRESULT hr = stream.SetFilePointer(offset, FILE_BEGIN, &currPointer);
     if (FAILED(hr))
@@ -251,6 +364,18 @@ size_t ReadItem(ByteStream& stream, ItemT& output, std::error_code& ec)
 template <typename ItemT>
 void ReadItemAt(ByteStream& stream, uint64_t offset, ItemT& output, std::error_code& ec)
 {
+    if (stream.CanReadAt() == S_OK)
+    {
+        BufferSpan span(reinterpret_cast<uint8_t*>(&output), sizeof(output));
+        const size_t processed = Detail::ReadChunkAtNative(stream, offset, span, ec);
+        if (!ec && processed != sizeof(output))
+        {
+            ec = std::make_error_code(std::errc::message_size);
+            Log::Trace("Failed to read expected size ({}/{})", processed, sizeof(ItemT));
+        }
+        return;
+    }
+
     ULONG64 currPointer = 0;
     HRESULT hr = stream.SetFilePointer(offset, FILE_BEGIN, &currPointer);
     if (FAILED(hr))
@@ -334,8 +459,8 @@ size_t Write(ByteStream& stream, const ContainerT& input, std::error_code& ec)
 {
     const auto byteSize = input.size() * sizeof(typename ContainerT::value_type);
     ULONGLONG bytesWritten = 0;
-    const HRESULT hr = stream.Write(
-        const_cast<PVOID>(reinterpret_cast<const void*>(input.data())), byteSize, &bytesWritten);
+    const HRESULT hr =
+        stream.Write(const_cast<PVOID>(reinterpret_cast<const void*>(input.data())), byteSize, &bytesWritten);
     if (FAILED(hr))
     {
         ec.assign(hr, std::system_category());
@@ -352,6 +477,13 @@ size_t Write(ByteStream& stream, const ContainerT& input, std::error_code& ec)
 template <typename ContainerT>
 size_t WriteAt(ByteStream& stream, uint64_t offset, const ContainerT& input, std::error_code& ec)
 {
+    if (stream.CanWriteAt() == S_OK)
+    {
+        BufferView view(
+            reinterpret_cast<const uint8_t*>(input.data()), input.size() * sizeof(typename ContainerT::value_type));
+        return Detail::WriteAtNative(stream, offset, view, ec);
+    }
+
     ULONG64 currPointer = 0;
     HRESULT hr = stream.SetFilePointer(offset, FILE_BEGIN, &currPointer);
     if (FAILED(hr))
@@ -384,6 +516,13 @@ size_t WriteAt(ByteStream& stream, uint64_t offset, const ContainerT& input, std
 template <typename ContainerT>
 size_t WriteChunkAt(ByteStream& stream, uint64_t offset, const ContainerT& input, std::error_code& ec)
 {
+    BufferView view(
+        reinterpret_cast<const uint8_t*>(input.data()), input.size() * sizeof(typename ContainerT::value_type));
+    if (stream.CanWriteAt() == S_OK)
+    {
+        return Detail::WriteChunkAtNative(stream, offset, view, ec);
+    }
+
     ULONG64 currPointer = 0;
     HRESULT hr = stream.SetFilePointer(offset, FILE_BEGIN, &currPointer);
     if (FAILED(hr))
@@ -405,8 +544,7 @@ size_t WriteChunkAt(ByteStream& stream, uint64_t offset, const ContainerT& input
         return 0;
     }
 
-    BufferView span(reinterpret_cast<uint8_t*>(input.data()), input.size() * sizeof(ContainerT::value_type));
-    return WriteChunk(stream, span, ec);
+    return WriteChunk(stream, view, ec);
 }
 
 /*!
@@ -418,6 +556,12 @@ template <typename CharT>
 size_t
 WriteChunkAt(ByteStream& stream, uint64_t offset, size_t chunkSizeCb, BasicBufferView<CharT> input, std::error_code& ec)
 {
+    if (stream.CanWriteAt() == S_OK)
+    {
+        return Detail::WriteChunkAtNative(
+            stream, offset, BufferView(reinterpret_cast<const uint8_t*>(input.data()), chunkSizeCb), ec);
+    }
+
     ULONG64 currPointer = 0;
     HRESULT hr = stream.SetFilePointer(offset, FILE_BEGIN, &currPointer);
     if (FAILED(hr))
@@ -468,6 +612,18 @@ void WriteItem(ByteStream& stream, const ItemT& input, std::error_code& ec)
 template <typename ItemT>
 void WriteItemAt(ByteStream& stream, uint64_t offset, ItemT& output, std::error_code& ec)
 {
+    if (stream.CanWriteAt() == S_OK)
+    {
+        BufferView view(reinterpret_cast<const uint8_t*>(&output), sizeof(output));
+        const size_t processed = Detail::WriteChunkAtNative(stream, offset, view, ec);
+        if (!ec && processed != sizeof(output))
+        {
+            ec = std::make_error_code(std::errc::interrupted);
+            Log::Debug("Failed to write expected size ({}/{})", processed, sizeof(ItemT));
+        }
+        return;
+    }
+
     ULONG64 currPointer = 0;
     HRESULT hr = stream.SetFilePointer(offset, FILE_BEGIN, &currPointer);
     if (FAILED(hr))
@@ -486,7 +642,7 @@ void WriteItemAt(ByteStream& stream, uint64_t offset, ItemT& output, std::error_
             "Failed to seek to position: {} (current position: {})",
             Traits::Offset(offset),
             Traits::Offset(currPointer));
-        return 0;
+        return;
     }
 
     WriteItem(stream, output, ec);

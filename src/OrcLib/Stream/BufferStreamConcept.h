@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <system_error>
 
@@ -46,6 +47,18 @@ public:
         uint64_t processed = std::distance(std::cbegin(output), newEnd);
         m_pos += processed;
         return processed;
+    }
+
+    size_t ReadAt(uint64_t offset, gsl::span<uint8_t> output, std::error_code& ec)
+    {
+        if (offset >= m_buffer->size())
+        {
+            return 0;
+        }
+        const size_t available = m_buffer->size() - static_cast<size_t>(offset);
+        const size_t count = std::min(available, output.size());
+        std::copy_n(std::cbegin(*m_buffer) + static_cast<size_t>(offset), count, std::begin(output));
+        return count;
     }
 
     size_t Write(BufferView input, std::error_code& ec)

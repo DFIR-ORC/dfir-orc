@@ -46,28 +46,39 @@ HRESULT NTFSStream::Close()
     return S_OK;
 }
 
+// The data of a non resident attribute. A run list that cannot be decoded fails the open, never gives an empty
+// stream. The volume reader is only kept once the open succeeds: IsOpen() answers S_OK for a stream with no data size
+// and a reader, so a failed open must not leave one behind.
 HRESULT NTFSStream::OpenStream(
     const std::shared_ptr<VolumeReader>& pReader,
     const std::shared_ptr<MftRecordAttribute>& pDataAttr)
 {
-    HRESULT hr = E_FAIL;
-
     Close();
 
     _ASSERT(pReader);
 
-    m_pVolReader = pReader;
-
     auto pNRInfo = pDataAttr->GetNonResidentInformation(pReader);
-
-    if (pNRInfo != nullptr)
+    if (pNRInfo == nullptr)
     {
-        if (FAILED(hr = MFTUtils::GetDataSegments(*pNRInfo, m_DataSegments)))
-            return hr;
-
-        if (FAILED(hr = pDataAttr->DataSize(m_pVolReader, m_DataSize)))
-            return hr;
+        Log::Debug("Failed to decode the run list of a non resident attribute");
+        return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
     }
+
+    HRESULT hr = MFTUtils::GetDataSegments(*pNRInfo, m_DataSegments);
+    if (FAILED(hr))
+    {
+        Log::Debug("Failed to get the data segments [{}]", SystemError(hr));
+        return hr;
+    }
+
+    hr = pDataAttr->DataSize(pReader, m_DataSize);
+    if (FAILED(hr))
+    {
+        Log::Debug("Failed to get the data size [{}]", SystemError(hr));
+        return hr;
+    }
+
+    m_pVolReader = pReader;
     return S_OK;
 }
 
@@ -76,6 +87,11 @@ HRESULT NTFSStream::OpenAllocatedDataStream(
     const std::shared_ptr<MftRecordAttribute>& pDataAttr)
 {
     HRESULT hr = OpenStream(pReader, pDataAttr);
+    if (FAILED(hr))
+    {
+        // Already logged by OpenStream
+        return hr;
+    }
 
     m_bAllocatedData = true;
 
@@ -148,6 +164,18 @@ HRESULT NTFSStream::Read_(
                     ullToRead,
                     ullBytesRead)))
             return hr;
+
+        // A run past the end of the volume (a forged LCN, a truncated image) has no data: it reads as zeros, so the
+        // next runs are still read. Returning nothing ended the file there for the callers.
+        if (ullBytesRead == 0)
+        {
+            Log::Warn(
+                L"Run past the end of the volume read as zeros (offset: {:#x}, length: {})",
+                m_DataSegments[m_CurrentSegmentIndex].ullDiskBasedOffset + m_CurrentSegmentOffset,
+                ullToRead);
+            ZeroMemory(buffer.GetData(), static_cast<size_t>(ullToRead));
+            ullBytesRead = ullToRead;
+        }
     }
     m_CurrentSegmentOffset += ullBytesRead;
     m_CurrentPosition += ullBytesRead;

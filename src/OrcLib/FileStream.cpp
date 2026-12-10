@@ -16,6 +16,9 @@
 #include "Kernel32Extension.h"
 #include "Utils/WinApi.h"
 
+#include <algorithm>
+#include <limits>
+
 using namespace Orc;
 
 STDMETHODIMP Orc::FileStream::Clone(std::shared_ptr<ByteStream>& clone)
@@ -208,7 +211,7 @@ HRESULT FileStream::OpenHandle(HANDLE hFile)
     return S_OK;
 }
 
-HRESULT FileStream::Duplicate(const FileStream& other)
+HRESULT FileStream::Duplicate(const FileStream& other, DWORD dwFlags)
 {
     if (m_hFile != INVALID_HANDLE_VALUE)
         Close();
@@ -221,13 +224,12 @@ HRESULT FileStream::Duplicate(const FileStream& other)
 
     const auto pk32 = ExtensionLibrary::GetLibrary<Kernel32Extension>();
 
-    HANDLE hFile = INVALID_HANDLE_VALUE;
-    if ((hFile = pk32->ReOpenFile(
-             other.m_hFile, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, FILE_FLAG_SEQUENTIAL_SCAN))
-        == INVALID_HANDLE_VALUE)
+    HANDLE hFile = pk32->ReOpenFile(other.m_hFile, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, dwFlags);
+    if (hFile == INVALID_HANDLE_VALUE)
     {
+        // Fallback: the duplicate shares the original's file object, position included.
         if (!DuplicateHandle(
-                GetCurrentProcess(), other.m_hFile, GetCurrentProcess(), &m_hFile, 0L, FALSE, DUPLICATE_SAME_ACCESS))
+                GetCurrentProcess(), other.m_hFile, GetCurrentProcess(), &hFile, 0L, FALSE, DUPLICATE_SAME_ACCESS))
         {
             return HRESULT_FROM_WIN32(GetLastError());
         }
@@ -304,6 +306,134 @@ FileStream::Write_(__in_bcount(cbBytes) const PVOID pBuffer, __in ULONGLONG cbBy
     }
 
     *pcbBytesWritten = cbBytesWritten;
+    return S_OK;
+}
+
+STDMETHODIMP FileStream::CanReadAt()
+{
+    return m_hFile != INVALID_HANDLE_VALUE ? S_OK : S_FALSE;
+}
+
+STDMETHODIMP FileStream::CanWriteAt()
+{
+    return m_hFile != INVALID_HANDLE_VALUE ? S_OK : S_FALSE;
+}
+
+namespace {
+
+void SetOverlappedOffset(OVERLAPPED& overlapped, ULONG64 offset)
+{
+    overlapped.Offset = static_cast<DWORD>(offset & 0xFFFFFFFFull);
+    overlapped.OffsetHigh = static_cast<DWORD>(offset >> 32);
+}
+
+// Win32 file offsets are signed 64-bit: the I/O manager rejects a negative LARGE_INTEGER offset and
+// 0xFFFFFFFFFFFFFFFE means "use the current file pointer", so nothing above MAXLONGLONG may reach
+// ReadFile/WriteFile. Largest byte count from 'offset' whose last byte still sits at or below MAXLONGLONG.
+ULONGLONG ClipToOffsetSpace(ULONG64 offset, ULONGLONG cbBytes)
+{
+    constexpr ULONG64 kMaxOffset = static_cast<ULONG64>(MAXLONGLONG);
+    if (offset > kMaxOffset)
+        return 0;
+    const ULONG64 room = kMaxOffset - offset + 1;
+    return cbBytes < room ? cbBytes : room;
+}
+
+}  // namespace
+
+/*
+    FileStream::ReadAt_
+
+    Positional read: the OVERLAPPED carries the offset, so no seek is issued. On a handle opened without
+    FILE_FLAG_OVERLAPPED the call completes synchronously and Windows also moves the handle's file pointer,
+    which is why sequential Read and ReadAt must not be mixed on one FileStream.
+*/
+HRESULT FileStream::ReadAt_(
+    __in ULONG64 offset,
+    __out_bcount_part(cbBytes, *pcbBytesRead) PVOID pBuffer,
+    __in ULONGLONG cbBytes,
+    __out PULONGLONG pcbBytesRead)
+{
+    *pcbBytesRead = 0;
+
+    if (m_hFile == INVALID_HANDLE_VALUE)
+        return HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE);
+    if (pBuffer == nullptr && cbBytes != 0)
+        return E_INVALIDARG;
+
+    const ULONGLONG wanted = ClipToOffsetSpace(offset, cbBytes);
+    ULONGLONG total = 0;
+    while (total < wanted)
+    {
+        const DWORD chunk = static_cast<DWORD>(std::min<ULONGLONG>(wanted - total, MAXDWORD));
+        OVERLAPPED overlapped {};
+        SetOverlappedOffset(overlapped, offset + total);
+
+        DWORD got = 0;
+        if (!ReadFile(m_hFile, static_cast<BYTE*>(pBuffer) + total, chunk, &got, &overlapped))
+        {
+            const DWORD error = GetLastError();
+            if (error == ERROR_HANDLE_EOF)
+                break;  // at or past the end: a short or empty read, not a failure
+
+            const HRESULT hr = HRESULT_FROM_WIN32(error);
+            Log::Debug(
+                "Failed positional ReadFile (offset: {:#x}, bytes: {}) [{}]", offset + total, chunk, SystemError(hr));
+            return hr;
+        }
+
+        total += got;
+        if (got < chunk)
+            break;  // the end of the file fell inside this chunk
+    }
+
+    *pcbBytesRead = total;
+    return S_OK;
+}
+
+/*
+    FileStream::WriteAt_
+
+    Positional write; a write past the end extends the file.
+*/
+HRESULT FileStream::WriteAt_(
+    __in ULONG64 offset,
+    __in_bcount(cbBytes) const PVOID pBuffer,
+    __in ULONGLONG cbBytes,
+    __out PULONGLONG pcbBytesWritten)
+{
+    *pcbBytesWritten = 0;
+
+    if (m_hFile == INVALID_HANDLE_VALUE)
+        return HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE);
+    if (pBuffer == nullptr && cbBytes != 0)
+        return E_INVALIDARG;
+    if (offset > static_cast<ULONG64>(MAXLONGLONG))
+        return HRESULT_FROM_WIN32(ERROR_BUFFER_OVERFLOW);  // see ClipToOffsetSpace: not a valid Win32 file offset
+
+    const ULONGLONG wanted = ClipToOffsetSpace(offset, cbBytes);
+    ULONGLONG total = 0;
+    while (total < wanted)
+    {
+        const DWORD chunk = static_cast<DWORD>(std::min<ULONGLONG>(wanted - total, MAXDWORD));
+        OVERLAPPED overlapped {};
+        SetOverlappedOffset(overlapped, offset + total);
+
+        DWORD written = 0;
+        if (!WriteFile(m_hFile, static_cast<const BYTE*>(pBuffer) + total, chunk, &written, &overlapped))
+        {
+            const HRESULT hr = HRESULT_FROM_WIN32(GetLastError());
+            Log::Debug(
+                "Failed positional WriteFile (offset: {:#x}, bytes: {}) [{}]", offset + total, chunk, SystemError(hr));
+            return hr;
+        }
+
+        total += written;
+        if (written < chunk)
+            break;
+    }
+
+    *pcbBytesWritten = total;
     return S_OK;
 }
 

@@ -31,6 +31,32 @@ using namespace Orc;
 static const unsigned char MBR_SIGNATURE[2] = {0x55, 0xAA};
 static const std::string GPT_SIGNATURE("EFI PART");
 
+namespace {
+
+// The byte range [start, end) of a GPT entry, whose LastLBA is inclusive. The LBAs are read from the disk: a
+// negative one, a last before the first or a byte offset past 64 bits is rejected.
+bool ToGptPartitionRange(LONGLONG firstLba, LONGLONG lastLba, UINT sectorSize, ULONG64& start, ULONG64& end)
+{
+    if (firstLba < 0 || lastLba < firstLba)
+    {
+        Log::Debug("Invalid GPT partition LBAs (first: {}, last: {})", firstLba, lastLba);
+        return false;
+    }
+
+    const ULONG64 sectorCount = static_cast<ULONG64>(lastLba) - static_cast<ULONG64>(firstLba) + 1;
+    ULONG64 size = 0;
+    if (!msl::utilities::SafeMultiply(static_cast<ULONG64>(firstLba), sectorSize, start)
+        || !msl::utilities::SafeMultiply(sectorCount, sectorSize, size) || !msl::utilities::SafeAdd(start, size, end))
+    {
+        Log::Debug("GPT partition range overflows (first: {}, last: {}, sector: {})", firstLba, lastLba, sectorSize);
+        return false;
+    }
+
+    return true;
+}
+
+}  // namespace
+
 PartitionTable::PartitionTable()
 {
     m_pDiskExtent = NULL;
@@ -218,17 +244,21 @@ void PartitionTable::ParseDiskPartition(
 
     p.SectorSize = sectorSize;
 
-    ULONG64 start = gptPartitionEntry->FirstLba * sectorSize;
-    ULONG64 end = gptPartitionEntry->LastLba * sectorSize;
+    ULONG64 start = 0;
+    ULONG64 end = 0;
+    if (!ToGptPartitionRange(gptPartitionEntry->FirstLba, gptPartitionEntry->LastLba, sectorSize, start, end))
+    {
+        Log::Error(
+            "Invalid GPT partition entry (first LBA: {}, last LBA: {})",
+            gptPartitionEntry->FirstLba,
+            gptPartitionEntry->LastLba);
+        p.PartitionType = Partition::Type::Invalid;
+        return;
+    }
 
     p.Start = start;
     p.End = end;
-    p.Size = 0;
-
-    if (end > start)
-    {
-        p.Size = end - start;
-    }
+    p.Size = end - start;
 
     if (guessPartitionType)
     {
@@ -572,7 +602,8 @@ HRESULT PartitionTable::ParseExtendedPartition(
         // Not the last, continue parsing
         //
 
-        const ULONGLONG offset = p.Start + (pNextExtendedPartition->SectorAddress * p.SectorSize);
+        const ULONGLONG offset =
+            p.Start + (static_cast<ULONGLONG>(pNextExtendedPartition->SectorAddress) * p.SectorSize);
 
         // Both the offset and the record it names are read here, before 'buffer' is overwritten.
         if (FAILED(hr = SeekDiskExtend(diskExtend, offset)))

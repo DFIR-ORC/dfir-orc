@@ -154,6 +154,50 @@ Result<uint64_t> GetPhysicallyInstalledSystemMemoryApi()
     return installed;
 }
 
+// A computer name is substituted into archive names and upload paths ({ComputerName}, %DFIR-OrcComputer%),
+// so it must stay a single file name component. It may come from the environment of the examined host: a
+// path separator or a '..' would otherwise let it place an archive outside the destination directory.
+// Characters invalid in a file name are replaced, and a name left empty or made of dots only, which still
+// designates a directory, falls back to 'fallback'.
+std::wstring ToComputerNameComponent(std::wstring_view name, const std::wstring& fallback, std::wstring_view what)
+{
+    std::wstring component(name);
+    std::replace_if(
+        std::begin(component),
+        std::end(component),
+        [](wchar_t c) { return c < L' ' || wcschr(L"\\/:*?\"<>|", c) != nullptr; },
+        L'_');
+
+    if (component != name)
+    {
+        Log::Debug(L"{} '{}' contains characters invalid in a file name, using '{}'", what, name, component);
+    }
+
+    if (component.find_first_not_of(L'.') == std::wstring::npos)
+    {
+        Log::Debug(L"{} '{}' is empty or made of dots only, using '{}'", what, component, fallback);
+        return fallback;
+    }
+
+    return component;
+}
+
+// Child processes inherit the environment and a configuration may expand %DFIR-OrcComputer%: both must see
+// the sanitized name, not the one inherited from the examined host.
+void RewriteInheritedName(LPCWSTR variable, std::wstring_view inherited, const std::wstring& sanitized)
+{
+    if (sanitized == inherited)
+    {
+        return;
+    }
+
+    if (!SetEnvironmentVariableW(variable, sanitized.c_str()))
+    {
+        auto ec = LastWin32Error();
+        Log::Debug(L"Failed to rewrite environment variable '{}' [{}]", variable, ec);
+    }
+}
+
 }  // namespace
 
 namespace Orc {
@@ -906,7 +950,8 @@ HRESULT Orc::SystemDetails::SetOrcComputerName(const std::wstring& strComputerNa
 
     std::wstring name = strComputerName;
     std::replace(std::begin(name), std::end(name), L' ', L'_');
-    g_pDetailsBlock->strOrcComputerName = std::move(name);
+    g_pDetailsBlock->strOrcComputerName =
+        ::ToComputerNameComponent(name, g_pDetailsBlock->strComputerName, L"Orc computer name");
 
     if (!SetEnvironmentVariableW(OrcComputerName, g_pDetailsBlock->strOrcComputerName.value().c_str()))
         return HRESULT_FROM_WIN32(GetLastError());
@@ -956,7 +1001,8 @@ HRESULT Orc::SystemDetails::SetOrcFullComputerName(const std::wstring& strFullCo
     if (FAILED(hr = LoadSystemDetails()))
         return hr;
 
-    g_pDetailsBlock->strOrcFullComputerName = strFullComputerName;
+    g_pDetailsBlock->strOrcFullComputerName =
+        ::ToComputerNameComponent(strFullComputerName, g_pDetailsBlock->strFullComputerName, L"Orc full computer name");
 
     if (!SetEnvironmentVariableW(OrcFullComputerName, g_pDetailsBlock->strOrcFullComputerName.value().c_str()))
         return HRESULT_FROM_WIN32(GetLastError());
@@ -2169,19 +2215,48 @@ HRESULT SystemDetails::LoadSystemDetails()
     DWORD dwOrcBufLen = ORC_MAX_PATH + 1;
 
     auto dwOrcComputerName = GetEnvironmentVariableW(OrcComputerName, szOrcComputerName, dwOrcBufLen);
-    if (dwOrcComputerName > 0)
-        g_pDetailsBlock->strOrcComputerName = std::wstring(szOrcComputerName, dwOrcComputerName);
+    if (dwOrcComputerName > 0 && dwOrcComputerName < dwOrcBufLen)
+    {
+        const std::wstring_view inherited(szOrcComputerName, dwOrcComputerName);
+        g_pDetailsBlock->strOrcComputerName =
+            ::ToComputerNameComponent(inherited, g_pDetailsBlock->strComputerName, L"Inherited Orc computer name");
+        RewriteInheritedName(OrcComputerName, inherited, *g_pDetailsBlock->strOrcComputerName);
+    }
     else
+    {
+        // On a too small buffer the API returns the size it needs: reading that many characters overflowed
+        if (dwOrcComputerName >= dwOrcBufLen)
+        {
+            Log::Debug(
+                L"Environment variable '{}' is too long ({} characters), ignored", OrcComputerName, dwOrcComputerName);
+        }
+
         g_pDetailsBlock->strOrcComputerName = g_pDetailsBlock->strComputerName;
+    }
 
     WCHAR szOrcFullComputerName[ORC_MAX_PATH];
     DWORD dwOrcFullBufLen = ORC_MAX_PATH;
 
     auto dwOrcFullComputerName = GetEnvironmentVariableW(OrcFullComputerName, szOrcFullComputerName, dwOrcFullBufLen);
-    if (dwOrcFullComputerName > 0)
-        g_pDetailsBlock->strOrcFullComputerName = std::wstring(szOrcFullComputerName, dwOrcFullComputerName);
+    if (dwOrcFullComputerName > 0 && dwOrcFullComputerName < dwOrcFullBufLen)
+    {
+        const std::wstring_view inherited(szOrcFullComputerName, dwOrcFullComputerName);
+        g_pDetailsBlock->strOrcFullComputerName = ::ToComputerNameComponent(
+            inherited, g_pDetailsBlock->strFullComputerName, L"Inherited Orc full computer name");
+        RewriteInheritedName(OrcFullComputerName, inherited, *g_pDetailsBlock->strOrcFullComputerName);
+    }
     else
+    {
+        if (dwOrcFullComputerName >= dwOrcFullBufLen)
+        {
+            Log::Debug(
+                L"Environment variable '{}' is too long ({} characters), ignored",
+                OrcFullComputerName,
+                dwOrcFullComputerName);
+        }
+
         g_pDetailsBlock->strOrcFullComputerName = g_pDetailsBlock->strFullComputerName;
+    }
 
     HANDLE hToken = INVALID_HANDLE_VALUE;
     if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &hToken))

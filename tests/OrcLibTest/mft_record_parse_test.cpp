@@ -38,18 +38,77 @@ TEST_CLASS(MFTRecordParseTest)
     static constexpr size_t kResidentNameOffset = 0x18;  // FIELD_OFFSET(.., Form) + the resident part
     static constexpr size_t kNonresidentNameOffset = 0x48;  // FIELD_OFFSET(.., Form) + the nonresident part
 
-    // A reader carrying nothing but the geometry ParseRecord() and MultiSectorFixup() read off it.
+    // A reader carrying nothing but the geometry ParseRecord() and MultiSectorFixup() read off it, and the bytes
+    // 'read' serves when a test needs the volume.
     class GeometryReader : public VolumeReaderTest
     {
     public:
-        GeometryReader()
-            : VolumeReaderTest(nullptr, nullptr)
+        GeometryReader(ReadCallBack read = {})
+            : VolumeReaderTest(nullptr, read ? &m_read : nullptr)
+            , m_read(std::move(read))
         {
             m_BytesPerFRS = kBytesPerFRS;
             m_BytesPerSector = kBytesPerSector;
             m_BytesPerCluster = 4096;
             m_fsType = FSVBR::FSType::NTFS;
         }
+
+    private:
+        ReadCallBack m_read;
+    };
+
+    // A reader serving 'volume' from offset 0, which DuplicateReader() does not carry over: a test reading through
+    // it must keep the reader alive.
+    static std::shared_ptr<VolumeReader> MakeVolumeReader(const std::vector<BYTE>& volume)
+    {
+        return std::make_shared<GeometryReader>(
+            [&volume](ULONGLONG offset, CBinaryBuffer& data, ULONGLONG bytesToRead, ULONGLONG& bytesRead) {
+                bytesRead = 0;
+                if (offset > volume.size() || bytesToRead > volume.size() - offset)
+                    return HRESULT_FROM_WIN32(ERROR_HANDLE_EOF);
+
+                memcpy(data.GetData(), volume.data() + offset, static_cast<size_t>(bytesToRead));
+                bytesRead = bytesToRead;
+                return S_OK;
+            });
+    }
+
+    // A reader serving 'volume' from where Seek() left it, the way a VolumeStreamReader reads: the positionless Read()
+    // of VolumeReaderTest always reads offset 0.
+    class SeekingVolumeReader : public GeometryReader
+    {
+    public:
+        SeekingVolumeReader(const std::vector<BYTE>& volume)
+            : GeometryReader(
+                  [&volume](ULONGLONG offset, CBinaryBuffer& data, ULONGLONG bytesToRead, ULONGLONG& bytesRead) {
+                      bytesRead = 0;
+                      if (offset > volume.size() || bytesToRead > volume.size() - offset)
+                          return HRESULT_FROM_WIN32(ERROR_HANDLE_EOF);
+
+                      memcpy(data.GetData(), volume.data() + offset, static_cast<size_t>(bytesToRead));
+                      bytesRead = bytesToRead;
+                      return S_OK;
+                  })
+        {
+        }
+
+        HRESULT Seek(ULONGLONG offset) override
+        {
+            m_position = offset;
+            return S_OK;
+        }
+
+        HRESULT Read(CBinaryBuffer& data, ULONGLONG bytesToRead, ULONGLONG& bytesRead) override
+        {
+            HRESULT hr = GeometryReader::Read(m_position, data, bytesToRead, bytesRead);
+            m_position += bytesRead;
+            return hr;
+        }
+
+        using GeometryReader::Read;
+
+    private:
+        ULONGLONG m_position = 0;
     };
 
     static std::vector<BYTE>
@@ -177,9 +236,12 @@ TEST_CLASS(MFTRecordParseTest)
         StampUpdateSequence(record);
     }
 
-    static HRESULT Parse(MFTRecord& mftRecord, std::vector<BYTE>& record, MFTRecord* baseRecord = nullptr)
+    static HRESULT Parse(
+        MFTRecord& mftRecord,
+        std::vector<BYTE>& record,
+        MFTRecord* baseRecord = nullptr,
+        std::shared_ptr<VolumeReader> reader = std::make_shared<GeometryReader>())
     {
-        const std::shared_ptr<VolumeReader> reader = std::make_shared<GeometryReader>();
         return mftRecord.ParseRecord(
             reader, reinterpret_cast<PFILE_RECORD_SEGMENT_HEADER>(record.data()), kBytesPerFRS, baseRecord);
     }
@@ -309,6 +371,96 @@ public:
         }
     }
 
+    // A WOF reparse point that fails to parse, here too short for its header, must not drop the record: the file
+    // stays listed, still marked as an overlay so its data is not read as the zeros of its sparse $DATA.
+    TEST_METHOD(BadWofReparsePointKeepsTheRecord)
+    {
+        std::vector<BYTE> record = MakeRecord({MakeReparsePoint(IO_REPARSE_TAG_WOF, 48, 16)}, false);
+        MFTRecord mftRecord;
+
+        Assert::IsTrue(SUCCEEDED(Parse(mftRecord, record)));
+        Assert::IsTrue(mftRecord.HasReparsePoint());
+        Assert::IsTrue(mftRecord.IsOverlayFile());
+    }
+
+    // A $REPARSE_POINT can be non resident: its tag must be read from the volume, else a WOF file is not seen as one
+    // and its sparse $DATA reads as zeros. The value sits in cluster 3 of the test volume.
+    TEST_METHOD(NonResidentWofReparsePointIsRead)
+    {
+        // Cluster 3: the tag then 16 bytes of WOF header (version 1, file provider, provider version 1, XPRESS4K)
+        std::vector<BYTE> volume(4 * 4096, BYTE(0));
+        const size_t reparseOffset = 3 * 4096;
+        *reinterpret_cast<ULONG*>(&volume[reparseOffset]) = IO_REPARSE_TAG_WOF;
+        *reinterpret_cast<USHORT*>(&volume[reparseOffset + 4]) = 16;
+        const ULONG wofHeader[4] = {1, 2, 1, 0};
+        memcpy(&volume[reparseOffset + 8], wofHeader, sizeof(wofHeader));
+
+        std::vector<BYTE> reparse = MakeNonresident($REPARSE_POINT, L"", 0x50);
+        ATTRIBUTE_RECORD_HEADER* header = reinterpret_cast<ATTRIBUTE_RECORD_HEADER*>(reparse.data());
+        header->Form.Nonresident.FileSize = 24;
+        header->Form.Nonresident.ValidDataLength = 24;
+        reparse[header->Form.Nonresident.MappingPairsOffset + 2] = 0x03;
+
+        std::vector<BYTE> record = MakeRecord({reparse}, false);
+        MFTRecord mftRecord;
+
+        Assert::IsTrue(SUCCEEDED(Parse(mftRecord, record, nullptr, MakeVolumeReader(volume))));
+        Assert::IsTrue(mftRecord.HasReparsePoint());
+        Assert::IsTrue(mftRecord.IsOverlayFile());
+    }
+
+    // The names of a symlink whose reparse data does not fit in the record are read from the value the record parse
+    // read off the volume: Parse() refused a non resident value, and the symlink had no target.
+    TEST_METHOD(NonResidentSymlinkReparsePointHasItsNames)
+    {
+        const std::wstring substituteName = L"\\Device\\HarddiskVolume1\\target";
+        const std::wstring printName = L"C:\\target";
+        const USHORT substituteBytes = static_cast<USHORT>(substituteName.size() * sizeof(WCHAR));
+        const USHORT printBytes = static_cast<USHORT>(printName.size() * sizeof(WCHAR));
+        const USHORT dataLength =
+            static_cast<USHORT>(FIELD_OFFSET(REPARSE_POINT_DATA, Data) + substituteBytes + printBytes);
+        const ULONG valueLength = FIELD_OFFSET(REPARSE_POINT_ATTRIBUTE, Data) + dataLength;
+
+        // Cluster 3: the symlink reparse point, its substitute name then its print name
+        std::vector<BYTE> volume(4 * 4096, BYTE(0));
+        const size_t reparseOffset = 3 * 4096;
+        REPARSE_POINT_ATTRIBUTE* reparseValue = reinterpret_cast<REPARSE_POINT_ATTRIBUTE*>(&volume[reparseOffset]);
+        reparseValue->TypeAndFlags = IO_REPARSE_TAG_SYMLINK;
+        reparseValue->DataLength = dataLength;
+        REPARSE_POINT_DATA* reparseData = reinterpret_cast<REPARSE_POINT_DATA*>(reparseValue->Data);
+        reparseData->SubstituteNameOffset = 0;
+        reparseData->SubstituteNameLength = substituteBytes;
+        reparseData->PrintNameOffset = substituteBytes;
+        reparseData->PrintNameLength = printBytes;
+        memcpy(reparseData->Data, substituteName.c_str(), substituteBytes);
+        memcpy(reparseData->Data + substituteBytes, printName.c_str(), printBytes);
+
+        std::vector<BYTE> reparse = MakeNonresident($REPARSE_POINT, L"", 0x50);
+        ATTRIBUTE_RECORD_HEADER* header = reinterpret_cast<ATTRIBUTE_RECORD_HEADER*>(reparse.data());
+        header->Form.Nonresident.FileSize = valueLength;
+        header->Form.Nonresident.ValidDataLength = valueLength;
+        reparse[header->Form.Nonresident.MappingPairsOffset + 2] = 0x03;
+
+        std::vector<BYTE> record = MakeRecord({reparse}, false);
+        MFTRecord mftRecord;
+
+        Assert::IsTrue(SUCCEEDED(Parse(mftRecord, record, nullptr, MakeVolumeReader(volume))));
+        Assert::IsTrue(mftRecord.IsSymbolicLink());
+
+        const std::vector<AttributeListEntry>& entries = mftRecord.GetAttributeList();
+        const auto entry = std::find_if(entries.cbegin(), entries.cend(), [](const AttributeListEntry& candidate) {
+            return candidate.TypeCode() == $REPARSE_POINT;
+        });
+        Assert::IsTrue(entry != entries.cend(), L"the $REPARSE_POINT was not registered");
+
+        const std::shared_ptr<ReparsePointAttribute> symlink =
+            std::dynamic_pointer_cast<ReparsePointAttribute>(entry->Attribute());
+        Assert::IsNotNull(symlink.get());
+        Assert::IsTrue(SUCCEEDED(symlink->Parse()), L"the names of a non resident value were refused");
+        Assert::AreEqual(substituteName, symlink->SubstituteName());
+        Assert::AreEqual(printName, symlink->PrintName());
+    }
+
     // A tag this code knows nothing about is still a reparse point, and the kind flags stay off: the dump prints
     // [reparse point] alone for it, on the base record as on the child.
     TEST_METHOD(UnknownReparseTagMarksNothingButTheReparsePoint)
@@ -387,6 +539,171 @@ public:
         Assert::AreEqual(
             size_t(1), baseRecord.GetAttributeList().size(), L"the child's attribute was not registered");
         Assert::IsTrue(baseRecord.IsSymbolicLink(), L"and the flags still reach it");
+    }
+
+    // A run list that cannot be decoded, here a run whose length field claims 9 bytes, must fail the open of the data:
+    // it used to give an empty stream with S_OK, a sample silently collected empty with no lost range.
+    TEST_METHOD(BadRunListFailsTheDataOpen)
+    {
+        std::vector<BYTE> data = MakeNonresident($DATA, L"", 0x50);
+        const size_t mappingPairsOffset =
+            reinterpret_cast<ATTRIBUTE_RECORD_HEADER*>(data.data())->Form.Nonresident.MappingPairsOffset;
+        data[mappingPairsOffset] = 0x19;
+        std::vector<BYTE> record = MakeRecord({data}, false);
+        MFTRecord mftRecord;
+
+        Assert::IsTrue(SUCCEEDED(Parse(mftRecord, record)));
+        Assert::AreEqual(size_t(1), mftRecord.GetDataAttributes().size());
+
+        const std::shared_ptr<VolumeReader> reader = std::make_shared<GeometryReader>();
+        std::shared_ptr<ByteStream> rawStream;
+        std::shared_ptr<ByteStream> dataStream;
+        Assert::IsTrue(
+            FAILED(mftRecord.GetDataAttributes()[0]->GetStreams(reader, rawStream, dataStream)),
+            L"a run list that cannot be decoded must fail the data open");
+        Assert::IsNull(dataStream.get());
+        Assert::IsNull(mftRecord.GetDataAttributes()[0]->GetDataStream(reader).get());
+    }
+
+    // A continuation attribute is placed at its lowest vcn: with the extension record of vcn 1 missing, the extents of
+    // vcn 2 must still be read at offset 8192, and the missing cluster read as zeros.
+    TEST_METHOD(ContinuationIsPlacedAtItsLowestVcn)
+    {
+        constexpr ULONGLONG kCluster = 4096;
+        std::vector<BYTE> baseBytes = MakeNonresident($DATA, L"", 0x50);
+        ATTRIBUTE_RECORD_HEADER* baseHeader = reinterpret_cast<ATTRIBUTE_RECORD_HEADER*>(baseBytes.data());
+        baseHeader->Form.Nonresident.AllocatedLength = 3 * kCluster;
+        baseHeader->Form.Nonresident.FileSize = 3 * kCluster;
+        baseHeader->Form.Nonresident.ValidDataLength = 3 * kCluster;
+
+        // vcn 2, one cluster at lcn 3
+        std::vector<BYTE> lastBytes = MakeNonresident($DATA, L"", 0x50);
+        ATTRIBUTE_RECORD_HEADER* lastHeader = reinterpret_cast<ATTRIBUTE_RECORD_HEADER*>(lastBytes.data());
+        lastHeader->Form.Nonresident.LowestVcn = 2;
+        lastHeader->Form.Nonresident.HighestVcn = 2;
+        lastBytes[lastHeader->Form.Nonresident.MappingPairsOffset + 2] = 0x03;
+
+        const auto base = std::make_shared<MftRecordAttribute>(baseHeader, nullptr);
+        const auto last = std::make_shared<MftRecordAttribute>(lastHeader, nullptr);
+        Assert::IsTrue(SUCCEEDED(base->AddContinuationAttribute(last)));
+
+        const std::shared_ptr<VolumeReader> reader = std::make_shared<GeometryReader>();
+        MFTUtils::NonResidentDataAttrInfo* info = base->GetNonResidentInformation(reader);
+        Assert::IsNotNull(info);
+
+        std::vector<MFTUtils::DataSegment> segments;
+        Assert::IsTrue(SUCCEEDED(MFTUtils::GetDataSegments(*info, segments)));
+        Assert::AreEqual(size_t(3), segments.size());
+        Assert::IsTrue(segments[1].bUnallocated, L"the missing cluster must be read as zeros");
+        Assert::AreEqual(kCluster, segments[1].ullFileBasedOffset);
+        Assert::AreEqual(2 * kCluster, segments[2].ullFileBasedOffset);
+        Assert::AreEqual(3 * kCluster, segments[2].ullDiskBasedOffset);
+        Assert::IsFalse(segments[2].bUnallocated);
+    }
+
+    // Only a run with no LCN field is sparse. $Boot is written '11 <count> 00': an LCN of 0 is cluster 0 and was read
+    // as a hole, so $Boot was collected as zeros. A delta of 0 still names clusters; a negative LCN fails the run list.
+    TEST_METHOD(RunListLcnZeroIsNotSparse)
+    {
+        // The cluster size of GeometryReader
+        constexpr ULONGLONG kCluster = 4096;
+        const std::shared_ptr<VolumeReader> reader = std::make_shared<GeometryReader>();
+        const auto decode =
+            [&reader](std::initializer_list<BYTE> runs, LONGLONG highestVcn, MFTUtils::NonResidentDataAttrInfo& info) {
+                std::vector<BYTE> bytes = MakeNonresident($DATA, L"", 0x60);
+                ATTRIBUTE_RECORD_HEADER* header = reinterpret_cast<ATTRIBUTE_RECORD_HEADER*>(bytes.data());
+                std::fill(bytes.begin() + header->Form.Nonresident.MappingPairsOffset, bytes.end(), BYTE(0));
+                std::copy(runs.begin(), runs.end(), bytes.begin() + header->Form.Nonresident.MappingPairsOffset);
+                header->Form.Nonresident.HighestVcn = highestVcn;
+                return MFTUtils::GetAttributeNRExtents(header, info, reader);
+            };
+
+        MFTUtils::NonResidentDataAttrInfo boot;
+        Assert::IsTrue(SUCCEEDED(decode({0x11, 0x02, 0x00}, 1, boot)));
+        Assert::AreEqual(size_t(1), boot.ExtentsVector.size());
+        Assert::IsFalse(boot.ExtentsVector[0].bZero);
+        Assert::AreEqual(ULONGLONG(0), boot.ExtentsVector[0].DiskOffset);
+        Assert::AreEqual(2 * kCluster, boot.ExtentsVector[0].DataSize);
+
+        // lcn 2, then a delta of 0 (lcn 2 again), then a run with no LCN field
+        MFTUtils::NonResidentDataAttrInfo runs;
+        Assert::IsTrue(SUCCEEDED(decode({0x11, 0x01, 0x02, 0x11, 0x01, 0x00, 0x01, 0x01}, 2, runs)));
+        Assert::AreEqual(size_t(3), runs.ExtentsVector.size());
+        Assert::IsFalse(runs.ExtentsVector[1].bZero);
+        Assert::AreEqual(2 * kCluster, runs.ExtentsVector[1].DiskOffset);
+        Assert::IsTrue(runs.ExtentsVector[2].bZero);
+
+        MFTUtils::NonResidentDataAttrInfo negative;
+        Assert::IsTrue(FAILED(decode({0x11, 0x01, 0xFF}, 0, negative)));
+
+        // lcn 1, then the largest 8-byte delta: the sum overflows
+        MFTUtils::NonResidentDataAttrInfo overflow;
+        Assert::IsTrue(FAILED(
+            decode({0x11, 0x01, 0x01, 0x81, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F}, 1, overflow)));
+    }
+
+    // The valid data length counts decoded bytes. It was applied to the compressed bytes of the unit holding it: a unit
+    // stored as raw chunks (a 2-byte header each) lost the last 2 * 4 bytes before it, read as zeros (DATA-309). The
+    // unit: 4 raw chunks over 5 clusters at lcn 2, then 11 sparse clusters; the valid data length is inside chunk 3.
+    TEST_METHOD(CompressedValidDataLengthCutsTheDecodedData)
+    {
+        constexpr ULONGLONG kCluster = 4096;
+        constexpr size_t kChunk = 4096;
+        constexpr size_t kChunkCount = 4;
+        constexpr ULONGLONG kFileSize = kChunkCount * kChunk;
+        constexpr ULONGLONG kValidDataSize = 3 * kChunk + 100;
+
+        std::vector<BYTE> volume(8 * kCluster, BYTE(0));
+        std::vector<BYTE> expected(static_cast<size_t>(kFileSize), BYTE(0));
+        for (size_t chunk = 0; chunk < kChunkCount; ++chunk)
+        {
+            // An uncompressed chunk header: 4096 + 2 - 3 in the low 12 bits, the compressed bit clear
+            const size_t header = 2 * kCluster + chunk * (kChunk + 2);
+            volume[header] = 0xFF;
+            volume[header + 1] = 0x3F;
+            for (size_t i = 0; i < kChunk; ++i)
+            {
+                const BYTE value = static_cast<BYTE>((chunk * kChunk + i) % 251 + 1);
+                volume[header + 2 + i] = value;
+                if (chunk * kChunk + i < kValidDataSize)
+                {
+                    expected[chunk * kChunk + i] = value;
+                }
+            }
+        }
+
+        std::vector<BYTE> dataBytes = MakeNonresident($DATA, L"", 0x50);
+        ATTRIBUTE_RECORD_HEADER* header = reinterpret_cast<ATTRIBUTE_RECORD_HEADER*>(dataBytes.data());
+        header->Flags = 0x0001;  // LZNT1, within ATTRIBUTE_FLAG_COMPRESSION_MASK
+        header->Form.Nonresident.CompressionUnit = 4;
+        header->Form.Nonresident.HighestVcn = 15;
+        header->Form.Nonresident.AllocatedLength = 16 * kCluster;
+        header->Form.Nonresident.FileSize = kFileSize;
+        header->Form.Nonresident.ValidDataLength = kValidDataSize;
+        const BYTE runs[] = {0x11, 0x05, 0x02, 0x01, 0x0B, 0x00};
+        std::copy(std::cbegin(runs), std::cend(runs), dataBytes.begin() + header->Form.Nonresident.MappingPairsOffset);
+
+        const auto attribute = std::make_shared<MftRecordAttribute>(header, nullptr);
+        const std::shared_ptr<VolumeReader> reader = std::make_shared<SeekingVolumeReader>(volume);
+        std::shared_ptr<ByteStream> rawStream;
+        std::shared_ptr<ByteStream> dataStream;
+        Assert::IsTrue(SUCCEEDED(attribute->GetStreams(reader, rawStream, dataStream)));
+        Assert::IsNotNull(dataStream.get());
+        Assert::AreEqual(kFileSize, dataStream->GetSize());
+
+        std::vector<BYTE> data(static_cast<size_t>(kFileSize), BYTE(0xCC));
+        ULONGLONG read = 0;
+        Assert::IsTrue(SUCCEEDED(dataStream->Read(data.data(), data.size(), &read)));
+        Assert::AreEqual(kFileSize, read);
+
+        const size_t validEnd = static_cast<size_t>(kValidDataSize);
+        Assert::IsTrue(
+            std::equal(expected.cbegin() + validEnd - 16, expected.cbegin() + validEnd, data.cbegin() + validEnd - 16),
+            L"the bytes before the valid data length must be the stored ones");
+        Assert::IsTrue(
+            std::all_of(data.cbegin() + validEnd, data.cend(), [](BYTE value) { return value == 0; }),
+            L"the bytes from the valid data length on must be zeros");
+        Assert::IsTrue(data == expected);
     }
 };
 

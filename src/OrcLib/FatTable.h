@@ -11,6 +11,7 @@
 
 #include "FatTableEntry.h"
 #include "BinaryBuffer.h"
+#include "Log/Log.h"
 
 #include <algorithm>
 
@@ -56,17 +57,44 @@ public:
 
     const FatTableChunks& GetFatTableChunks() { return mFatTableChunks; }
 
+    // The links come from the disk: a chain looping back on one of its clusters (A -> B -> A) is cut at the loop and
+    // fails, keeping the clusters before it
     HRESULT FillClusterChain(ULONG firstClusterNumber, ClusterChain& clusterChain) const
     {
         clusterChain.clear();
         FatTableEntry entry(firstClusterNumber, GetEntrySizeInBits());
 
+        uint64_t tableSize = 0;
+        for (const auto& chunk : mFatTableChunks)
+        {
+            tableSize += chunk->GetCount();
+        }
+
+        const uint64_t entryCount = (tableSize * 8) / GetEntrySizeInBits();
+        std::vector<bool> visited(static_cast<size_t>(entryCount), false);
+
         do
         {
+            const ULONG cluster = entry.GetValue();
+            if (cluster < visited.size())
+            {
+                if (visited[cluster])
+                {
+                    Log::Debug(
+                        L"FAT cluster chain loops back to cluster {:#x} (first: {:#x})", cluster, firstClusterNumber);
+                    return HRESULT_FROM_WIN32(ERROR_FILE_CORRUPT);
+                }
+
+                visited[cluster] = true;
+            }
+
             clusterChain.push_back(entry);
 
-            if (FAILED(GetEntry(entry.GetValue(), entry)))
+            if (FAILED(GetEntry(cluster, entry)))
+            {
+                Log::Debug(L"FAT cluster out of the table (cluster: {:#x}, first: {:#x})", cluster, firstClusterNumber);
                 return E_FAIL;
+            }
 
         } while (entry.IsUsed());
 

@@ -456,7 +456,8 @@ PeVersionInfo::PeVersionInfo(ByteStream& stream, std::error_code& ec)
     }
 
     // IDEA: could look firstly for lang #0 (neutral) or lang #1033 (en-US) instead of blindly taking the first
-    auto versionInfo = parser.GetResource(reinterpret_cast<WORD>(RT_VERSION), static_cast<WORD>(VS_VERSION_INFO));
+    auto versionInfo = parser.GetResource(
+        static_cast<WORD>(reinterpret_cast<ULONG_PTR>(RT_VERSION)), static_cast<WORD>(VS_VERSION_INFO));
     if (!versionInfo)
     {
         ec = versionInfo.error();

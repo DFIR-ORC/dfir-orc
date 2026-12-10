@@ -92,6 +92,48 @@ bool IsUsableIndexRoot(const ATTRIBUTE_RECORD_HEADER* pAttribute)
 // otherwise dereference a null pointer.
 const std::vector<AttributeListEntry> kNoAttributes;
 
+// The value of a non resident $REPARSE_POINT, at most the 16 KB a reparse point can hold
+HRESULT ReadNonResidentReparseValue(
+    const std::shared_ptr<VolumeReader>& volume,
+    PATTRIBUTE_RECORD_HEADER header,
+    MFTRecord& record,
+    std::vector<uint8_t>& value)
+{
+    constexpr ULONGLONG kMaxReparseValueSize = 16 * 1024;
+
+    if (header->Form.Nonresident.LowestVcn != 0)
+    {
+        Log::Debug("Non resident $REPARSE_POINT starting at vcn {}", header->Form.Nonresident.LowestVcn);
+        return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+    }
+
+    const ULONGLONG size = header->Form.Nonresident.FileSize;
+    if (size > kMaxReparseValueSize)
+    {
+        Log::Debug("Non resident $REPARSE_POINT too large (size: {})", size);
+        return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+    }
+
+    const auto attribute = std::make_shared<MftRecordAttribute>(header, &record);
+    CBinaryBuffer buffer;
+    ULONGLONG read = 0;
+    HRESULT hr = record.ReadData(volume, attribute, 0, size, buffer, &read);
+    if (FAILED(hr))
+    {
+        Log::Debug("Failed to read a non resident $REPARSE_POINT [{}]", SystemError(hr));
+        return hr;
+    }
+
+    if (read != size || buffer.GetCount() != size)
+    {
+        Log::Debug("Short read of a non resident $REPARSE_POINT (read: {}, size: {})", read, size);
+        return HRESULT_FROM_WIN32(ERROR_HANDLE_EOF);
+    }
+
+    value.assign(buffer.GetData(), buffer.GetData() + buffer.GetCount());
+    return S_OK;
+}
+
 }  // namespace
 
 HRESULT MFTRecord::ParseRecord(
@@ -425,13 +467,18 @@ HRESULT MFTRecord::ParseAttribute(
             Log::Trace(L"Add $STANDARD_INFORMATION");
             if (m_pStandardInformation != NULL)
             {
-                Log::Error("Failed to parse $STANDARD_INFORMATION: more than one $StandardInformation attribute");
-                return E_FAIL;
+                // A record has one: keep the first rather than drop the record, so the file stays in the output
+                Log::Error(
+                    "Ignored a second $STANDARD_INFORMATION attribute, the first one is kept (frn: {:#x})",
+                    GetSafeMFTSegmentNumber());
+                return S_OK;  // pNewAttr stays null: the walk continues with the next attribute
             }
             if (pAttribute->FormCode != RESIDENT_FORM)
             {
-                Log::Error("Failed to parse $STANDARD_INFORMATION, attribute must be resident");
-                return E_FAIL;
+                // NTFS never writes it non resident ($AttrDef): skip it rather than drop the record and its names
+                Log::Error(
+                    "Ignored a non resident $STANDARD_INFORMATION attribute (frn: {:#x})", GetSafeMFTSegmentNumber());
+                return S_OK;  // pNewAttr stays null: the walk continues with the next attribute
             }
             const BufferView value = GetResidentValue(pAttribute);
             if (value.size() < kLegacyStandardInformationSize)
@@ -525,8 +572,9 @@ HRESULT MFTRecord::ParseAttribute(
         case $FILE_NAME: {
             if (pAttribute->FormCode != RESIDENT_FORM)
             {
-                Log::Error("Failed to parse $FILE_NAME, attribute must be resident");
-                return E_FAIL;
+                // NTFS never writes it non resident ($AttrDef): skip it rather than drop the record and its other names
+                Log::Error("Ignored a non resident $FILE_NAME attribute (frn: {:#x})", GetSafeMFTSegmentNumber());
+                return S_OK;  // pNewAttr stays null: the walk continues with the next attribute
             }
             const BufferView value = GetResidentValue(pAttribute);
             if (value.size() < FIELD_OFFSET(FILE_NAME, FileName))
@@ -670,38 +718,66 @@ HRESULT MFTRecord::ParseAttribute(
         }
         break;
         case $REPARSE_POINT: {
-            const REPARSE_POINT_TYPE_AND_FLAGS flags = ReparsePointAttribute::GetReparsePointType(pAttribute);
+            // A non resident value is read from the volume: its tag tells a WOF file, whose $DATA alone reads as zeros
+            std::vector<uint8_t> nonResidentValue;
+            BufferView value = GetResidentValue(pAttribute);
+            if (pAttribute->FormCode == NONRESIDENT_FORM)
+            {
+                if (FAILED(hr = ::ReadNonResidentReparseValue(VolReader, pAttribute, *this, nonResidentValue)))
+                {
+                    Log::Error(
+                        "Failed to read a non resident $REPARSE_POINT, kept as a generic reparse point (frn: {:#x}) "
+                        "[{}]",
+                        GetSafeMFTSegmentNumber(),
+                        SystemError(hr));
+                    nonResidentValue.clear();
+                }
+
+                value = BufferView(nonResidentValue);
+            }
+
+            const REPARSE_POINT_TYPE_AND_FLAGS flags = ReparsePointAttribute::GetReparsePointType(value);
             const bool isJunction = ReparsePointAttribute::IsJunction(flags);
             const bool isSymLink = ReparsePointAttribute::IsSymbolicLink(flags);
             const bool isOverlayFile = ReparsePointAttribute::IsWindowsOverlayFile(flags);
 
+            std::shared_ptr<ReparsePointAttribute> reparsePoint;
             if (isJunction)
             {
                 Log::Trace(L"Add $REPARSE_POINT (junction)");
-                pNewAttr = make_shared<JunctionReparseAttribute>(pAttribute, this);
+                reparsePoint = make_shared<JunctionReparseAttribute>(pAttribute, this);
             }
             else if (isSymLink)
             {
                 Log::Trace(L"Add $REPARSE_POINT (symlink)");
-                pNewAttr = make_shared<SymlinkReparseAttribute>(pAttribute, this);
+                reparsePoint = make_shared<SymlinkReparseAttribute>(pAttribute, this);
             }
             else if (isOverlayFile)
             {
                 Log::Trace(L"Add $REPARSE_POINT (overlay)");
 
+                // A bad WOF header must not drop the record: it is kept as a generic reparse point and still marked
+                // as an overlay, so its $DATA read fails instead of reading the sparse stream as zeros.
                 std::error_code ec;
-                pNewAttr = make_shared<WOFReparseAttribute>(pAttribute, this, ec);
+                reparsePoint = make_shared<WOFReparseAttribute>(pAttribute, this, value, ec);
                 if (ec)
                 {
-                    Log::Debug("Failed to parse wof reparse point [{}]", ec);
-                    return E_FAIL;
+                    Log::Error(
+                        "Failed to parse wof reparse point, kept as a generic reparse point (frn: {:#x}) [{}]",
+                        GetSafeMFTSegmentNumber(),
+                        ec);
+                    reparsePoint = make_shared<ReparsePointAttribute>(pAttribute, this);
                 }
             }
             else
             {
                 Log::Trace(L"Add $REPARSE_POINT (generic)");
-                pNewAttr = make_shared<ReparsePointAttribute>(pAttribute, this);
+                reparsePoint = make_shared<ReparsePointAttribute>(pAttribute, this);
             }
+
+            // Kept for ReparsePointAttribute::Parse (names of a symlink or junction), which has no volume to read
+            reparsePoint->m_nonResidentValue = std::move(nonResidentValue);
+            pNewAttr = std::move(reparsePoint);
 
             MarkReparsePoint(isJunction, isSymLink, isOverlayFile);
         }

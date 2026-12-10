@@ -14,10 +14,10 @@ the database to their absolute paths - dataset layout spec, item 7.)
 
 A view is per table *family*, not per table name: ORC names a per-volume output after the
 volume ('NTFSInfo_00000000_DiskInterface_0x4e106ff4106fe187_'), so no two hosts share one
-and a view per name would stack nothing. See docs/superpowers/specs/
-2026-10-06-orca-fleet-database-design.md.
+and a view per name would stack nothing.
 """
 import copy
+import hashlib
 import json
 import os
 import re
@@ -40,6 +40,12 @@ PARQUET_FILE_COLUMN = "OrcParquetFile"
 # own '.orca' of that directory.
 STACK_DIR = "fleet"
 STACK_RECORD = os.path.join(layout.ORCA_DIR, "sources.json")
+
+# What the database was last built from, and what that build said: a rerun over the same
+# inputs reuses the database rather than re-creating every view and re-inferring every type.
+DATABASE_RECORD = os.path.join(layout.ORCA_DIR, "database.json")
+# Bump when what build_database writes changes, so a database an older orca made is rebuilt.
+DATABASE_VERSION = 1
 
 
 def table_family(base: str) -> str:
@@ -355,6 +361,7 @@ class BuildResult(NamedTuple):
     skipped: list          # (view, reason) of the views that could not be created
     typed: int             # typed views created
     outdated: list         # (family, [columns]) the schema does not know: a newer ORC's tables
+    reused: bool = False   # the database already there was current: nothing was rebuilt
 
 
 def _family_views(engine, staging: str, family: str, paths: list[str], stacked: str | None,
@@ -397,15 +404,85 @@ def _family_views(engine, staging: str, family: str, paths: list[str], stacked: 
     return rows
 
 
+def _file_state(path: str) -> list:
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return [path, None, None]
+    return [path, stat.st_size, stat.st_mtime_ns]
+
+
+def database_key(families: dict, tables: dict, typing) -> str:
+    """What a build depends on: every family's host files (path, size, mtime), orca's own
+    tables row for row, and how the typed views are typed."""
+    material = {
+        "version": DATABASE_VERSION,
+        "families": {family: sorted(_file_state(path) for path in paths)
+                     for family, paths in sorted(families.items())},
+        "tables": {name: [columns, rows] for name, (columns, rows) in sorted(tables.items())},
+        "typing": [typing.source, typing.infer] if typing else None,
+    }
+    text = json.dumps(material, sort_keys=True, default=str)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _database_record(root: str) -> dict:
+    try:
+        with open(os.path.join(root, STACK_DIR, DATABASE_RECORD), encoding="utf-8") as f:
+            record = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return record if isinstance(record, dict) else {}
+
+
+def _write_database_record(root: str, key: str, result: BuildResult) -> None:
+    """Not fatal when it cannot be written: the next run rebuilds, as it did before."""
+    path = os.path.join(root, STACK_DIR, DATABASE_RECORD)
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"key": key, "skipped": result.skipped, "typed": result.typed,
+                       "outdated": result.outdated}, f)
+    except OSError as error:
+        print(f"could not record the fleet database build in '{path}': {error}")
+
+
+def current_build(database: str, key: str, families: dict) -> BuildResult | None:
+    """The result of the build that made 'database', when it was made from 'key' and every
+    stacked file its views read is still there."""
+    if not os.path.isfile(database):
+        return None
+    root = os.path.dirname(os.path.abspath(database))
+    record = _database_record(root)
+    if record.get("key") != key:
+        return None
+    if not all(os.path.isfile(os.path.join(root, STACK_DIR, family + ".parquet"))
+               for family in families if not family.lower().startswith(RESERVED_PREFIX)):
+        return None
+    return BuildResult([tuple(item) for item in record.get("skipped", [])],
+                       int(record.get("typed", 0)),
+                       [(family, list(columns)) for family, columns in record.get("outdated", [])])
+
+
 def build_database(engine, database: str, families: dict[str, list[str]],
-                   tables: dict[str, tuple[list[str], list[list]]], typing=None) -> BuildResult:
+                   tables: dict[str, tuple[list[str], list[list]]], typing=None,
+                   refresh: bool = False) -> BuildResult:
     """Write 'database' from scratch: the views of every family, then orca's own 'tables'.
+
+    Not at all when it was last built from the same inputs (database_key) and is still there:
+    its views read the stacked files, which are as current as the host files they came from.
+    'refresh' builds anyway.
 
     Each family is stacked first into 'fleet/' beside the database (stack_families), and its
     view reads that file by a relative path. Built beside it and moved over it at the end, so a
     failed build leaves the previous database whole. 'typing' (orcschema.Typing) adds the typed
     views; None leaves text only.
     """
+    key = database_key(families, tables, typing)
+    reused = None if refresh else current_build(database, key, families)
+    if reused is not None:
+        return reused._replace(reused=True)
+
     staging = database + ".tmp"
     _remove(staging)
     root = os.path.dirname(os.path.abspath(database))
@@ -439,4 +516,6 @@ def build_database(engine, database: str, families: dict[str, list[str]],
     skipped = [(row[1], row[5]) for row in catalog if row[4] == "skipped"]
     typed = sum(1 for row in catalog if row[4] == "typed")
     outdated = [(row[0], row[7].split(", ")) for row in catalog if row[7]]
-    return BuildResult(skipped, typed, outdated)
+    result = BuildResult(skipped, typed, outdated)
+    _write_database_record(root, key, result)
+    return result

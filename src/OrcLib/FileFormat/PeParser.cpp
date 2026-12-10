@@ -137,8 +137,10 @@ void ParseImageFileHeader(
     imageFileHeader = imageNtHeader.FileHeader;
 }
 
+// 'offset' is where the optional header starts: right after the fixed part of IMAGE_NT_HEADERS.
 void ParseImageOptionalHeader(
     ByteStream& stream,
+    uint64_t offset,
     const IMAGE_FILE_HEADER& imageFileHeader,
     std::optional<PeParser::OptionalHeader>& imageOptionalHeader,
     std::error_code& ec)
@@ -173,7 +175,7 @@ void ParseImageOptionalHeader(
         case IMAGE_FILE_MACHINE_EBC:
         case IMAGE_FILE_MACHINE_ALPHA: {
             IMAGE_OPTIONAL_HEADER32 optionalHeader32 = {0};
-            ReadItem(stream, optionalHeader32, ec);
+            ReadItemAt(stream, offset, optionalHeader32, ec);
             if (ec)
             {
                 Log::Debug("Failed to read IMAGE_OPTIONAL_HEADER32 [{}]", ec);
@@ -194,7 +196,7 @@ void ParseImageOptionalHeader(
         case IMAGE_FILE_MACHINE_ARM64:
         case IMAGE_FILE_MACHINE_ALPHA64: {
             IMAGE_OPTIONAL_HEADER64 optionalHeader64 = {0};
-            ReadItem(stream, optionalHeader64, ec);
+            ReadItemAt(stream, offset, optionalHeader64, ec);
             if (ec)
             {
                 Log::Debug("Failed to read IMAGE_OPTIONAL_HEADER64 [{}]", ec);
@@ -217,9 +219,17 @@ void ParseImageOptionalHeader(
     }
 }
 
-// BEWARE: this function expects the stream to be at the right file position (just after optional headers)
+bool IsRangeValid(uint64_t bufferSize, uint64_t offset, uint64_t size)
+{
+    return offset <= bufferSize && size <= bufferSize - offset;
+}
+
+// 'offset' is where the section table starts: the optional header's offset plus SizeOfOptionalHeader, which is
+// what IMAGE_FIRST_SECTION computes on a mapped image.
 void ParseImageSections(
     ByteStream& stream,
+    uint64_t streamSize,
+    uint64_t offset,
     const IMAGE_FILE_HEADER& imageFileHeader,
     PeParser::SectionHeaders& imageSectionHeader,
     std::error_code& ec)
@@ -234,8 +244,22 @@ void ParseImageSections(
         return;
     }
 
+    const uint64_t sectionsSize =
+        static_cast<uint64_t>(imageFileHeader.NumberOfSections) * sizeof(IMAGE_SECTION_HEADER);
+    if (!IsRangeValid(streamSize, offset, sectionsSize))
+    {
+        ec = std::make_error_code(std::errc::bad_message);
+        Log::Debug(
+            "Sections out of stream (offset: {:#x}, size: {:#x}, stream size: {:#x}) [{}]",
+            offset,
+            sectionsSize,
+            streamSize,
+            ec);
+        return;
+    }
+
     imageSectionHeader.resize(imageFileHeader.NumberOfSections);
-    ReadChunk(stream, imageSectionHeader, ec);
+    ReadChunkAt(stream, offset, imageSectionHeader, ec);
     if (ec)
     {
         Log::Debug("Failed to read sections [{}]", ec);
@@ -265,7 +289,7 @@ Result<ResourceDirectory> ParseResourceDirectory(ByteStream& stream, uint64_t of
         static_cast<size_t>(directory.NumberOfIdEntries) + static_cast<size_t>(directory.NumberOfNamedEntries);
 
     std::vector<IMAGE_RESOURCE_DIRECTORY_ENTRY> entries(numberOfEntries);
-    ReadChunk(stream, entries, ec);
+    ReadChunkAt(stream, offset + sizeof(IMAGE_RESOURCE_DIRECTORY), entries, ec);
     if (ec)
     {
         Log::Debug("Failed to read resource directory entries [{}]", ec);
@@ -557,13 +581,42 @@ PeParser::PeParser(ByteStream& stream, PeLayout layout, std::error_code& ec)
 
     if (m_imageFileHeader)
     {
-        ::ParseImageOptionalHeader(m_stream, *m_imageFileHeader, m_imageOptionalHeader, ec);
+        // A negative e_lfanew should have failed the NT header read: kept as a fail-closed guard
+        if (m_imageDosHeader.e_lfanew < 0)
+        {
+            Log::Debug(
+                "Invalid e_lfanew (value: {}), optional header and sections not read", m_imageDosHeader.e_lfanew);
+            return;
+        }
+
+        // Every header is read at its own offset: the positional path of the ReadItemAt/ReadChunkAt helpers does
+        // not move the stream's sequential position, so nothing here may rely on where the previous read stopped.
+        const uint64_t optionalHeaderOffset =
+            static_cast<uint64_t>(m_imageDosHeader.e_lfanew) + sizeof(ImageNtHeaderFixedSize);
+        ::ParseImageOptionalHeader(m_stream, optionalHeaderOffset, *m_imageFileHeader, m_imageOptionalHeader, ec);
         if (ec)
         {
             ec.clear();
         }
 
-        ::ParseImageSections(m_stream, *m_imageFileHeader, m_imageSectionsHeaders, ec);
+        // Like the loader, the sections are at SizeOfOptionalHeader whatever the structure read: a padded header, or a
+        // short one whose sections overlap its data directories, must not make them differ from what Windows maps
+        if (m_imageOptionalHeader)
+        {
+            const uint64_t optionalHeaderSize = std::visit(
+                [](const auto& optionalHeader) -> uint64_t { return sizeof(optionalHeader); }, *m_imageOptionalHeader);
+            if (m_imageFileHeader->SizeOfOptionalHeader != optionalHeaderSize)
+            {
+                Log::Warn(
+                    "Unusual PE optional header size: {} instead of {}",
+                    m_imageFileHeader->SizeOfOptionalHeader,
+                    optionalHeaderSize);
+            }
+        }
+
+        // At most 2^31 + 24 + 0xFFFF: no overflow in uint64_t
+        const uint64_t sectionsOffset = optionalHeaderOffset + m_imageFileHeader->SizeOfOptionalHeader;
+        ::ParseImageSections(m_stream, m_streamSize, sectionsOffset, *m_imageFileHeader, m_imageSectionsHeaders, ec);
         if (ec)
         {
             m_imageSectionsHeaders.clear();
@@ -986,8 +1039,18 @@ void PeParser::GetHashedChunks(PeChunks& chunks, std::error_code& ec) const
         return;
     }
 
+    // A 32-bit build cannot hold the length of a last chunk over 4GB: truncating it would hash a part of the file and
+    // report a wrong Authenticode hash, so fail instead
+    const uint64_t lastChunkLength = m_streamSize - offsetChunk3 - secdir.Size;
+    if (lastChunkLength > std::numeric_limits<size_t>::max())
+    {
+        Log::Debug("Hashed chunk too large for this build (length: {})", lastChunkLength);
+        ec = std::make_error_code(std::errc::value_too_large);
+        return;
+    }
+
     chunks[3].offset = offsetChunk3;
-    chunks[3].length = m_streamSize - chunks[3].offset - secdir.Size;
+    chunks[3].length = static_cast<size_t>(lastChunkLength);
 }
 
 void PeParser::Hash(CryptoHashStreamAlgorithm algorithms, const PeChunks& chunks, PeHash& output, std::error_code& ec)

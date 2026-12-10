@@ -335,6 +335,7 @@ void Write(StructuredOutputWriter::IWriter::Ptr& writer, const Outcome::WolfLaun
 
     writer->WriteNamed(L"sha1", wolfLauncher.GetSha1());
     writer->WriteNamed(L"version", wolfLauncher.GetVersion());
+    writer->WriteNamed(L"commit", wolfLauncher.GetCommit());
     writer->WriteNamed(L"command_line", wolfLauncher.GetCommandLineValue());
 }
 

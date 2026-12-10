@@ -25,6 +25,10 @@ HRESULT Orc::Config::ToolEmbed::file2cab(ConfigItem& parent, DWORD dwIndex)
         return hr;
     if (FAILED(hr = parent[dwIndex].AddAttribute(L"path", TOOLEMBED_FILE2ARCHIVE_PATH, ConfigItem::MANDATORY)))
         return hr;
+    // 'url' belongs to dfir-orc-forge (where it fetches the tool from): ToolEmbed ignores its value and only declares
+    // it so a forge-written configuration embeds without an 'Unexpected attribute' warning
+    if (FAILED(hr = parent[dwIndex].AddAttribute(L"url", TOOLEMBED_FILE2ARCHIVE_URL, ConfigItem::OPTION)))
+        return hr;
     return S_OK;
 }
 
@@ -54,6 +58,9 @@ HRESULT Orc::Config::ToolEmbed::file(ConfigItem& parent, DWORD dwIndex)
     if (FAILED(hr = parent[dwIndex].AddAttribute(L"name", TOOLEMBED_FILENAME, ConfigItem::MANDATORY)))
         return hr;
     if (FAILED(hr = parent[dwIndex].AddAttribute(L"path", TOOLEMBED_FILEPATH, ConfigItem::MANDATORY)))
+        return hr;
+    // 'url' belongs to dfir-orc-forge, ToolEmbed ignores it (see file2cab)
+    if (FAILED(hr = parent[dwIndex].AddAttribute(L"url", TOOLEMBED_FILE_URL, ConfigItem::OPTION)))
         return hr;
     return S_OK;
 }

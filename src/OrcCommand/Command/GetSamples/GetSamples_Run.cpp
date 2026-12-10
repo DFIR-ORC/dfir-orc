@@ -182,7 +182,13 @@ HRESULT Main::WriteSampleInformation(const std::vector<std::shared_ptr<SampleIte
         output.WriteString(result->FileName);
 
         static const WCHAR* szAuthenticodeStatus[] = {
-            L"ASUndetermined", L"NotSigned", L"SignedVerified", L"SignedNotVerified", L"SignedTampered", NULL};
+            L"ASUndetermined",
+            L"NotSigned",
+            L"SignedVerified",
+            L"SignedNotVerified",
+            L"SignedTampered",
+            L"NotCheckedRemotePath",
+            NULL};
         output.WriteEnum(result->Status.Authenticode, szAuthenticodeStatus);
 
         static const WCHAR* szLoadStatus[] = {L"LSUndetermined", L"Loaded", L"LoadedAndUnloaded", NULL};
@@ -269,7 +275,16 @@ HRESULT Main::WriteGetThisConfig(
         results.cbegin(),
         results.cend(),
         std::back_inserter(tocollect),
-        [](const std::shared_ptr<SampleItem>& item) -> bool { return item->Status.Authenticode != SignedVerified; });
+        [](const std::shared_ptr<SampleItem>& item) -> bool {
+            // A refused path is not collected by its name either: that would collect a local file of the same name
+            if (item->IsPathRefused)
+            {
+                Log::Debug(L"Sample not collected, path refused: '{}'", item->FullPath);
+                return false;
+            }
+
+            return item->Status.Authenticode != SignedVerified;
+        });
 
     ConfigItem getthisconfig;
     hr = Orc::Config::GetThis::root(getthisconfig);
@@ -304,6 +319,12 @@ HRESULT Main::WriteGetThisConfig(
         getthisconfig[GETTHIS_SAMPLES].SubItems[CONFIG_MAXSAMPLECOUNT].Status = ConfigItem::PRESENT;
     }
 
+    if (config.strSampleNameFormat.has_value())
+    {
+        getthisconfig[GETTHIS_SAMPLES].SubItems[CONFIG_SAMPLE_NAME_FORMAT].strData = *config.strSampleNameFormat;
+        getthisconfig[GETTHIS_SAMPLES].SubItems[CONFIG_SAMPLE_NAME_FORMAT].Status = ConfigItem::PRESENT;
+    }
+
     if (!config.samplesOutput.Path.empty())
     {
         getthisconfig[GETTHIS_OUTPUT].strData = config.samplesOutput.Path;
@@ -324,14 +345,7 @@ HRESULT Main::WriteGetThisConfig(
         }
 
         getthisconfig[GETTHIS_SAMPLES][CONFIG_SAMPLE].Status = ConfigItem::PRESENT;
-        if (!item->Path.empty())
-        {
-            config_writer.AddSamplePath(getthisconfig[GETTHIS_SAMPLES][CONFIG_SAMPLE], item->Path);
-        }
-        else if (!item->FileName.empty())
-        {
-            config_writer.AddSampleName(getthisconfig[GETTHIS_SAMPLES][CONFIG_SAMPLE], item->Path);
-        }
+        config_writer.AddSample(getthisconfig[GETTHIS_SAMPLES][CONFIG_SAMPLE], item->Path, item->FileName);
     }
 
     hr = config_writer.SetLocations(getthisconfig[GETTHIS_LOCATION], locs);

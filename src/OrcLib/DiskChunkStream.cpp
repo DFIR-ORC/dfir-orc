@@ -280,8 +280,13 @@ HRESULT __stdcall DiskChunkStream::SetSize(ULONG64)
 
 std::wstring DiskChunkStream::getSampleName()
 {
+    // A ':' would make the name a drive relative path ('C:\dump.dd') or an alternate data stream ('\\.\C:')
     std::wstring sanitizedDiskName(m_DiskName);
-    std::replace(sanitizedDiskName.begin(), sanitizedDiskName.end(), '\\', '_');
+    std::replace_if(
+        sanitizedDiskName.begin(),
+        sanitizedDiskName.end(),
+        [](wchar_t c) { return c == L'\\' || c == L'/' || c == L':'; },
+        L'_');
     std::wstring tmpDescription(m_description);
     std::replace(tmpDescription.begin(), tmpDescription.end(), ' ', '-');
     return sanitizedDiskName + L"_off_" + std::to_wstring(m_offset) + L"_len_" + std::to_wstring(m_size) + L"_"

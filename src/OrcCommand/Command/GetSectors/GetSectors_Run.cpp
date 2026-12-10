@@ -20,6 +20,8 @@
 #include "CSVFileWriter.h"
 #include <filesystem>
 #include <array>
+#include <optional>
+#include <string_view>
 
 #include "Utils/WinApi.h"
 
@@ -491,6 +493,214 @@ Main::readAtVolumeLevel(const std::wstring& diskName, ULONGLONG offset, DWORD si
     return nullptr;
 }
 
+namespace {
+
+// The file system of a volume boot sector, by its OEM name
+enum class VolumeOem
+{
+    Fat,
+    ExFat,
+    Ntfs,
+    ReFS,
+    BitLocker,
+    BitLockerToGo
+};
+
+// A volume boot sector found at the start of 'diskName': the image of a single volume has no partition table
+struct VolumeBootSector
+{
+    VolumeOem oem;
+    PackedBootSector sector;
+};
+
+// The OEM names of the volume boot sectors. Eight zeros are not one: a protective MBR has them too.
+std::optional<VolumeOem> ToVolumeOem(const PackedBootSector& sector)
+{
+    using namespace std::string_view_literals;
+
+    const std::string_view oem(reinterpret_cast<const char*>(sector.Oem), sizeof(sector.Oem));
+    if (oem == "NTFS    "sv)
+    {
+        return VolumeOem::Ntfs;
+    }
+
+    if (oem == "-FVE-FS-"sv)
+    {
+        return VolumeOem::BitLocker;
+    }
+
+    if (oem == "MSWIN4.1"sv)
+    {
+        return VolumeOem::BitLockerToGo;
+    }
+
+    if (oem == "MSDOS5.0"sv)
+    {
+        return VolumeOem::Fat;
+    }
+
+    if (oem == "EXFAT   "sv)
+    {
+        return VolumeOem::ExFat;
+    }
+
+    if (oem == std::string_view("ReFS\x00\x00\x00\x00", 8))
+    {
+        return VolumeOem::ReFS;
+    }
+
+    return {};
+}
+
+std::optional<VolumeBootSector>
+ReadVolumeBootSector(const std::wstring& diskName, const std::wstring& diskInterfaceToRead)
+{
+    static_assert(sizeof(PackedBootSector) == VBR_SIZE_IN_BYTES);
+
+    std::vector<uint8_t> buffer(VBR_SIZE_IN_BYTES);
+    ULONGLONG bytesRead = 0;
+    DiskChunkStream chunk(diskName, 0, VBR_SIZE_IN_BYTES, L"VBR", diskInterfaceToRead);
+    HRESULT hr = chunk.Read(buffer.data(), buffer.size(), &bytesRead);
+    if (FAILED(hr))
+    {
+        Log::Debug(L"Failed to read the first sector of '{}' [{}]", diskName, SystemError(hr));
+        return {};
+    }
+
+    if (bytesRead < VBR_SIZE_IN_BYTES)
+    {
+        Log::Debug(L"Truncated first sector of '{}' (read: {} bytes)", diskName, bytesRead);
+        return {};
+    }
+
+    VolumeBootSector vbr;
+    memcpy(&vbr.sector, buffer.data(), sizeof(vbr.sector));
+
+    const auto oem = ::ToVolumeOem(vbr.sector);
+    if (!oem)
+    {
+        Log::Debug(L"No volume boot sector at the start of '{}'", diskName);
+        return {};
+    }
+
+    vbr.oem = *oem;
+    return vbr;
+}
+
+bool HasLegacyBootCode(VolumeOem oem)
+{
+    return oem == VolumeOem::Ntfs || oem == VolumeOem::BitLocker || oem == VolumeOem::BitLockerToGo;
+}
+
+// The sector size of the boot sector, 512 unless it holds a valid one
+uint64_t ToSectorSize(const PackedBootSector& sector)
+{
+    const uint64_t bytesPerSector = sector.PackedBpb.BytesPerSector;
+    if (bytesPerSector < 512 || bytesPerSector > 4096 || (bytesPerSector & (bytesPerSector - 1)) != 0)
+    {
+        Log::Debug(L"Invalid bytes per sector in the volume boot sector, 512 is used (value: {})", bytesPerSector);
+        return 512;
+    }
+
+    return bytesPerSector;
+}
+
+std::optional<uint64_t> GetDiskSize(const std::wstring& diskInterfaceToRead)
+{
+    CDiskExtent diskReader(diskInterfaceToRead);
+    HRESULT hr = diskReader.Open(FILE_SHARE_READ | FILE_SHARE_WRITE, OPEN_EXISTING, FILE_FLAG_NO_BUFFERING);
+    if (FAILED(hr))
+    {
+        Log::Debug(L"Failed to open a disk for read access '{}' [{}]", diskInterfaceToRead, SystemError(hr));
+        return {};
+    }
+
+    diskReader.Close();
+    const uint64_t size = diskReader.GetLength();
+    if (size == 0)
+    {
+        Log::Debug(L"Failed to determine the size of '{}'", diskInterfaceToRead);
+        return {};
+    }
+
+    return size;
+}
+
+// NTFS keeps its VBR backup in the sector that follows the volume sectors; for another volume, as for a partition, it
+// is the last sector
+std::optional<uint64_t> GetVolumeVbrBackupOffset(const VolumeBootSector& vbr, uint64_t sectorSize, uint64_t length)
+{
+    if (vbr.oem != VolumeOem::Ntfs)
+    {
+        if (length < VBR_SIZE_IN_BYTES)
+        {
+            Log::Debug(L"Volume too small for a VBR backup (size: {})", length);
+            return {};
+        }
+
+        return length - VBR_SIZE_IN_BYTES;
+    }
+
+    const LONGLONG numberSectors = vbr.sector.NumberSectors;
+    if (numberSectors <= 0 || static_cast<uint64_t>(numberSectors) > (UINT64_MAX - VBR_SIZE_IN_BYTES) / sectorSize)
+    {
+        Log::Debug(L"Invalid NTFS number of sectors (value: {})", numberSectors);
+        return {};
+    }
+
+    return static_cast<uint64_t>(numberSectors) * sectorSize;
+}
+
+// The legacy boot code of a volume image, as for an NTFS partition of a disk: its VBR, VBR backup and IPL. The IPL is
+// read where it follows the VBR, since the VBR hidden sectors locate it on the original disk, not in the image.
+std::vector<std::shared_ptr<DiskChunkStream>> MakeVolumeBootCodeChunks(
+    const std::wstring& diskName,
+    const std::wstring& diskInterfaceToRead,
+    const VolumeBootSector& vbr)
+{
+    const uint64_t sectorSize = ::ToSectorSize(vbr.sector);
+
+    std::vector<std::shared_ptr<DiskChunkStream>> chunks;
+    chunks.push_back(
+        std::make_shared<DiskChunkStream>(diskName, 0, VBR_SIZE_IN_BYTES, L"VBR of volume", diskInterfaceToRead));
+
+    const auto length = ::GetDiskSize(diskInterfaceToRead);
+    if (!length)
+    {
+        Log::Warn(L"Failed to get the size of '{}', its VBR backup is not dumped", diskName);
+    }
+    else
+    {
+        const auto backupOffset = ::GetVolumeVbrBackupOffset(vbr, sectorSize, *length);
+        if (!backupOffset)
+        {
+            Log::Warn(L"No VBR backup location for '{}'", diskName);
+        }
+        else if (*backupOffset > *length - std::min<uint64_t>(*length, VBR_SIZE_IN_BYTES))
+        {
+            // An image limited to the volume sectors misses the NTFS VBR backup that follows them
+            Log::Info(
+                L"The VBR backup of '{}' is beyond its end (offset: {}, size: {})", diskName, *backupOffset, *length);
+        }
+        else
+        {
+            chunks.push_back(std::make_shared<DiskChunkStream>(
+                diskName, *backupOffset, VBR_SIZE_IN_BYTES, L"VBR backup of volume", diskInterfaceToRead));
+        }
+    }
+
+    chunks.push_back(std::make_shared<DiskChunkStream>(
+        diskName,
+        sectorSize,
+        static_cast<DWORD>(IPL_SIZE_IN_SECTORS * sectorSize),
+        L"IPL of volume",
+        diskInterfaceToRead));
+
+    return chunks;
+}
+
+}  // namespace
+
 /*
  *	Method to dump legacy boot code (MBR, VBR, IPL) or GPT and UEFI related data.
  */
@@ -498,6 +708,28 @@ HRESULT Main::DumpBootCode(const std::wstring& diskName, const std::wstring& dis
 {
     HRESULT hr = E_FAIL;
     DWORD numberOfbytesRead = 0, retval = 0;
+
+    // The image of a single volume has no partition table: its boot sector would be read as an MBR with invalid
+    // partitions, dumped as 'MBR' along with some of the volume as slack space
+    if (const auto vbr = ::ReadVolumeBootSector(diskName, diskInterfaceToRead))
+    {
+        if (!config.dumpLegacyBootCode)
+        {
+            Log::Info(L"No UEFI data on '{}': it holds a single volume, without partition table", diskName);
+            return S_OK;
+        }
+
+        if (!::HasLegacyBootCode(vbr->oem))
+        {
+            Log::Info(L"No legacy boot code on '{}': it holds a volume that is neither NTFS nor BitLocker", diskName);
+            return S_OK;
+        }
+
+        Log::Info(L"'{}' holds a single volume, without partition table: dump its boot code", diskName);
+        auto chunks = ::MakeVolumeBootCodeChunks(diskName, diskInterfaceToRead, *vbr);
+        dumpedChunks.insert(std::end(dumpedChunks), std::begin(chunks), std::end(chunks));
+        return S_OK;
+    }
 
     // List partitions
     PartitionTable partTable;
@@ -911,6 +1143,12 @@ HRESULT Main::DumpSlackSpace(const std::wstring& diskName, const std::wstring& d
 
     std::vector<std::map<std::string, ULONGLONG>> usedLocations;
     std::map<std::string, ULONGLONG> loc;
+
+    if (::ReadVolumeBootSector(diskName, diskInterfaceToRead))
+    {
+        Log::Info(L"No slack space on '{}': it holds a single volume, without partition table", diskName);
+        return S_OK;
+    }
 
     hr = pt.LoadPartitionTable(diskName.c_str());
     if (FAILED(hr))

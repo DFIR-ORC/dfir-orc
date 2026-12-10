@@ -1,4 +1,5 @@
 """Ingest orchestration: discover top-level CSVs, build per-table parquet + CSVs, timed."""
+import functools
 import json
 import os
 import shutil
@@ -7,7 +8,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import NamedTuple
 
-from . import cms, csvout, encoding, journal, layout, naming, scratch, sevenzip
+from . import cms, csvout, encoding, journal, layout, naming, orcversion, progress, scratch
+from . import sevenzip
 from .columns import DEFAULT_VOLATILE_COLUMNS, IDENTITY_COLUMNS
 from .engine import get_engine, worker_memory_limit
 from .timing import TimingRecord, write_timing_csv, summarize
@@ -48,8 +50,16 @@ def _manifest_row(relpath: str, entry) -> dict:
             "isCsv": "true" if is_csv else "false"}
 
 
+def archive_counter(who: str, what: str, index: int, total: int, name: str) -> str:
+    """'host: archive 2/5 (3 remaining): name' - where an ingest is among its archives."""
+    prefix = f"{who}: " if who else ""
+    remaining = total - index - 1
+    return f"{prefix}{what} {index + 1}/{total} ({remaining} remaining): {name}"
+
+
 def discover_jobs(top_archives: list[str], staging_dir: str, seven_zip: str,
-                  password_override: str | None) -> tuple[list[CsvJob], list[dict]]:
+                  password_override: str | None,
+                  who: str = "") -> tuple[list[CsvJob], list[dict]]:
     """Find every CSV across the archives: top-level entries plus those one level down
     inside each nested '.7z' container (the common ORC layout). Nested containers are
     extracted once into staging_dir; their password comes from --password or the sibling
@@ -60,7 +70,8 @@ def discover_jobs(top_archives: list[str], staging_dir: str, seven_zip: str,
     containers themselves are not recorded (their leaves are)."""
     logical: list[tuple] = []
     manifest: list[dict] = []
-    for top in top_archives:
+    for index, top in enumerate(top_archives):
+        print(archive_counter(who, "listing", index, len(top_archives), os.path.basename(top)))
         # One staging subdirectory per top archive. Two archives of one collection can hold
         # containers of the same name - an Outcome naming two archives, plus a stray archive
         # from an earlier run of the same host - and a flat staging directory let the second
@@ -217,8 +228,11 @@ def resolve_archives(path: str, outcome_dir: str | None = None) -> list[str]:
 
 
 # ORC seals a closed file into '<name>.7z.p7b' (WolfLauncher_Run.cpp), so an encrypted
-# collection holds 'outcome.json.7z.p7b' and '<command>.log.7z.p7b' beside the real archives.
+# collection holds '<command>.log.7z.p7b' beside the real archives. Since 10.4.1 the Outcome and
+# the Outlines are a CMS message around the JSON itself, 'outcome.json.p7b'; 10.4.0 sealed them
+# like the log, 'outcome.json.7z.p7b', and both forms are read.
 SEALED_SUFFIX = ".7z.p7b"
+SEALED_JSON_SUFFIX = ".json.p7b"
 SEALED_OUTPUT_EXTENSIONS = (".json", ".log", ".txt", ".xml")
 
 # ORC collects the failing commands' output into an 'Errors' sub-archive; it is expanded into a
@@ -227,19 +241,29 @@ ERRORS_DIR = "Errors"
 
 
 def sealed_name(path: str) -> str | None:
-    """The name ORC sealed, for a '<name>.7z.p7b'; None when this is not a sealed file."""
+    """The name ORC sealed, for a '<name>.7z.p7b' or a '<name>.json.p7b'; None when this is not
+    a sealed file."""
     base = os.path.basename(path)
-    if not base.lower().endswith(SEALED_SUFFIX):
-        return None
-    return base[:-len(SEALED_SUFFIX)]
+    if base.lower().endswith(SEALED_SUFFIX):
+        return base[:-len(SEALED_SUFFIX)]
+    if base.lower().endswith(SEALED_JSON_SUFFIX):
+        return base[:-len(".p7b")]
+    return None
+
+
+def sealed_in_7z(path: str) -> bool:
+    """True when the sealed file holds a 7z around its payload ('<name>.7z.p7b'), False when the
+    CMS message holds the payload itself ('<name>.json.p7b', an Outcome or Outline since 10.4.1)."""
+    return os.path.basename(path).lower().endswith(SEALED_SUFFIX)
 
 
 def sealed_output(path: str) -> bool:
     """True for a sealed ORC *output* (an outcome, a log) rather than a sealed archive.
 
-    Both are '<name>.7z.p7b'; what separates them is the extension underneath, because
-    'SystemInfo.7z.p7b' seals an archive while 'outcome.json.7z.p7b' seals a JSON file. Without
-    this the outcome would be ingested as if it were a result archive.
+    Both end in '.p7b'; what separates them is the extension underneath, because
+    'SystemInfo.7z.p7b' seals an archive while 'outcome.json.p7b' (or 'outcome.json.7z.p7b'
+    before 10.4.1) seals a JSON file. Without this the outcome would be ingested as if it were a
+    result archive.
     """
     name = sealed_name(path)
     return bool(name) and name.lower().endswith(SEALED_OUTPUT_EXTENSIONS)
@@ -260,7 +284,8 @@ def sidecar_dirs(source: str, keep_dir: str) -> list[str]:
 
 
 def sealed_sidecars(directory: str) -> list[str]:
-    """Every sealed ORC output ('<name>.7z.p7b' over a json/log/txt/xml) in 'directory'."""
+    """Every sealed ORC output ('<name>.7z.p7b' over a json/log/txt/xml, or '<name>.json.p7b')
+    in 'directory'."""
     try:
         entries = sorted(os.listdir(directory))
     except OSError:
@@ -273,6 +298,9 @@ def unseal_one(sealed: str, target: str, seven_zip: str, private_key=None,
                cms_backend=None) -> str:
     """Decrypt one sealed sidecar and put the file it holds at 'target'."""
     work = scratch.directory("unseal_")
+    if not sealed_in_7z(sealed):
+        return _unseal_json(sealed, target, work, private_key, cms_backend)
+
     archive = decrypt_archive(sealed, work, private_key, cms_backend)
     entries = sevenzip.list_entries(seven_zip, archive)
     if not entries:
@@ -287,13 +315,37 @@ def unseal_one(sealed: str, target: str, seven_zip: str, private_key=None,
     return target
 
 
+def _unseal_json(sealed: str, target: str, work: str, private_key=None,
+                 cms_backend=None) -> str:
+    """Decrypt a '<name>.json.p7b': the CMS content is the JSON itself, no 7z and no journal.
+
+    The content is checked to start like a JSON object before it takes the plain name: a wrong
+    key decrypts to garbage without an error (CMS over AES-CBC has no integrity check), and a
+    plain file once in place is reused rather than decrypted again.
+    """
+    decrypted = os.path.join(work, os.path.basename(target))
+    cms.decrypt(sealed, decrypted, private_key, cms_backend)
+    with open(decrypted, "rb") as f:
+        head = f.read(64).lstrip(b"\xef\xbb\xbf").lstrip()
+    if not head.startswith(b"{"):
+        os.remove(decrypted)
+        raise RuntimeError("decrypted to something that is not JSON - most likely the wrong "
+                           "private key")
+
+    if os.path.exists(target):
+        os.remove(target)
+    shutil.move(decrypted, target)
+    return target
+
+
 def unseal_sidecars(source: str, seven_zip: str, keep_dir: str, private_key=None,
                     cms_backend=None, refresh: bool = False) -> list[str]:
     """Unseal every Outcome, Outline, log and console output sealed beside the collection.
 
     Each lands in 'keep_dir' - the current directory, or next to the file it came from with
-    '--out-at-input' - under the sealed file's own name with only the extension dropped ('ORC_Outcome.json.7z.p7b' -> 'ORC_Outcome.json'). Doing this first means
-    everything downstream reads plain files and never has to care whether the collection was
+    '--out-at-input' - under the sealed file's own name with only the extension dropped
+    ('ORC_Outcome.json.p7b' or 'ORC_Outcome.json.7z.p7b' -> 'ORC_Outcome.json'). Doing this
+    first means everything downstream reads plain files and never has to care whether the collection was
     encrypted; an already-unsealed file is reused rather than decrypted again.
     """
     unsealed = []
@@ -331,6 +383,24 @@ def find_outlines(directories: list[str], run: str | None = None) -> list[str]:
                   if entry.lower().endswith("outline.json")
                   and (run is None or entry.lower().startswith(run.lower()))]
     return found
+
+
+def backfill_sidecars(collection, dataset: str) -> None:
+    """Copy into a current dataset the collection's own files it lacks - the Outcome, the
+    Outlines, the log - and record them as products.
+
+    A dataset ingested while its log was attached to no run (an encrypted run's Outcome names it
+    sealed, see sidecars.named_sidecar) has none: without this every later run unsealed the log
+    again to find it, and the report of that dataset had no log to read. Cheap: a few KB, and
+    nothing at all once they are there.
+    """
+    wanted = [path for path in [collection.outcome_path, *collection.outlines,
+                                *collection.sidecars] if path]
+    missing = [path for path in wanted
+               if not os.path.exists(os.path.join(dataset, os.path.basename(path)))]
+    if not missing:
+        return
+    layout.add_products(dataset, copy_into_run(missing, dataset))
 
 
 def copy_into_run(paths: list[str], out_dir: str) -> list[str]:
@@ -446,17 +516,66 @@ def decrypt_archive(path: str, dest_dir: str, private_key: str | None = None,
     return plain
 
 
+# A table's notes (notes.txt): what is wrong with a table orca still produced. The word before
+# the colon is the status fleet coverage records ('no header DNS_records').
+HEADERLESS_NOTE = "no header: the tool wrote nothing, not even its header"
+REJECTED_STATUS = "rows rejected"
+
+# duckdb's words for a row with more or fewer fields than the header.
+WRONG_FIELD_COUNT = "Expected Number of Columns"
+
+# Byte order marks, and what a file holding nothing else may also hold.
+_BOMS = (b"\xef\xbb\xbf", b"\xff\xfe", b"\xfe\xff")
+_HEADERLESS_PROBE = 64
+
+
+def is_headerless(path: str) -> bool:
+    """True for a CSV holding no header at all: empty, or a byte order mark and blanks.
+
+    Not an empty table: ORC writes the header of a table that found no row. Nothing at all is a
+    tool whose writer never ran (every table of the XP hosts of 10.4.1-005), and duckdb reads it
+    as one column named 'column0', which then passes for a column a newer ORC added.
+    """
+    try:
+        if os.path.getsize(path) > _HEADERLESS_PROBE:
+            return False
+        with open(path, "rb") as f:
+            data = f.read(_HEADERLESS_PROBE)
+    except OSError:
+        return False
+
+    for bom in _BOMS:
+        if data.startswith(bom):
+            data = data[len(bom):]
+            break
+    return not data.replace(b"\x00", b"").strip()
+
+
+def headerless_to_parquet(engine, parquet: str, extra_columns) -> None:
+    """A table of no row holding only the identity columns, for a headerless CSV."""
+    terms = ", ".join("'{}' AS \"{}\"".format(str(value).replace("'", "''"), name)
+                      for name, value in extra_columns.items())
+    engine.query_to_parquet(f"SELECT {terms} WHERE false", parquet)
+
+
 def csv_to_parquet_any_encoding(engine, src: str, parquet: str, extra_columns,
-                                codepage: str | None) -> None:
-    """Convert one collected CSV whatever it was written in (see encoding.py).
+                                codepage: str | None, rejects: str | None = None) -> str:
+    """Convert one collected CSV whatever it was written in (see encoding.py). Returns the
+    table's note (notes.txt), empty when there is nothing to say.
 
     A UTF-16 file is rewritten before duckdb sees it, and PowerShell's '#TYPE' line dropped
     (encoding.py says why). The file is then tried as UTF-8, and re-read through the host's
     console codepage only when duckdb refuses it as not UTF-8. A file whose rows are shorter
     than its header is read once more with the short rows padded (see collapsed_to_one_column).
     A file that is not a CSV at all - a tool's error message saved under '.csv' - is reported
-    by what it holds instead of duckdb's dump of the dialects it tried.
+    by what it holds instead of duckdb's dump of the dialects it tried. A headerless file is a
+    table of no row (is_headerless), and with 'rejects' a row with a wrong number of fields is
+    set aside there rather than the table lost (convert_any_encoding).
     """
+    if extra_columns and is_headerless(src):
+        headerless_to_parquet(engine, parquet, extra_columns)
+        return HEADERLESS_NOTE
+
     bom = encoding.bom_encoding(src)
     if bom:
         src = encoding.transcode(src, encoding.derived_path(src, "utf8"), bom)
@@ -464,23 +583,102 @@ def csv_to_parquet_any_encoding(engine, src: str, parquet: str, extra_columns,
     if encoding.starts_with_type_line(src):
         src = encoding.drop_first_line(src, encoding.derived_path(src, "untyped"))
 
-    read = convert_any_encoding(engine, src, parquet, extra_columns, codepage, bool(bom))
+    read, note = convert_any_encoding(engine, src, parquet, extra_columns, codepage, bool(bom),
+                                      rejects)
     if collapsed_to_one_column(engine, read, parquet, extra_columns):
         engine.csv_to_parquet(read, parquet, None, extra_columns, null_padding=True)
+    return set_aside_wide_rows(engine, read, parquet, extra_columns, rejects, note)
+
+
+def set_aside_wide_rows(engine, csv_path: str, parquet: str, extra_columns, rejects: str | None,
+                        note: str) -> str:
+    """Take out of the table the rows duckdb read although they have fields past the header, all
+    empty: it drops such fields without a word (engine._wide_source). Returns the table's note.
+
+    The rows go where the rejected ones go, 'rejects', and the note counts both. Without
+    'rejects' ('--strict') such a row fails the table, as any malformed row does. Only a plain
+    comma-separated header is checked: the wide read declares the header's columns, so a file
+    duckdb sniffed with another delimiter, or a header field holding a comma, is left as read.
+    """
+    columns = engine.columns(csv_path)
+    # The whole header: first_line's default limit cut a 13-column I30Info header at 10
+    if len(encoding.first_line(csv_path, limit=-1).split(",")) != len(columns):
+        return note
+
+    try:
+        wide = engine.count_wide_rows(csv_path, columns)
+    except RuntimeError as error:
+        print(f"warning: '{os.path.basename(csv_path)}' not checked for rows wider than its "
+              f"header: {skip_reason(error)}")
+        return note
+
+    if not wide:
+        return note
+    if not rejects:
+        raise RuntimeError(f"{wide} row(s) with more fields than the header, the extra ones empty")
+
+    os.makedirs(os.path.dirname(rejects), exist_ok=True)
+    wide_path = rejects + ".wide"
+    engine.csv_to_parquet_without_wide_rows(csv_path, parquet, wide_path, columns, extra_columns)
+    append_wide_rows(wide_path, rejects)
+    return rejected_note(rejects)
+
+
+REJECT_COLUMNS = ["line", "error", "csv_line"]
+
+
+def append_wide_rows(wide_path: str, rejects: str) -> None:
+    """Move the rows of 'wide_path' (row, fields) into 'rejects', in its columns: no file line
+    (a quoted field may span lines), the data row in the reason."""
+    import csv as _csv
+    with open(wide_path, newline="", encoding="utf-8", errors="replace") as f:
+        wide = list(_csv.DictReader(f))
+    os.remove(wide_path)
+
+    exists = os.path.exists(rejects)
+    with open(rejects, "a", newline="", encoding="utf-8") as f:
+        writer = _csv.writer(f)
+        if not exists:
+            writer.writerow(REJECT_COLUMNS)
+        for row in wide:
+            writer.writerow(["", f"fields past the header, empty (data row {row.get('row', '?')})",
+                             row.get("fields", "")])
+
+
+def rejected_note(rejects: str) -> str:
+    """The note of a table whose malformed rows were set aside into 'rejects'."""
+    import csv as _csv
+    with open(rejects, newline="", encoding="utf-8", errors="replace") as f:
+        rows = list(_csv.DictReader(f))
+    first = rows[0] if rows else {}
+    where = os.path.join(layout.ORCA_DIR, layout.REJECTED_DIR, os.path.basename(rejects))
+    at = f"at line {first['line']}" if first.get("line") else "of them"
+    return (f"{REJECTED_STATUS}: {len(rows)} kept in {where}, the first {at}: "
+            f"{first.get('error', '?')}")
 
 
 def convert_any_encoding(engine, src: str, parquet: str, extra_columns, codepage: str | None,
-                         transcoded: bool) -> str:
+                         transcoded: bool, rejects: str | None = None) -> tuple[str, str]:
     """csv_to_parquet, retried through the host's codepage when duckdb says the file is not
-    UTF-8. Returns the file that was read: 'src', or its UTF-8 rewrite."""
+    UTF-8. Returns the file that was read - 'src', or its UTF-8 rewrite - and the table's note.
+
+    A row with more or fewer fields than the header fails the whole file in duckdb; with
+    'rejects' the file is read again with such rows set aside there and named in the note. One
+    malformed $I30 row of a shadow copy otherwise cost 170614 good ones (W81SP1X86U, 10.4.1-005).
+    """
     try:
         engine.csv_to_parquet(src, parquet, None, extra_columns)
-        return src
+        return src, ""
     except RuntimeError as error:
         message = str(error)
         if encoding.NOT_A_CSV in message:
             raise RuntimeError(f"not a CSV, it starts with: "
                                f"'{encoding.first_line(src)}'") from error
+
+        if rejects and WRONG_FIELD_COUNT in message:
+            os.makedirs(os.path.dirname(rejects), exist_ok=True)
+            engine.csv_to_parquet_with_rejects(src, parquet, rejects, extra_columns)
+            return src, rejected_note(rejects)
 
         # Already transcoded from UTF-16, or refused for another reason: no codepage helps.
         if transcoded or encoding.INVALID_UNICODE not in message:
@@ -494,7 +692,7 @@ def convert_any_encoding(engine, src: str, parquet: str, extra_columns, codepage
 
     utf8 = encoding.transcode(src, encoding.derived_path(src, "utf8"), codec)
     engine.csv_to_parquet(utf8, parquet, None, extra_columns)
-    return utf8
+    return utf8, ""
 
 
 def collapsed_to_one_column(engine, csv_path: str, parquet: str, extra_columns) -> bool:
@@ -514,7 +712,11 @@ def collapsed_to_one_column(engine, csv_path: str, parquet: str, extra_columns) 
 
 
 def ingest_one(job: CsvJob, engine, out_dir: str, seven_zip: str, password,
-               extra_columns=None, codepage: str | None = None) -> list[TimingRecord]:
+               extra_columns=None, codepage: str | None = None,
+               set_aside: bool = True) -> list[TimingRecord]:
+    """One table: its CSV out of the archive, into parquet. 'set_aside' is False under
+    '--strict': a row with a wrong number of fields then fails the table, as it always did,
+    instead of being kept in '.orca/rejected'."""
     records: list[TimingRecord] = []
     work = scratch.directory("csv_")
     try:
@@ -524,10 +726,16 @@ def ingest_one(job: CsvJob, engine, out_dir: str, seven_zip: str, password,
         parquet = os.path.join(out_dir, job.output_name + ".parquet")
 
         t0 = time.perf_counter()
-        csv_to_parquet_any_encoding(engine, src, parquet, extra_columns, codepage)
+        rejects = (os.path.join(layout.rejected_dir(out_dir), job.output_name + ".csv")
+                   if set_aside else None)
+        note = csv_to_parquet_any_encoding(engine, src, parquet, extra_columns, codepage,
+                                           rejects)
         rows = engine.count(parquet)
         records.append(TimingRecord(job.output_name, "parquet", rows,
-                                    os.path.getsize(parquet), time.perf_counter() - t0))
+                                    os.path.getsize(parquet), time.perf_counter() - t0,
+                                    note))
+        if note:
+            print(f"'{job.output_name}': {note}")
 
         return records
     finally:
@@ -560,7 +768,9 @@ def _write_manifest(rows: list[dict], out_dir: str, engine) -> None:
     import csv as _csv
     csv_path = os.path.join(scratch.directory("manifest_"), "manifest.csv")
     with open(csv_path, "w", newline="", encoding="utf-8") as f:
-        w = _csv.writer(f)
+        # Every field quoted: duckdb's sniffer only samples the first rows, and with minimal quoting a path
+        # with a comma deep in the file ('for_i,v_in_ipairs().plist') was split once quotes were sniffed absent
+        w = _csv.writer(f, quoting=_csv.QUOTE_ALL)
         w.writerow(["relpath", "size", "crc", "isCsv"])
         for r in rows:
             w.writerow([r["relpath"], r["size"], r["crc"], r["isCsv"]])
@@ -575,7 +785,8 @@ def run_ingest(archive: str, out_dir: str | None = None, *, jobs=None, make_csv=
                make_trunc=False, exclude_cols=None, password=None, private_key=None,
                cms_backend=None, engine_name="duckdb", work_dir=None, keep_dir=None,
                refresh=False, strict=False, collection=None,
-               collection_name=None, at_input=False, cache_key=None) -> list[TimingRecord]:
+               collection_name=None, at_input=False, cache_key=None,
+               slots=None) -> list[TimingRecord]:
     """Ingest a collection into a run directory, unless the one there is already current.
 
     'out_dir' and 'keep_dir' default to the current directory (see layout.resolve): the run,
@@ -605,7 +816,9 @@ def run_ingest(archive: str, out_dir: str | None = None, *, jobs=None, make_csv=
 
     # The worker count decides the engine's memory budget: every job runs its own duckdb, and
     # a table large enough to matter is large enough for six of them to exhaust the machine.
-    workers = jobs or os.cpu_count() or 4
+    # 'slots' is the workers a fleet shares between the hosts it ingests side by side
+    # (fleet.ingest_collections): this ingest may use all of them, and memory is split by them.
+    workers = slots.count if slots is not None else (jobs or os.cpu_count() or 4)
     engine = get_engine(engine_name, worker_memory_limit(workers))
     seven = sevenzip.find_7z()
     if not seven:
@@ -633,7 +846,12 @@ def run_ingest(archive: str, out_dir: str | None = None, *, jobs=None, make_csv=
                                         cms_backend, refresh,
                                         places=[out_dir] if out_dir else [])
             collection = collection_of(archive, resolved.paths, collection_name)
+            # Here, not for a collection the caller passed: a fleet names each host's build
+            # itself, and an ingest it reuses as current never reaches this line.
+            print(f"{collection.computer_name or 'unnamed collection'}: "
+                  f"{orcversion.describe(orcversion.from_collection(collection))}")
         run = collection.name or None
+        who = collection.computer_name or "unnamed collection"
 
         # A directory source is named after the run it holds. With several in it that has to
         # be this collection's run, not the directory's first sidecar (layout.run_name).
@@ -649,11 +867,12 @@ def run_ingest(archive: str, out_dir: str | None = None, *, jobs=None, make_csv=
         key = cache_key or cache.key_for(archive, options, archives=collection.archives)
         if not refresh and cache.is_current(out_dir, key):
             print(f"'{out_dir}' is current; not ingesting again (--refresh to force)")
+            backfill_sidecars(collection, out_dir)
             csv_over(out_dir, engine_name, jobs, make_csv, make_trunc, exclude_cols)
             return []
 
         archives, unread, undecrypted = plain_archives(collection.archives, out_dir,
-                                                       private_key, cms_backend, refresh)
+                                                       private_key, cms_backend, refresh, who)
 
         # Everything this ingest writes into the run, by name: a run shares its directory with
         # the collection's own files and with an expanded tree, so a rebuild has to know what
@@ -667,7 +886,7 @@ def run_ingest(archive: str, out_dir: str | None = None, *, jobs=None, make_csv=
         products += copy_into_run(list(collection.sidecars), out_dir)
         products += capture_logs(seven, archives, out_dir, password)
 
-        work_jobs, manifest_rows = discover_jobs(archives, staging, seven, password)
+        work_jobs, manifest_rows = discover_jobs(archives, staging, seven, password, who)
         products += [job.output_name + ".parquet" for job in work_jobs]
         _write_products(products, out_dir)
 
@@ -676,9 +895,15 @@ def run_ingest(archive: str, out_dir: str | None = None, *, jobs=None, make_csv=
 
         identity = identity_columns(collection)
         codepage = encoding.host_codepage([os.path.join(out_dir, name) for name in outlines])
+        tables = progress.Progress(f"{who}: tables", len(work_jobs))
+        # Each table writes its own rejects anew: one an older ingest set aside is not this one's.
+        shutil.rmtree(layout.rejected_dir(out_dir), ignore_errors=True)
+        # '--strict' fails a table on a malformed row rather than setting the row aside.
+        one = functools.partial(ingest_one, set_aside=False) if strict else ingest_one
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = [pool.submit(ingest_one, j, engine, out_dir, seven, j.password,
-                                   identity, codepage)
+            futures = [pool.submit(progress.run_counted, tables, j.output_name, one, j,
+                                   engine, out_dir, seven, j.password, identity, codepage,
+                                   slots=slots)
                        for j in work_jobs]
             records, skipped = collect_results(futures, work_jobs, strict)
     finally:
@@ -690,6 +915,7 @@ def run_ingest(archive: str, out_dir: str | None = None, *, jobs=None, make_csv=
 
     write_skipped(skipped, out_dir)
     report_skipped(skipped, out_dir)
+    write_notes([(r.name, r.note) for r in records if r.note], out_dir)
 
     write_timing_csv(records, layout.timing_path(out_dir))
     print(summarize(records))
@@ -707,7 +933,7 @@ def run_ingest(archive: str, out_dir: str | None = None, *, jobs=None, make_csv=
 
 
 def plain_archives(tops: list, out_dir: str, private_key=None, cms_backend=None,
-                   refresh: bool = False) -> tuple[list, list, list]:
+                   refresh: bool = False, who: str = "") -> tuple[list, list, list]:
     """(openable archives, [(name, why)] left out, names that would not decrypt).
 
     The run is built from the archives that are there: one missing, or one that will not
@@ -716,8 +942,9 @@ def plain_archives(tops: list, out_dir: str, private_key=None, cms_backend=None,
     already beside the sealed one in the collection is used as it is.
     """
     archives, unread, undecrypted = [], [], []
-    for top in tops:
+    for index, top in enumerate(tops):
         name = os.path.basename(top)
+        print(archive_counter(who, "archive", index, len(tops), name))
         if not os.path.exists(top):
             print(f"'{name}' is named by the collection and is not there")
             unread.append((name, "archive missing"))
@@ -774,12 +1001,49 @@ def collect_results(futures, jobs: list, strict: bool = False):
             if strict:
                 raise
 
-            # One line: a duckdb error carries the whole failing statement.
-            reason = " ".join(str(error).split())[:300]
+            reason = skip_reason(error)
             print(f"skipped '{job.output_name}': {reason}")
             skipped.append((job.output_name, reason))
 
     return records, skipped
+
+
+def skip_reason(error: Exception, width: int = 300) -> str:
+    """Why a table was skipped, on one line, without what buries it.
+
+    A duckdb error carries the whole failing statement, and a CSV error the whole collected
+    line before the reason: cut at 300 characters, 'Expected Number of Columns: 13 Found: 14'
+    was lost behind a $I30 row. The line, the statement and duckdb's 'Possible fixes' go.
+    """
+    text = str(error).split("\nSQL:")[0].split("Possible fixes")[0]
+    kept, after_original = [], False
+    for line in text.splitlines():
+        if line.startswith("Original Line:"):
+            after_original = True
+            rest = line[len("Original Line:"):].strip()
+            if rest:
+                after_original = False
+            continue
+        if after_original and line.strip():
+            after_original = False
+            continue
+        kept.append(line)
+    return " ".join(" ".join(kept).split())[:width]
+
+
+def write_notes(notes: list, out_dir: str) -> None:
+    """Record what is wrong with tables the ingest still produced (layout.notes), or remove the
+    record when there is nothing. Rewritten on every ingest, as skipped.txt is."""
+    path = layout.notes_path(out_dir)
+    if not notes:
+        if os.path.exists(path):
+            os.remove(path)
+        return
+
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        for name, note in sorted(notes):
+            f.write(f"{name}\t{note}\n")
 
 
 def report_skipped(skipped: list, out_dir: str) -> None:
@@ -830,7 +1094,9 @@ def _outcome_object(path: str) -> dict | None:
     except (ValueError, OSError):
         return None
 
-    outcome = (data.get("dfir-orc") or {}).get("outcome")
+    # Any JSON may sit beside the collection - a list, a string: only an object can be one.
+    root = data.get("dfir-orc") if isinstance(data, dict) else None
+    outcome = root.get("outcome") if isinstance(root, dict) else None
     return outcome if isinstance(outcome, dict) else None
 
 

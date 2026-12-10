@@ -95,6 +95,22 @@ HRESULT SubStream::Write_(
     return E_NOTIMPL;
 }
 
+HRESULT SubStream::ReadAt_(
+    __in ULONG64 offset,
+    __out_bcount_part(cbBytes, *pcbBytesRead) PVOID pReadBuffer,
+    __in ULONGLONG cbBytes,
+    __out PULONGLONG pcbBytesRead)
+{
+    *pcbBytesRead = 0;
+    if (offset >= m_chunkSize)
+    {
+        return S_OK;
+    }
+
+    const ULONGLONG length = std::min<ULONGLONG>(cbBytes, m_chunkSize - offset);
+    return m_stream.ReadAt(m_chunkOffset + offset, pReadBuffer, length, pcbBytesRead);
+}
+
 HRESULT
 SubStream::SetFilePointer(__in LONGLONG DistanceToMove, __in DWORD dwMoveMethod, __out_opt PULONG64 pCurrPointer)
 {
