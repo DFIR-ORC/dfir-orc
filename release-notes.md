@@ -1,32 +1,43 @@
+
+## [10.4.1] - 2026-12-10
 ### Added
-- Upload: 'method="rest"' uploads collected files to an HTTP(S) endpoint through a bounded dialog of '<rest>' steps. See 'tests/RestAgent/README.md'
-- WolfLauncher: element '<upload>' can be repeated: the first entry is the primary destination, each later one a fallback tried only when the ones before it failed
-    - Each entry applies its own 'operation' and 'include'/'exclude'
-    - A failed entry is retried once before falling back to the next
-- WolfLauncher: add attribute 'upload="no"' for elements '<outline>', '<outcome>', '<log>' and '<console>'
-- NTFS: Wof: decompress '$DATA:WofCompressedData' encoded with LZX, which Windows uses for the Edge install among others
-- tests: add 'orca', a tool to extract, query and diff ORC results (see tests/orca/README.md)
+- Upload: BITS: add attribute 'keep_former_jobs' for element '<upload>' to keep the jobs and stored credentials of former runs (off by default)
+- ToolEmbed: warn about upload configurations worth a review: upload to a Windows share (NTLM exposure), 'user' or 'password' ignored with AWSv4
+- Outline, Outcome: add 'commit', the commit DFIR-ORC was built from
 
 ### Changed
-- WolfLauncher: outline, outcome, log and console are now encrypted when a '<recipient>' is configured, exactly like a command archive
-    - Their name gains '.7z.p7b': any tooling reading 'outcome.json' or 'outline.json' after a collection must decrypt it with orc-decrypt
-    - Opt out per file with 'encrypt="no"'
-    - The log and the console tee are encrypted once closed, so they stay readable on the host while the collection runs
-- WolfLauncher: a local configuration ('/local') can turn 'encrypt' and 'upload' off for '<log>', '<console>', '<outline>' and '<outcome>', never on
-- WolfLauncher: an archive whose command set was skipped because its output already existed now obeys the '<upload>' 'include'/'exclude' filters
-- Remove the ATL dependency
-- Build: CMake: add compatibility with ninja, a ninja preset and a preset for clangd
-- Build: CMake: honor parent 'CMAKE_MSVC_RUNTIME_LIBRARY' when already set
-- Build-Orc.ps1: forward cmake parameters specified after '--'
+- Upload: safer defaults for incomplete configurations, reported by ToolEmbed
+    - Windows share (FileCopy, BITS with a 'file://' server): without 'user' and 'password' the connection is anonymous; they must be given together
+    - Windows share: authscheme="Kerberos" requires 'user' and 'password' and blocks NTLM on Windows 11 24H2 / Server 2025 and later
+    - Windows share: a connection that already exists to the server ('net use') is used instead of failing the upload
+    - REST with a 'user' or a 'password' requires an explicit 'authscheme'
+    - BITS and FileCopy without 'authscheme' are Anonymous without credentials and Negotiate with them
+    - BITS over HTTP(S) requires 'user' and 'password' unless anonymous
+    - mode="async" runs synchronously where it cannot work: FileCopy, BITS to a Windows share without credentials
+- Upload: BITS to a Windows share: a pending job resumes with the configured account after DFIR-ORC exits or the host reboots
+    - The credential is kept in the Windows Credential Manager while a job needs it; when it cannot be stored the upload is a synchronous file copy
+- Upload: BITS: a new run cancels the jobs left by former runs before uploading (see 'keep_former_jobs'), a failed job is no longer left in the queue
+- Yara v4.6.0
 
 ### Fixed
-- WolfLauncher: with 'repeat="Once"', a command set was skipped as soon as the destination held a file with the expected name: the remote size is now compared with the local archive, so a partial upload is sent again (sizes are handled on 64 bits)
-- NTFS: read '$Secure:$SDS' entries and the fixed structures of resident attributes only inside their bounds
-- NTFS: MFTRecord: account an attribute's length before moving the cursor
-- NTFS: MFTWalker: a record whose attributes fail to parse no longer aborts the whole enumeration with an access violation, which left a volume only partly listed
-- NTFS: Wof: a compressed file holding its '$REPARSE_POINT' in a child record was collected as a file of zeros, silently; its content is now decompressed
-- NTFS: Wof: a compression algorithm with no decompressor no longer voids the whole MFT record: the file keeps being enumerated with its names, dates and sizes, and only its content is refused
-- NTFSInfo: i30info: bound the '$I30' FILE_NAME before the callbacks
-- RegInfo: prove a registry cell header resident before reading its size
-- USNInfo: read a damaged or unreadable offline journal ('$UsnJrnl:$J') best effort, instead of dropping every record following the damage
-- PartitionTable: follow the EBR chain iteratively
+- CSV: every table was written empty on Windows XP and Server 2003 since 10.3.0
+- CSV: a file name holding invalid UTF-16 lost the surrounding rows, about 1700 in NTFSInfo for one name
+- Shadow copies: 32-bit binaries read wrong data above 4 GiB in a snapshot
+- NTFSInfo, GetThis: offline $MFT: missing attributes or skipped records after a file using an extension record
+- NTFSInfo, FileInfo: a PE file over 256MB is no longer copied whole in memory; over 4GB its hashes were left empty
+- GetSamples: the image path of a module or autostart entry located on a network path is no longer opened, which let any user make DFIR-ORC authenticate to a server of their choice
+    - Such a sample is reported with the new 'Authenticode' value 'NotCheckedRemotePath'
+- RegInfo, FastFind: a crafted hive could crash or hang the registry walk
+- WolfLauncher: a command could be lost and reported failed (0xFFFFFFFF) when the previous one ended at once
+- WolfLauncher: an '<archive>' physical memory criteria with '>=' or '>' was displayed with the other operator
+- WolfLauncher: '/Computer' and 'DFIR-OrcComputer' names holding a path separator or '..' could place an archive outside the destination directory
+- Upload: BITS over HTTP(S): with a port in 'server' an archive already on the server was sent again
+- ToolEmbed: remove unwanted warning for the 'url' attribute of a '<file>' element
+- PartitionTable: a GPT partition ended one sector early
+- GetSectors: 'DumpName' did not name the file written; a volume was dumped to an alternate data stream
+- GetThis: accept 'QualifierThenFrn' as sample name format, as documented
+- FastFind: in the XML output 'record_in_use' was always empty
+- FastFind: the file system table ignored '/Computer'
+- FastFind: 'statistics.json' is written next to the first output, not to the current directory
+
+This release also contains numerous robustness fixes in the NTFS, FAT, shadow copy, registry and PE parsers. While none of the fixed issues are known to be exploitable, some may have security relevance. See the commit history for details.
